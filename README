@@ -1,0 +1,235 @@
+You now have a clean, modern, fully-working codebase that compiles the same C core into:
+
+a native C++ executable
+a Python extension module (via pybind11)
+a shared library usable from Common Lisp (CFFI)
+everything built out-of-source, zero crud in the repo
+
+my-project/
+├── .venv/                    # Python virtual environment (gitignored)
+├── build/                    # Out-of-source build directory (gitignored)
+├── bin/                      # Final executables & shared libraries (gitignored)
+│
+├── CMakeLists.txt            # Master build script
+├── .gitignore
+├── README.md                 # ← you are here
+│
+├── include/
+│   ├── myproject.h           # Pure-C public API (C and C++ compatible)
+│   └── myproject.hpp         # C++-only extensions (std::string, etc.)
+│
+├── src/
+│   ├── c/
+│   │   └── add.c             # Core functionality written in C
+│   └── cpp/
+│       ├── wrapper.cpp       # C++-only functions (greet, etc.)
+│       └── main.cpp          # Optional standalone test executable
+│
+├── bindings/
+│   ├── python/
+│   │   ├── CMakeLists.txt
+│   │   └── python_bindings.cpp   # pybind11 wrapper → myproject.so
+│   └── lisp/
+│       └── (libmyproject_c.so is copied here automatically for CFFI)
+
+File,Language,Purpose
+include/myproject.h,C,"Public C API. Safe to include from C, C++, Python, Lisp. Contains only extern ""C"" functions."
+include/myproject.hpp,C++,C++ extensions. Includes myproject.h + <string> and C++-only functions (greet).
+src/c/add.c,C,"Implementation of the core functions (myproject_add, myproject_mul)."
+src/cpp/wrapper.cpp,C++,Pure C++ functionality (e.g. std::string greet(...)).
+src/cpp/main.cpp,C++,Tiny standalone test program (./bin/app).
+bindings/python/python_bindings.cpp,C++,pybind11 glue — exposes C and C++ functions to Python as import myproject.
+bindings/python/CMakeLists.txt,CMake,Builds the Python extension module.
+CMakeLists.txt (root),CMake,Orchestrates everything: C lib → C++ lib → Python module → Lisp copy.
+.venv,Python,Isolated environment with pybind11 installed via pip.
+
+Quick Start (One-Time Setup)
+# 1. Clone / enter the project
+cd ~/my-project
+
+# 2. Create and activate virtual environment
+python3 -m venv .venv
+source .venv/bin/activate
+
+# 3. Install pybind11 inside the venv
+pip install --upgrade pybind11
+
+# 4. Build everything
+rm -rf build && mkdir build && cd build
+/usr/local/bin/cmake .. -G Ninja   # or just "cmake .. -G Ninja" once PATH is fixed
+ninja
+
+# Rebuild (fast incremental)
+cd build && ninja        # or: ninja -C build
+
+# Run the C++ test executable
+./bin/app
+
+# Use from Python
+python -c "import sys; sys.path.append('bin'); import myproject as m; \
+           print(m.add(10,20), m.greet('Colin'))"
+
+# Use from Common Lisp (SBCL example)
+sbcl --load bindings/lisp/test.lisp
+
+Adding New Functions
+
+C function → declare in include/myproject.h, implement in src/c/
+C++ function → declare/implement in include/myproject.hpp + src/cpp/
+Expose to Python → add m.def("name", &func) in bindings/python/python_bindings.cpp
+Expose to Lisp → just call the function name from the copied .so (CFFI)
+
+Re-run ninja — everything updates automatically.
+
+
+
+(.venv) colin@gondor:~/my-project$ cd ~/my-project/bindings/lisp
+(.venv) colin@gondor:~/my-project/bindings/lisp$ curl -o quicklisp.lisp https://beta.quicklisp.org/quicklisp.lisp
+  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+                                 Dload  Upload   Total   Spent    Left  Speed
+100 57144  100 57144    0     0   3690      0  0:00:15  0:00:15 --:--:-- 14659
+(.venv) colin@gondor:~/my-project/bindings/lisp$ sbcl
+This is SBCL 2.2.9.debian, an implementation of ANSI Common Lisp.
+More information about SBCL is available at <http://www.sbcl.org/>.
+
+SBCL is free software, provided as is, with absolutely no warranty.
+It is mostly in the public domain; some portions are provided under
+BSD-style licenses.  See the CREDITS and COPYING files in the
+distribution for more information.
+* (load "quicklisp.lisp")
+
+  ==== quicklisp quickstart 2015-01-28 loaded ====
+
+    To continue with installation, evaluate: (quicklisp-quickstart:install)
+
+    For installation options, evaluate: (quicklisp-quickstart:help)
+
+T
+* (quicklisp-quickstart:install)
+; Fetching #<URL "http://beta.quicklisp.org/client/quicklisp.sexp">
+; 0.82KB
+==================================================
+839 bytes in 0.00 seconds (0.00KB/sec)
+; Fetching #<URL "http://beta.quicklisp.org/client/2021-02-13/quicklisp.tar">
+; 260.00KB
+==================================================
+266,240 bytes in 0.12 seconds (2166.68KB/sec)
+; Fetching #<URL "http://beta.quicklisp.org/client/2021-02-11/setup.lisp">
+; 4.94KB
+==================================================
+5,057 bytes in 0.00 seconds (0.00KB/sec)
+; Fetching #<URL "http://beta.quicklisp.org/asdf/3.2.1/asdf.lisp">
+; 628.18KB
+==================================================
+643,253 bytes in 0.10 seconds (5982.69KB/sec)
+; Fetching #<URL "http://beta.quicklisp.org/dist/quicklisp.txt">
+; 0.40KB
+==================================================
+408 bytes in 0.00 seconds (0.00KB/sec)
+Installing dist "quicklisp" version "2025-06-22".
+; Fetching #<URL "http://beta.quicklisp.org/dist/quicklisp/2025-06-22/releases.txt">
+; 559.72KB
+==================================================
+573,154 bytes in 0.13 seconds (4407.28KB/sec)
+; Fetching #<URL "http://beta.quicklisp.org/dist/quicklisp/2025-06-22/systems.txt">
+; 438.93KB
+==================================================
+449,461 bytes in 0.09 seconds (4719.64KB/sec)
+
+  ==== quicklisp installed ====
+
+    To load a system, use: (ql:quickload "system-name")
+
+    To find systems, use: (ql:system-apropos "term")
+
+    To load Quicklisp every time you start Lisp, use: (ql:add-to-init-file)
+
+    For more information, see http://www.quicklisp.org/beta/
+
+NIL
+
+
+* (ql:quickload :cffi)
+To load "cffi":
+  Load 1 ASDF system:
+    asdf
+  Install 4 Quicklisp releases:
+    alexandria babel cffi trivial-features
+; Fetching #<URL "http://beta.quicklisp.org/archive/trivial-features/2025-06-22/trivial-features-20250622-git.tgz">
+; 11.10KB
+==================================================
+11,368 bytes in 0.00 seconds (0.00KB/sec)
+; Fetching #<URL "http://beta.quicklisp.org/archive/babel/2024-10-12/babel-20241012-git.tgz">
+; 267.84KB
+==================================================
+274,265 bytes in 0.13 seconds (2108.97KB/sec)
+; Fetching #<URL "http://beta.quicklisp.org/archive/alexandria/2024-10-12/alexandria-20241012-git.tgz">
+; 55.94KB
+==================================================
+57,281 bytes in 0.07 seconds (847.57KB/sec)
+; Fetching #<URL "http://beta.quicklisp.org/archive/cffi/2025-06-22/cffi-20250622-git.tgz">
+; 258.16KB
+==================================================
+264,354 bytes in 0.13 seconds (2001.24KB/sec)
+; Loading "cffi"
+[package alexandria]..............................
+[package alexandria-2]............................
+[package babel-encodings].........................
+[package babel]...................................
+..................................................
+[package cffi-sys]................................
+[package cffi-features]...........................
+[package cffi]....................................
+.....................................
+(:CFFI)
+
+(quit)
+
+cd ~/my-project
+sbcl --script bindings/lisp/test.lisp
+sudo apt install -y \
+    build-essential \
+    cmake \
+    ninja-build \
+    git \
+    python3-dev \           # ← Python.h + embedding headers
+    python3-venv \
+    python3-pip \
+    sbcl \                  # Steel Bank Common Lisp
+    curl                    # for Quicklisp install
+
+# Only if you want the absolute newest (3.30+)
+wget -O - https://github.com/Kitware/CMake/releases/download/v3.30.3/cmake-3.30.3-linux-x86_64.sh | sudo bash
+
+sbcl --non-interactive \
+  --eval '(load "https://beta.quicklisp.org/quicklisp.lisp")' \
+  --eval '(quicklisp-quickstart:install)' \
+  --eval '(ql:add-to-init-file)' \
+  --eval '(ql:quickload :cffi)' \
+  --quit
+
+# If cloning via SSH
+ssh-keygen -t ed25519 -C "your@email.com"
+cat ~/.ssh/id_ed25519.pub   # ← add to GitHub
+
+cd my-project
+
+# Build-time only — creates .venv with pybind11
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pybind11
+
+# Build + create portable bundle
+mkdir build && cd build
+cmake .. -G Ninja
+ninja
+ninja install
+
+cd build/install
+export LD_LIBRARY_PATH=./lib
+export PYTHONPATH=./lib
+
+./bin/app
+python3 -c "import myproject; print(myproject.add(10,20))"
+./bindings/lisp/test.lisp
+
