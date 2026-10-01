@@ -1,17 +1,17 @@
 Embedded SBCL
 ================
 
-Two planes. The dev host is one thread owning one embedded image. The
-production shape is N SBCL processes, each with a small thread pool,
-attached to the C++ process by a shared-memory ring. The wire thread
-publishes and returns. The diagram and the do-not list live in
-`include/lisp_plane.h`.
+One agent is one Linux process. The C++ supervisor does not link SBCL.
+It starts a fresh `lisp_worker` process, and that process embeds one image: one
+heap, lisp-main as ingress, and a capped pool of SBCL threads. The
+supervisor talks to the worker through a shared-memory ring. Lisp calls
+C. C does not call an arbitrary Lisp routine. The diagram and the
+do-not list live in `include/lisp_plane.h`.
 
 The embedded runtime is the SBCL built under `.local/sbcl` by
 `scripts/build-sbcl-runtime.sh`. That build produces both the `sbcl`
-binary and `sbcl.o`, and the saved core has to match that pair. A
-distro `sbcl` package, if you install one later, is only for the other
-direction: Lisp loading `libmyproject_c.so` through CFFI.
+binary and `sbcl.o`, and the saved core has to match that pair. The
+distro `sbcl` package is a separate compiler. It cannot load this core.
 
 
 Install
@@ -36,25 +36,9 @@ the script will keep using it and the project configure will stop.
 Uninstall that cmake, or take it off `PATH`, and let the script fetch
 3.31.8.
 
-Python is optional. The Lisp hosts build without it. `python3-dev`,
-`python3-venv`, and `python3-pip` are only for the pybind11 module and
-`./build/bin/app`.
-
-Debian does not install a `python` command. Use `python3`. A virtualenv
-created with `python3 -m venv` adds `python` inside `.venv/bin` only.
-Do not add a shell alias for that name. If `.venv` was created for a
-Python that is no longer installed, `source .venv/bin/activate` leaves
-`python` missing. Remove that directory and create it again.
-
-    sudo apt install -y python3-dev python3-venv python3-pip
-    rm -rf .venv
-    python3 -m venv .venv
-    .venv/bin/python3 -m pip install --upgrade pybind11
-    source .venv/bin/activate
-
-You do not need the distro `sbcl` package to build or run `lisp_host`
-or `lisp_plane_host`. Install it only when you want
-`bindings/lisp/test.lisp` to call into `libmyproject_c.so`.
+You do not need the distro `sbcl` package to build or run
+`lisp_plane_host`. The linkable runtime under `.local/sbcl` is the
+one the worker embeds.
 
 
 Build
@@ -73,47 +57,26 @@ After that, incremental rebuilds are:
 
 Run:
 
-    ./build/bin/lisp_host          # dev: one image, blocking queue
-    ./build/bin/lisp_plane_host    # N processes, rings, capped pools
-
-`lisp_host` loads `build/bin/myproject.core`. Startup fills the C
-function pointers and returns to C. `myproject_lisp_spawn` is a dev
-probe: it starts SBCL threads on that one heap. Pass cohort 1 to run
-immediately, or N and spawn the whole cohort before joining any of
-them. That probe is not the scheduler. `lisp_plane_host` is.
+    ./build/bin/lisp_plane_host    # supervisor, workers, rings, capped pools
 
 Each `lisp_worker` is one SBCL process: one heap, one stop-the-world
 GC, a capped thread pool, and a bounded mailbox. `lisp_plane_host`
-does not link the SBCL runtime. Read the GC counters it prints before
-raising the pool size.
-
-With the venv active and `pybind11` installed, `./build.sh` also
-builds `./build/bin/app` and the Python module. From `build/`:
-
-    ./bin/app
-    python -c "import sys; sys.path.append('bin'); import myproject as m; \
-               print(m.add(10, 20), m.greet('Colin'))"
-
-CFFI, after a distro SBCL and Quicklisp are installed for that
-direction only:
-
-    sbcl --script bindings/lisp/test.lisp
-
+does not link the SBCL runtime. It publishes POD messages and reads
+POD replies. Inside the worker, pool threads call `myproject_add` and
+`myproject_mul`. Read the GC counters it prints before raising the
+pool size.
 
 Layout
 ------
 
     include/lisp_plane.h          supervisor API, diagram, do-not list
-    include/myproject_lisp.h      dev host: one embedded image
+    include/myproject_lisp.h      worker: start the image, run ingress
     src/c/lisp_plane.c            rings, pin, process supervisor
     src/c/lisp_worker.c           one SBCL process
-    src/c/lisp_runtime.c          dev queue onto lisp-main
+    src/c/lisp_runtime.c          lisp-main, pool exports, C symbols Lisp calls
     src/lisp/image.lisp           pool, mailbox, arenas, compile gate
-    src/cpp/lisp_host.cpp         dev driver
     src/cpp/lisp_plane_host.cpp   wire-plane driver
     scripts/build-sbcl-runtime.sh linkable SBCL into .local/sbcl
-    bindings/lisp/                CFFI the other way, Lisp loads the C library
-    bindings/python/              pybind11, optional
 
 `.local/` and `build/` are generated. The core in `build/bin/` belongs
 to the SBCL in `.local/sbcl`.
@@ -123,11 +86,10 @@ Adding a function
 -----------------
 
 C: declare it in `include/myproject.h`, implement it in `src/c/`.
-C++: `include/myproject.hpp` and `src/cpp/`.
-Python: register it in `bindings/python/python_bindings.cpp`.
-Lisp calling C: call the exported name from the copied `.so` via CFFI.
-C calling Lisp on the wire: add a POD field or op on `mp_msg`, handle
-it in the pool in `src/lisp/image.lisp`, and keep the wire on
+Link the symbol into `lisp_worker` the way `myproject_add` is linked,
+and call it from Lisp with `sb-alien:define-alien-routine`.
+A new decision on the wire is a POD field or op on `mp_msg`. Handle it
+in `call-dispatch` in `src/lisp/image.lisp`. The wire stays on
 `mp_plane_try_send`. A hot decision that has stopped changing belongs
 in a function installed with `mp_wire_install`.
 

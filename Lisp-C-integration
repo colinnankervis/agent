@@ -24,7 +24,7 @@ bytes_since_ready was about 32MB in each image. That counter is SBCL's bytes_all
 
 This machine's /dev/shm is not writable, so each ring pair is a MAP_SHARED memfd handed to that worker. The layout is still one single-producer, single-consumer pair per process, 1024 slots of 64 bytes.
 
-The dev host is unchanged in role. ./build/bin/lisp_host still owns one embedded image and blocks on lisp-main. Both binaries passed on the new core.
+./build/bin/lisp_plane_host is the supervisor. It does not link SBCL. Each worker is a fresh process with one image.
 
 Where it lives:
 
@@ -38,7 +38,7 @@ mp_plane_start(nworkers, pool_size, core) is how you attach more images. Pool si
 
 Use the C++ process for anything that has to finish on the wire's clock, and use a Lisp process for anything that can finish a tick later. A Lisp image is a worker you shard, the way you would shard by book or strategy, with its own heap and its own garbage collector.
 
-The wire thread owns the NIC, the parse, the book, and the timers. It is pinned, it uses memory it allocated up front, and the only Lisp-shaped call on that thread is mp_wire_call, which runs a function already installed in the C++ process. Anything still being decided in Lisp goes out through mp_plane_try_send in a batch and the wire does not wait for the answer. ./build/bin/lisp_host is where you prove a function. mp_plane_start is where that function becomes a task.
+The wire thread owns the NIC, the parse, the book, and the timers. It is pinned, it uses memory it allocated up front, and the only Lisp-shaped call on that thread is mp_wire_call, which runs a function already installed in the C++ process. Anything still being decided in Lisp goes out through mp_plane_try_send in a batch and the wire does not wait for the answer. mp_plane_start is where that work becomes a task on a worker.
 
 Do
 
@@ -66,6 +66,6 @@ DO NOT
 • Share a mutable Lisp graph on the hot path. Cross the process boundary only with the plain slots in the rings.
 • Put the exchange behind a chatty RPC or the old blocking submit(). A full ring drops, counts the drop, and the wire continues.
 • Embed Lisp on every C++ worker, or fork after initialize_lisp. The supervisor does not link the SBCL runtime.
-• Treat myproject_lisp_spawn as the scheduler. It only proves that several SBCL threads can run at once on one heap.
+• Call into Lisp by name from C. The worker's ingress loop is the only C code that enters the image, and it only feeds the pool.
 • Install a Lisp function pointer in the wire process. A pointer is valid only in the image that made it. The wire calls mp_wire_install. Moving code across means a shared object loaded off the tick path.
 • Keep an object allocated in the per-tick arena. The arena is rewound after the task. Replies are unboxed integers in preallocated cells.

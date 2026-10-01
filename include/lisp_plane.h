@@ -31,9 +31,9 @@
  *   is full. The wire keeps going.
  * - Embed this runtime on every C++ worker, or fork after initialize_lisp.
  *   The supervisor is a C++ process. Each SBCL image is its own process.
- * - Treat myproject_lisp_spawn, or one host thread owning one image, as
- *   the production scheduler. That path is the dev proof that several
- *   SBCL threads can run at once inside a single heap.
+ * - Call into Lisp by name from C. The worker's ingress loop is the
+ *   only C code that enters the image, and it only feeds the pool.
+ *   Decisions run on pool threads. Those threads call C.
  * - Install a Lisp function pointer in the wire process. A pointer is
  *   only valid in the image that created it. The wire calls a function
  *   installed with mp_wire_install. Moving code across the boundary is a

@@ -1,13 +1,10 @@
-;;;; Application image.
+;;;; Application image for one lisp_worker process.
 ;;;;
-;;;; The dev host embeds one image and calls the add/mul/spawn exports on
-;;;; the thread that ran initialize_lisp. That is one heap and one
-;;;; stop-the-world GC. It is not the production concurrency model.
-;;;;
-;;;; Production is lisp_worker: one process per image, a capped sb-thread
-;;;; pool, and a bounded mailbox. C++ talks to the process through the
-;;;; shared-memory rings in lisp_plane.h. The wire thread never calls
-;;;; these exports.
+;;;; Lisp stays in this process. lisp-main is ingress: it starts the
+;;;; capped pool and moves POD messages between the ring and the mailbox.
+;;;; Pool threads call C (myproject_add, myproject_mul, myproject_pin_self).
+;;;; C does not call an arbitrary Lisp function. The supervisor never
+;;;; links this image; it exchanges rings with the worker process.
 ;;;;
 ;;;; Do not:
 ;;;; - Start an sb-thread per order, request, or tick. The pool size is
@@ -21,8 +18,6 @@
 ;;;;   workers. Tasks and replies are unboxed slots in preallocated cells.
 ;;;; - Cons inside the per-tick arena and store that object. The arena is
 ;;;;   rewound after the task. Only the integer result escapes.
-;;;; - Treat the spawn/join exports as the scheduler. They exist so the
-;;;;   dev host can show that several SBCL threads run at once.
 
 (defpackage #:myproject-lisp
   (:use #:cl)
@@ -184,10 +179,19 @@ so two images compile independently and two callers in one image do not."
           (values id status result t))
         (values 0 0 0 nil))))
 
+(sb-alien:define-alien-routine ("myproject_add" %c-add) sb-alien:int
+  (a sb-alien:int)
+  (b sb-alien:int))
+
+(sb-alien:define-alien-routine ("myproject_mul" %c-mul) sb-alien:int
+  (a sb-alien:int)
+  (b sb-alien:int))
+
 (defun call-dispatch (op a b)
+  ;; The opcode arrived on the ring. Lisp calls the C function.
   (declare (fixnum op a b))
-  (cond ((= op 1) (values (+ a b) 0))
-        ((= op 2) (values (* a b) 0))
+  (cond ((= op 1) (values (%c-add a b) 0))
+        ((= op 2) (values (%c-mul a b) 0))
         (t (values 0 -1))))
 
 (defun fit-i32 (value status)
@@ -379,99 +383,11 @@ so two images compile independently and two callers in one image do not."
               (sb-alien:deref arenas) (if (plusp (mp-counters-arenas *counters*)) 1 0))
         0)))
 
-(sb-alien:define-alien-callable mp-lisp-add-impl sb-alien:int
-    ((a sb-alien:int)
-     (b sb-alien:int))
-  (+ a b))
-
-(sb-alien:define-alien-callable mp-lisp-mul-impl sb-alien:int
-    ((a sb-alien:int)
-     (b sb-alien:int))
-  (* a b))
-
-(sb-alien:define-alien-callable mp-lisp-thread-add-impl sb-alien:int
-    ((a sb-alien:int)
-     (b sb-alien:int))
-  (let ((worker (sb-thread:make-thread
-                 (lambda ()
-                   (format t "[lisp thread ~A] ~D + ~D~%"
-                           sb-thread:*current-thread* a b)
-                   (finish-output)
-                   (+ a b))
-                 :name "myproject-worker")))
-    (sb-thread:join-thread worker)))
-
-;;; Dev probe only. Each call creates one SBCL thread. Do not use this
-;;; as the production scheduler; the pool above is fixed-size.
-(defvar *worker-lock* (sb-thread:make-mutex :name "myproject-workers"))
-(defvar *worker-arrived* (sb-thread:make-waitqueue :name "myproject-arrived"))
-(defvar *in-flight* 0)
-(defvar *arrived* 0)
-(defvar *peak-in-flight* 0)
-(defvar *next-worker-id* 0)
-(defvar *workers* (make-hash-table))
-
-(defun note-arrival (cohort)
-  ;; *arrived* only increases. Waiting on *in-flight* would deadlock if a
-  ;; fast sibling finished and decremented before the others woke up.
-  (sb-thread:with-mutex (*worker-lock*)
-    (incf *in-flight*)
-    (incf *arrived*)
-    (setf *peak-in-flight* (max *peak-in-flight* *in-flight*))
-    (sb-thread:condition-broadcast *worker-arrived*)
-    (loop while (< *arrived* cohort)
-          do (sb-thread:condition-wait *worker-arrived* *worker-lock*))))
-
-(defun note-exit ()
-  (sb-thread:with-mutex (*worker-lock*)
-    (decf *in-flight*)))
-
-(sb-alien:define-alien-callable mp-lisp-spawn-impl sb-alien:int
-    ((a sb-alien:int)
-     (b sb-alien:int)
-     (cohort sb-alien:int))
-  (let* ((cohort (max cohort 1))
-         (id (sb-thread:with-mutex (*worker-lock*) (incf *next-worker-id*)))
-         (thread (sb-thread:make-thread
-                  (lambda ()
-                    (format t "[lisp thread ~A] in cohort of ~D, ~D + ~D~%"
-                            sb-thread:*current-thread* cohort a b)
-                    (finish-output)
-                    (note-arrival cohort)
-                    (unwind-protect (+ a b)
-                      (note-exit)))
-                  :name (format nil "myproject-worker-~D" id))))
-    (setf (gethash id *workers*) thread)
-    id))
-
-(sb-alien:define-alien-callable mp-lisp-join-impl sb-alien:int
-    ((id sb-alien:int))
-  (let ((thread (gethash id *workers*)))
-    (cond
-      ((null thread) -1)
-      (t
-       (remhash id *workers*)
-       (handler-case (sb-thread:join-thread thread)
-         (error (condition)
-           (format *error-output* "[lisp] join ~D failed: ~A~%" id condition)
-           (finish-output *error-output*)
-           -1))))))
-
-(sb-alien:define-alien-callable mp-lisp-peak-impl sb-alien:int
-    ()
-  *peak-in-flight*)
-
 (defun save-image (path)
-  "Write the core the C host passes to initialize_lisp."
+  "Write the core lisp_worker passes to initialize_lisp."
   (sb-ext:save-lisp-and-die
    path
-   :callable-exports '(mp-lisp-add-impl
-                       mp-lisp-mul-impl
-                       mp-lisp-thread-add-impl
-                       mp-lisp-spawn-impl
-                       mp-lisp-join-impl
-                       mp-lisp-peak-impl
-                       mp-lisp-pool-start-impl
+   :callable-exports '(mp-lisp-pool-start-impl
                        mp-lisp-post-task-impl
                        mp-lisp-poll-reply-impl
                        mp-lisp-pool-stop-impl
