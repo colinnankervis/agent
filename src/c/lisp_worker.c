@@ -9,7 +9,7 @@
    See the do-not list in include/lisp_plane.h. */
 
 #include "lisp_plane_internal.h"
-#include "myproject_lisp.h"
+#include "agent_lisp.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -19,55 +19,55 @@
 #include <time.h>
 #include <unistd.h>
 
-extern int (*mp_lisp_pool_start_impl)(int, int);
-extern int (*mp_lisp_post_task_impl)(unsigned long, int, int, int);
-extern int (*mp_lisp_poll_reply_impl)(unsigned long *, int *, int *);
-extern int (*mp_lisp_pool_stop_impl)(void);
-extern int (*mp_lisp_gc_sample_impl)(unsigned long *, unsigned long *,
+extern int (*agent_lisp_pool_start_impl)(int, int);
+extern int (*agent_lisp_post_task_impl)(unsigned long, int, int, int);
+extern int (*agent_lisp_poll_reply_impl)(unsigned long *, int *, int *);
+extern int (*agent_lisp_pool_stop_impl)(void);
+extern int (*agent_lisp_gc_sample_impl)(unsigned long *, unsigned long *,
                                     unsigned long *, unsigned long *,
                                     unsigned long *, unsigned long *,
                                     int *);
 
 struct serve_ctx {
-    struct mp_region *region;
+    struct plane_region *region;
     int pool_size;
     int cpu;
     int pool_cpu;
     int failed;
-    struct mp_msg hold[32];
+    struct plane_msg hold[32];
     uint32_t hold_n;
 };
 
-static void publish_sample(struct mp_control *control) {
+static void publish_sample(struct plane_control *control) {
     unsigned long last = 0, max_ns = 0, count = 0, bytes = 0, tasks = 0, full = 0;
     int arenas = 0;
-    if (!mp_lisp_gc_sample_impl) {
+    if (!agent_lisp_gc_sample_impl) {
         return;
     }
-    if (mp_lisp_gc_sample_impl(&last, &max_ns, &count, &bytes, &tasks, &full, &arenas) != 0) {
+    if (agent_lisp_gc_sample_impl(&last, &max_ns, &count, &bytes, &tasks, &full, &arenas) != 0) {
         return;
     }
-    mp_control_set_sample(control, last, max_ns, count, bytes, tasks, full, arenas);
+    plane_control_set_sample(control, last, max_ns, count, bytes, tasks, full, arenas);
 }
 
 static uint32_t pump_inbound(struct serve_ctx *ctx) {
-    struct mp_msg batch[32];
+    struct plane_msg batch[32];
     uint32_t got = 0;
-    if (mp_ring_peek(mp_region_inbound(ctx->region), batch, 32, &got) != 0 || got == 0) {
+    if (plane_ring_peek(plane_region_inbound(ctx->region), batch, 32, &got) != 0 || got == 0) {
         return 0;
     }
     uint32_t accepted = 0;
     for (uint32_t i = 0; i < got; i++) {
         /* 1 means the mailbox is full. Leave the rest in the ring so the
            C++ producer observes backpressure instead of a silent drop. */
-        int rc = mp_lisp_post_task_impl(batch[i].id, batch[i].op, batch[i].a, batch[i].b);
+        int rc = agent_lisp_post_task_impl(batch[i].id, batch[i].op, batch[i].a, batch[i].b);
         if (rc != 0) {
             break;
         }
         accepted++;
     }
     if (accepted > 0) {
-        mp_ring_commit(mp_region_inbound(ctx->region), accepted);
+        plane_ring_commit(plane_region_inbound(ctx->region), accepted);
     }
     return accepted;
 }
@@ -77,14 +77,14 @@ static void write_hold(struct serve_ctx *ctx) {
         return;
     }
     uint32_t wrote = 0;
-    int rc = mp_ring_write(mp_region_outbound(ctx->region), ctx->hold, ctx->hold_n, &wrote);
+    int rc = plane_ring_write(plane_region_outbound(ctx->region), ctx->hold, ctx->hold_n, &wrote);
     if (rc == -3) {
         ctx->failed = 1;
         return;
     }
     if (wrote > 0 && wrote < ctx->hold_n) {
         memmove(ctx->hold, ctx->hold + wrote,
-                (ctx->hold_n - wrote) * sizeof(struct mp_msg));
+                (ctx->hold_n - wrote) * sizeof(struct plane_msg));
     }
     if (wrote > 0) {
         ctx->hold_n -= wrote;
@@ -96,10 +96,10 @@ static void pull_replies(struct serve_ctx *ctx) {
         unsigned long id = 0;
         int status = 0;
         int result = 0;
-        if (!mp_lisp_poll_reply_impl(&id, &status, &result)) {
+        if (!agent_lisp_poll_reply_impl(&id, &status, &result)) {
             break;
         }
-        struct mp_msg *msg = &ctx->hold[ctx->hold_n++];
+        struct plane_msg *msg = &ctx->hold[ctx->hold_n++];
         memset(msg, 0, sizeof *msg);
         msg->id = id;
         msg->status = status;
@@ -120,29 +120,29 @@ static void pump(struct serve_ctx *ctx, int *progress) {
 
 static void serve(void *arg) {
     struct serve_ctx *ctx = arg;
-    struct mp_control *control = mp_region_control(ctx->region);
-    int pinned = myproject_pin_self(ctx->cpu);
+    struct plane_control *control = plane_region_control(ctx->region);
+    int pinned = agent_pin_self(ctx->cpu);
     /* Published before READY, so the parent's acquire load of the state
        sees the cpu this ingress thread actually got. */
-    mp_control_set_pin(control, ctx->cpu, pinned);
+    plane_control_set_pin(control, ctx->cpu, pinned);
 
-    if (!mp_lisp_pool_start_impl
-        || mp_lisp_pool_start_impl(ctx->pool_size, ctx->pool_cpu) != 0) {
+    if (!agent_lisp_pool_start_impl
+        || agent_lisp_pool_start_impl(ctx->pool_size, ctx->pool_cpu) != 0) {
         ctx->failed = 1;
-        mp_control_store_state(control, MP_STATE_DEAD);
+        plane_control_store_state(control, PLANE_STATE_DEAD);
         return;
     }
     publish_sample(control);
-    if (mp_control_cas_state(control, MP_STATE_INIT, MP_STATE_READY) != 0) {
-        mp_lisp_pool_stop_impl();
-        mp_control_store_state(control, MP_STATE_DEAD);
+    if (plane_control_cas_state(control, PLANE_STATE_INIT, PLANE_STATE_READY) != 0) {
+        agent_lisp_pool_stop_impl();
+        plane_control_store_state(control, PLANE_STATE_DEAD);
         ctx->failed = 1;
         return;
     }
 
     int spins = 0;
     unsigned loops = 0;
-    while (mp_control_state(control) == MP_STATE_READY && !ctx->failed) {
+    while (plane_control_state(control) == PLANE_STATE_READY && !ctx->failed) {
         int progress = 0;
         pump(ctx, &progress);
         if ((++loops & 63u) == 0u) {
@@ -165,15 +165,15 @@ static void serve(void *arg) {
         }
     }
 
-    if (mp_lisp_pool_stop_impl) {
-        mp_lisp_pool_stop_impl();
+    if (agent_lisp_pool_stop_impl) {
+        agent_lisp_pool_stop_impl();
     }
     for (int i = 0; i < 8; i++) {
         pull_replies(ctx);
         write_hold(ctx);
     }
     publish_sample(control);
-    mp_control_store_state(control, MP_STATE_DEAD);
+    plane_control_store_state(control, PLANE_STATE_DEAD);
 }
 
 static const char *arg_value(int argc, char **argv, const char *flag) {
@@ -204,15 +204,15 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    struct mp_region *region = mp_region_from_fd(atoi(fd_s));
+    struct plane_region *region = plane_region_from_fd(atoi(fd_s));
     if (!region) {
         return 1;
     }
-    if (myproject_lisp_start(core) != 0) {
+    if (agent_lisp_start(core) != 0) {
         fprintf(stderr, "lisp worker %s: %s\n", index_s ? index_s : "?",
-                myproject_lisp_last_error());
-        mp_control_store_state(mp_region_control(region), MP_STATE_DEAD);
-        mp_region_close(region);
+                agent_lisp_last_error());
+        plane_control_store_state(plane_region_control(region), PLANE_STATE_DEAD);
+        plane_region_close(region);
         return 1;
     }
 
@@ -222,8 +222,8 @@ int main(int argc, char **argv) {
     ctx.pool_size = atoi(pool_s);
     ctx.cpu = atoi(cpu_s);
     ctx.pool_cpu = atoi(pool_cpu_s);
-    int rc = myproject_lisp_on_main(serve, &ctx);
-    mp_region_close(region);
+    int rc = agent_lisp_on_main(serve, &ctx);
+    plane_region_close(region);
     if (rc != 0 || ctx.failed) {
         return 1;
     }

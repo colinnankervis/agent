@@ -2,7 +2,7 @@
 ;;;;
 ;;;; Lisp stays in this process. lisp-main is ingress: it starts the
 ;;;; capped pool and moves POD messages between the ring and the mailbox.
-;;;; Pool threads call C (myproject_add, myproject_mul, myproject_pin_self).
+;;;; Pool threads call C (agent_add, agent_mul, agent_pin_self).
 ;;;; C does not call an arbitrary Lisp function. The supervisor never
 ;;;; links this image; it exchanges rings with the worker process.
 ;;;;
@@ -19,15 +19,15 @@
 ;;;; - Cons inside the per-tick arena and store that object. The arena is
 ;;;;   rewound after the task. Only the integer result escapes.
 
-(defpackage #:myproject-lisp
+(defpackage #:agent-lisp
   (:use #:cl)
   (:export #:save-image
            #:compile-off-tick))
 
-(in-package #:myproject-lisp)
+(in-package #:agent-lisp)
 
 (defconstant +pool-max+ 8
-  "Keep this equal to MP_LISP_POOL_MAX. One image does not get a large pool.")
+  "Keep this equal to PLANE_POOL_MAX. One image does not get a large pool.")
 (defconstant +mailbox-cap+ 1024)
 (defconstant +mailbox-mask+ (1- +mailbox-cap+))
 
@@ -53,7 +53,7 @@
 (defvar *gc-count* 0)
 (defvar *bytes-base* nil)
 
-(defstruct (mp-cell (:constructor make-mp-cell))
+(defstruct (agent-cell (:constructor make-agent-cell))
   (id 0 :type (unsigned-byte 64))
   (op 0 :type fixnum)
   (a 0 :type fixnum)
@@ -63,14 +63,14 @@
 
 ;; atomic-incf accepts structure slots, not specials. Word-sized so the
 ;; workers can bump the counters without taking the mailbox lock.
-(defstruct (mp-counters (:constructor make-mp-counters))
+(defstruct (agent-counters (:constructor make-agent-counters))
   (tasks 0 :type sb-ext:word)
   (mailbox-full 0 :type sb-ext:word)
   (arenas 0 :type sb-ext:word))
 
 (defvar *counters* nil)
 
-(sb-alien:define-alien-routine ("myproject_pin_self" %pin-self) sb-alien:int
+(sb-alien:define-alien-routine ("agent_pin_self" %pin-self) sb-alien:int
   (cpu sb-alien:int))
 
 (defun note-gc ()
@@ -92,20 +92,20 @@
 
 (defun ensure-runtime ()
   (unless *counters*
-    (setf *counters* (make-mp-counters)))
+    (setf *counters* (make-agent-counters)))
   (unless *task-lock*
-    (setf *task-lock* (sb-thread:make-mutex :name "mp-tasks")
-          *task-cv* (sb-thread:make-waitqueue :name "mp-tasks")
-          *reply-lock* (sb-thread:make-mutex :name "mp-replies")
-          *reply-space* (sb-thread:make-waitqueue :name "mp-reply-space")
-          *compile-gate* (sb-thread:make-mutex :name "mp-compile")
-          *gc-lock* (sb-thread:make-mutex :name "mp-gc")))
+    (setf *task-lock* (sb-thread:make-mutex :name "agent-tasks")
+          *task-cv* (sb-thread:make-waitqueue :name "agent-tasks")
+          *reply-lock* (sb-thread:make-mutex :name "agent-replies")
+          *reply-space* (sb-thread:make-waitqueue :name "agent-reply-space")
+          *compile-gate* (sb-thread:make-mutex :name "agent-compile")
+          *gc-lock* (sb-thread:make-mutex :name "agent-gc")))
   (unless *task-cells*
     (setf *task-cells* (make-array +mailbox-cap+)
           *reply-cells* (make-array +mailbox-cap+))
     (dotimes (i +mailbox-cap+)
-      (setf (svref *task-cells* i) (make-mp-cell)
-            (svref *reply-cells* i) (make-mp-cell)))))
+      (setf (svref *task-cells* i) (make-agent-cell)
+            (svref *reply-cells* i) (make-agent-cell)))))
 
 (defun clamp-pool (n)
   (min +pool-max+ (max 1 (if (numberp n) (floor n) 1))))
@@ -127,13 +127,13 @@ so two images compile independently and two callers in one image do not."
     (when *stop*
       (return-from mailbox-post -1))
     (when (>= (- *task-tail* *task-head*) +mailbox-cap+)
-      (sb-ext:atomic-incf (mp-counters-mailbox-full *counters*))
+      (sb-ext:atomic-incf (agent-counters-mailbox-full *counters*))
       (return-from mailbox-post 1))
     (let ((cell (svref *task-cells* (logand *task-tail* +mailbox-mask+))))
-      (setf (mp-cell-id cell) id
-            (mp-cell-op cell) op
-            (mp-cell-a cell) a
-            (mp-cell-b cell) b)
+      (setf (agent-cell-id cell) id
+            (agent-cell-op cell) op
+            (agent-cell-a cell) a
+            (agent-cell-b cell) b)
       (incf *task-tail*))
     (sb-thread:condition-broadcast *task-cv*))
   0)
@@ -143,10 +143,10 @@ so two images compile independently and two callers in one image do not."
     (loop
       (when (> *task-tail* *task-head*)
         (let* ((cell (svref *task-cells* (logand *task-head* +mailbox-mask+)))
-               (id (mp-cell-id cell))
-               (op (mp-cell-op cell))
-               (a (mp-cell-a cell))
-               (b (mp-cell-b cell)))
+               (id (agent-cell-id cell))
+               (op (agent-cell-op cell))
+               (a (agent-cell-a cell))
+               (b (agent-cell-b cell)))
           (incf *task-head*)
           (return (values id op a b t))))
       (when *stop*
@@ -158,9 +158,9 @@ so two images compile independently and two callers in one image do not."
     (loop
       (when (< (- *reply-tail* *reply-head*) +mailbox-cap+)
         (let ((cell (svref *reply-cells* (logand *reply-tail* +mailbox-mask+))))
-          (setf (mp-cell-id cell) id
-                (mp-cell-status cell) status
-                (mp-cell-result cell) result)
+          (setf (agent-cell-id cell) id
+                (agent-cell-status cell) status
+                (agent-cell-result cell) result)
           (incf *reply-tail*))
         (return t))
       (when *stop*
@@ -171,19 +171,19 @@ so two images compile independently and two callers in one image do not."
   (sb-thread:with-mutex (*reply-lock*)
     (if (> *reply-tail* *reply-head*)
         (let* ((cell (svref *reply-cells* (logand *reply-head* +mailbox-mask+)))
-               (id (mp-cell-id cell))
-               (status (mp-cell-status cell))
-               (result (mp-cell-result cell)))
+               (id (agent-cell-id cell))
+               (status (agent-cell-status cell))
+               (result (agent-cell-result cell)))
           (incf *reply-head*)
           (sb-thread:condition-broadcast *reply-space*)
           (values id status result t))
         (values 0 0 0 nil))))
 
-(sb-alien:define-alien-routine ("myproject_add" %c-add) sb-alien:int
+(sb-alien:define-alien-routine ("agent_add" %c-add) sb-alien:int
   (a sb-alien:int)
   (b sb-alien:int))
 
-(sb-alien:define-alien-routine ("myproject_mul" %c-mul) sb-alien:int
+(sb-alien:define-alien-routine ("agent_mul" %c-mul) sb-alien:int
   (a sb-alien:int)
   (b sb-alien:int))
 
@@ -237,7 +237,7 @@ so two images compile independently and two callers in one image do not."
     (%pin-self cpu))
   (let ((arena (make-tick-arena)))
     (when arena
-      (sb-ext:atomic-incf (mp-counters-arenas *counters*))
+      (sb-ext:atomic-incf (agent-counters-arenas *counters*))
       ;; First touch charges the thread-local arena buffer. Do it before
       ;; the baseline so the burst's byte count is the work itself.
       #+arena-allocator
@@ -257,7 +257,7 @@ so two images compile independently and two callers in one image do not."
                (return))
              (multiple-value-bind (result status) (run-task arena op a b)
                (push-reply id status result)
-               (sb-ext:atomic-incf (mp-counters-tasks *counters*)))))
+               (sb-ext:atomic-incf (agent-counters-tasks *counters*)))))
       #+arena-allocator
       (when (sb-vm:arena-p arena)
         (sb-vm:destroy-arena arena)))))
@@ -272,9 +272,9 @@ so two images compile independently and two callers in one image do not."
           *task-tail* 0
           *reply-head* 0
           *reply-tail* 0
-          (mp-counters-tasks *counters*) 0
-          (mp-counters-mailbox-full *counters*) 0
-          (mp-counters-arenas *counters*) 0
+          (agent-counters-tasks *counters*) 0
+          (agent-counters-mailbox-full *counters*) 0
+          (agent-counters-arenas *counters*) 0
           *workers-ready* 0
           *bytes-base* nil)
     (sb-thread:with-mutex (*gc-lock*)
@@ -296,7 +296,7 @@ so two images compile independently and two callers in one image do not."
             (ordinal i))
         (push (sb-thread:make-thread
                (lambda () (worker-loop cpu))
-               :name (format nil "mp-pool-~D" ordinal))
+               :name (format nil "agent-pool-~D" ordinal))
               *threads*)))
     (sb-thread:with-mutex (*task-lock*)
       (loop while (< *workers-ready* n)
@@ -323,7 +323,7 @@ so two images compile independently and two callers in one image do not."
         ((> n #.(1- (ash 1 64))) #.(1- (ash 1 64)))
         (t n)))
 
-(sb-alien:define-alien-callable mp-lisp-pool-start-impl sb-alien:int
+(sb-alien:define-alien-callable agent-lisp-pool-start-impl sb-alien:int
     ((pool-size sb-alien:int)
      (cpu-base sb-alien:int))
   (handler-case
@@ -333,14 +333,14 @@ so two images compile independently and two callers in one image do not."
       (finish-output *error-output*)
       -1)))
 
-(sb-alien:define-alien-callable mp-lisp-post-task-impl sb-alien:int
+(sb-alien:define-alien-callable agent-lisp-post-task-impl sb-alien:int
     ((id sb-alien:unsigned-long)
      (op sb-alien:int)
      (a sb-alien:int)
      (b sb-alien:int))
   (mailbox-post id op a b))
 
-(sb-alien:define-alien-callable mp-lisp-poll-reply-impl sb-alien:int
+(sb-alien:define-alien-callable agent-lisp-poll-reply-impl sb-alien:int
     ((id (sb-alien:* sb-alien:unsigned-long))
      (status (sb-alien:* sb-alien:int))
      (result (sb-alien:* sb-alien:int)))
@@ -352,11 +352,11 @@ so two images compile independently and two callers in one image do not."
            1)
           (t 0))))
 
-(sb-alien:define-alien-callable mp-lisp-pool-stop-impl sb-alien:int
+(sb-alien:define-alien-callable agent-lisp-pool-stop-impl sb-alien:int
     ()
   (stop-pool))
 
-(sb-alien:define-alien-callable mp-lisp-gc-sample-impl sb-alien:int
+(sb-alien:define-alien-callable agent-lisp-gc-sample-impl sb-alien:int
     ((last-ns (sb-alien:* sb-alien:unsigned-long))
      (max-ns (sb-alien:* sb-alien:unsigned-long))
      (gc-count (sb-alien:* sb-alien:unsigned-long))
@@ -378,17 +378,17 @@ so two images compile independently and two callers in one image do not."
                                          (let* ((now (sb-ext:get-bytes-consed))
                                                 (base (or *bytes-base* now)))
                                            (- now base)))
-              (sb-alien:deref tasks) (clamp-u64 (mp-counters-tasks *counters*))
-              (sb-alien:deref mailbox-full) (clamp-u64 (mp-counters-mailbox-full *counters*))
-              (sb-alien:deref arenas) (if (plusp (mp-counters-arenas *counters*)) 1 0))
+              (sb-alien:deref tasks) (clamp-u64 (agent-counters-tasks *counters*))
+              (sb-alien:deref mailbox-full) (clamp-u64 (agent-counters-mailbox-full *counters*))
+              (sb-alien:deref arenas) (if (plusp (agent-counters-arenas *counters*)) 1 0))
         0)))
 
 (defun save-image (path)
   "Write the core lisp_worker passes to initialize_lisp."
   (sb-ext:save-lisp-and-die
    path
-   :callable-exports '(mp-lisp-pool-start-impl
-                       mp-lisp-post-task-impl
-                       mp-lisp-poll-reply-impl
-                       mp-lisp-pool-stop-impl
-                       mp-lisp-gc-sample-impl)))
+   :callable-exports '(agent-lisp-pool-start-impl
+                       agent-lisp-post-task-impl
+                       agent-lisp-poll-reply-impl
+                       agent-lisp-pool-stop-impl
+                       agent-lisp-gc-sample-impl)))

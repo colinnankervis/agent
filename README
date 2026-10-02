@@ -62,15 +62,15 @@ Run:
 Each `lisp_worker` is one SBCL process: one heap, one stop-the-world
 GC, a capped thread pool, and a bounded mailbox. `lisp_plane_host`
 does not link the SBCL runtime. It publishes POD messages and reads
-POD replies. Inside the worker, pool threads call `myproject_add` and
-`myproject_mul`. Read the GC counters it prints before raising the
+POD replies. Inside the worker, pool threads call `agent_add` and
+`agent_mul`. Read the GC counters it prints before raising the
 pool size.
 
 Layout
 ------
 
     include/lisp_plane.h          supervisor API, diagram, do-not list
-    include/myproject_lisp.h      worker: start the image, run ingress
+    include/agent_lisp.h      worker: start the image, run ingress
     src/c/lisp_plane.c            rings, pin, process supervisor
     src/c/lisp_worker.c           one SBCL process
     src/c/lisp_runtime.c          lisp-main, pool exports, C symbols Lisp calls
@@ -85,12 +85,12 @@ to the SBCL in `.local/sbcl`.
 Adding a function
 -----------------
 
-C: declare it in `include/myproject.h`, implement it in `src/c/`.
-Link the symbol into `lisp_worker` the way `myproject_add` is linked,
+C: declare it in `include/agent.h`, implement it in `src/c/`.
+Link the symbol into `lisp_worker` the way `agent_add` is linked,
 and call it from Lisp with `sb-alien:define-alien-routine`.
-A new decision on the wire is a POD field or op on `mp_msg`. Handle it
+A new decision on the wire is a POD field or op on `plane_msg`. Handle it
 in `call-dispatch` in `src/lisp/image.lisp`. The wire stays on
-`mp_plane_try_send`. A hot decision that has stopped changing belongs
-in a function installed with `mp_wire_install`.
+`plane_try_send`. A hot decision that has stopped changing belongs
+in a function installed with `plane_wire_install`.
 
 Rebuild with `ninja -C build`.

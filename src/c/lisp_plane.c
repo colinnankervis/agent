@@ -24,20 +24,20 @@
 
 extern char **environ;
 
-#ifndef MYPROJECT_LISP_CORE_DEFAULT
-#define MYPROJECT_LISP_CORE_DEFAULT ""
+#ifndef AGENT_LISP_CORE_DEFAULT
+#define AGENT_LISP_CORE_DEFAULT ""
 #endif
-#ifndef MYPROJECT_LISP_WORKER_DEFAULT
-#define MYPROJECT_LISP_WORKER_DEFAULT ""
+#ifndef AGENT_LISP_WORKER_DEFAULT
+#define AGENT_LISP_WORKER_DEFAULT ""
 #endif
 
-#define MP_CTL_MAGIC 0x4D504354u
-#define MP_RING_MAGIC 0x4D505247u
-#define MP_PLANE_VERSION 1u
+#define PLANE_CTL_MAGIC 0x4D504354u
+#define PLANE_RING_MAGIC 0x4D505247u
+#define PLANE_VERSION 1u
 
 /* Shared with the worker process. Head and tail sit on their own
    cache lines. Slots start on the next line. Both sides are this ABI. */
-struct mp_ring {
+struct plane_ring {
     uint32_t magic;
     uint32_t capacity;
     uint32_t mask;
@@ -51,10 +51,10 @@ struct mp_ring {
     uint8_t _align_head[56];
     uint64_t head;
     uint8_t _align_slots[56];
-    struct mp_msg slots[];
+    struct plane_msg slots[];
 };
 
-struct mp_control {
+struct plane_control {
     uint32_t magic;
     uint32_t version;
     uint32_t worker_index;
@@ -78,40 +78,40 @@ struct mp_control {
     uint8_t _pad[144];
 };
 
-_Static_assert(sizeof(struct mp_msg) == 64, "mp_msg slot");
-_Static_assert(offsetof(struct mp_ring, tail) == 64, "ring tail line");
-_Static_assert(offsetof(struct mp_ring, head) == 128, "ring head line");
-_Static_assert(offsetof(struct mp_ring, slots) == 192, "ring slots");
-_Static_assert(sizeof(struct mp_ring) == 192, "ring header");
-_Static_assert(sizeof(struct mp_control) == 256, "control block");
+_Static_assert(sizeof(struct plane_msg) == 64, "plane_msg slot");
+_Static_assert(offsetof(struct plane_ring, tail) == 64, "ring tail line");
+_Static_assert(offsetof(struct plane_ring, head) == 128, "ring head line");
+_Static_assert(offsetof(struct plane_ring, slots) == 192, "ring slots");
+_Static_assert(sizeof(struct plane_ring) == 192, "ring header");
+_Static_assert(sizeof(struct plane_control) == 256, "control block");
 _Static_assert(sizeof(unsigned long) == sizeof(uint64_t), "lp64");
 
-struct mp_region {
+struct plane_region {
     char name[64];
     int fd;
     void *base;
     size_t bytes;
-    struct mp_control *control;
-    struct mp_ring *inbound;
-    struct mp_ring *outbound;
+    struct plane_control *control;
+    struct plane_ring *inbound;
+    struct plane_ring *outbound;
 };
 
-struct mp_worker_slot {
-    struct mp_region *region;
+struct plane_worker_slot {
+    struct plane_region *region;
     pid_t pid;
 };
 
-struct mp_plane {
+struct plane {
     int nworkers;
     int pool_size;
     int reaped;
     char core_path[PATH_MAX];
-    struct mp_worker_slot workers[MP_LISP_WORKERS_MAX];
+    struct plane_worker_slot workers[PLANE_WORKERS_MAX];
 };
 
 static char plane_err[512];
-static struct mp_plane *g_plane;
-static mp_wire_fn wire_fn;
+static struct plane *g_plane;
+static plane_wire_fn wire_fn;
 static void *wire_ud;
 
 static void set_err(const char *fmt, ...) {
@@ -121,7 +121,7 @@ static void set_err(const char *fmt, ...) {
     va_end(ap);
 }
 
-const char *mp_plane_last_error(void) {
+const char *plane_last_error(void) {
     return plane_err;
 }
 
@@ -175,21 +175,21 @@ static int claim_owner(uint32_t *live, uint64_t *id) {
 }
 
 static size_t ring_bytes(uint32_t capacity) {
-    return sizeof(struct mp_ring) + (size_t)capacity * sizeof(struct mp_msg);
+    return sizeof(struct plane_ring) + (size_t)capacity * sizeof(struct plane_msg);
 }
 
-static int ring_init(struct mp_ring *ring, uint32_t capacity) {
+static int ring_init(struct plane_ring *ring, uint32_t capacity) {
     if (capacity == 0 || (capacity & (capacity - 1u)) != 0) {
         return -1;
     }
     memset(ring, 0, ring_bytes(capacity));
-    ring->magic = MP_RING_MAGIC;
+    ring->magic = PLANE_RING_MAGIC;
     ring->capacity = capacity;
     ring->mask = capacity - 1u;
     return 0;
 }
 
-static uint32_t ring_space(struct mp_ring *ring) {
+static uint32_t ring_space(struct plane_ring *ring) {
     uint64_t tail = __atomic_load_n(&ring->tail, __ATOMIC_RELAXED);
     uint64_t head = __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
     uint64_t used = tail - head;
@@ -201,12 +201,12 @@ static uint32_t ring_space(struct mp_ring *ring) {
 
 /* Single producer. Slot writes happen before the release store of tail,
    so the consumer's acquire load of tail sees the slots. */
-int mp_ring_write(struct mp_ring *ring, const struct mp_msg *msgs,
+int plane_ring_write(struct plane_ring *ring, const struct plane_msg *msgs,
                   uint32_t n, uint32_t *wrote) {
     if (wrote) {
         *wrote = 0;
     }
-    if (!ring || ring->magic != MP_RING_MAGIC || !msgs || !wrote) {
+    if (!ring || ring->magic != PLANE_RING_MAGIC || !msgs || !wrote) {
         return -2;
     }
     if (claim_owner(&ring->producer_live, &ring->producer_id) != 0) {
@@ -228,12 +228,12 @@ int mp_ring_write(struct mp_ring *ring, const struct mp_msg *msgs,
     return nwrite == n ? 0 : -1;
 }
 
-int mp_ring_peek(struct mp_ring *ring, struct mp_msg *dst, uint32_t maxn,
+int plane_ring_peek(struct plane_ring *ring, struct plane_msg *dst, uint32_t maxn,
                  uint32_t *got) {
     if (got) {
         *got = 0;
     }
-    if (!ring || ring->magic != MP_RING_MAGIC || !dst || !got) {
+    if (!ring || ring->magic != PLANE_RING_MAGIC || !dst || !got) {
         return -2;
     }
     if (claim_owner(&ring->consumer_live, &ring->consumer_id) != 0) {
@@ -252,16 +252,16 @@ int mp_ring_peek(struct mp_ring *ring, struct mp_msg *dst, uint32_t maxn,
     return 0;
 }
 
-void mp_ring_commit(struct mp_ring *ring, uint32_t n) {
+void plane_ring_commit(struct plane_ring *ring, uint32_t n) {
     uint64_t head = __atomic_load_n(&ring->head, __ATOMIC_RELAXED);
     __atomic_store_n(&ring->head, head + n, __ATOMIC_RELEASE);
 }
 
-uint32_t mp_ring_space(struct mp_ring *ring) {
+uint32_t plane_ring_space(struct plane_ring *ring) {
     return ring_space(ring);
 }
 
-static void region_unmap(struct mp_region *region) {
+static void region_unmap(struct plane_region *region) {
     if (!region) {
         return;
     }
@@ -274,14 +274,14 @@ static void region_unmap(struct mp_region *region) {
     free(region);
 }
 
-static struct mp_region *region_map(const char *label, int fd, size_t bytes) {
+static struct plane_region *region_map(const char *label, int fd, size_t bytes) {
     void *base = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (base == MAP_FAILED) {
         set_err("mmap %s failed: %s", label, strerror(errno));
         close(fd);
         return NULL;
     }
-    struct mp_region *region = calloc(1, sizeof *region);
+    struct plane_region *region = calloc(1, sizeof *region);
     if (!region) {
         set_err("out of memory mapping %s", label);
         munmap(base, bytes);
@@ -302,9 +302,9 @@ static int create_shared_fd(size_t bytes) {
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 1U
 #endif
-    int fd = memfd_create("mp-lisp", MFD_CLOEXEC);
+    int fd = memfd_create("agent-lisp", MFD_CLOEXEC);
     if (fd < 0) {
-        char path[] = "/tmp/mp-lisp-XXXXXX";
+        char path[] = "/tmp/agent-lisp-XXXXXX";
         fd = mkstemp(path);
         if (fd < 0) {
             set_err("memfd_create failed: %s", strerror(errno));
@@ -320,33 +320,33 @@ static int create_shared_fd(size_t bytes) {
     return fd;
 }
 
-struct mp_region *mp_region_create(uint32_t worker_index, uint32_t pool_size) {
-    uint32_t capacity = MP_LISP_RING_CAP;
+struct plane_region *plane_region_create(uint32_t worker_index, uint32_t pool_size) {
+    uint32_t capacity = PLANE_RING_CAP;
     size_t one = ring_bytes(capacity);
-    size_t bytes = sizeof(struct mp_control) + one + one;
+    size_t bytes = sizeof(struct plane_control) + one + one;
     int fd = create_shared_fd(bytes);
     if (fd < 0) {
         return NULL;
     }
     char label[32];
     snprintf(label, sizeof label, "worker-%u", worker_index);
-    struct mp_region *region = region_map(label, fd, bytes);
+    struct plane_region *region = region_map(label, fd, bytes);
     if (!region) {
         return NULL;
     }
     memset(region->base, 0, bytes);
-    struct mp_control *control = region->control;
-    control->magic = MP_CTL_MAGIC;
-    control->version = MP_PLANE_VERSION;
+    struct plane_control *control = region->control;
+    control->magic = PLANE_CTL_MAGIC;
+    control->version = PLANE_VERSION;
     control->worker_index = worker_index;
     control->pool_size = pool_size;
-    control->inbound_off = (uint32_t)sizeof(struct mp_control);
+    control->inbound_off = (uint32_t)sizeof(struct plane_control);
     control->outbound_off = control->inbound_off + (uint32_t)one;
     control->capacity = capacity;
     control->region_bytes = (uint32_t)bytes;
-    store_u32(&control->state, MP_STATE_INIT);
-    region->inbound = (struct mp_ring *)((uint8_t *)region->base + control->inbound_off);
-    region->outbound = (struct mp_ring *)((uint8_t *)region->base + control->outbound_off);
+    store_u32(&control->state, PLANE_STATE_INIT);
+    region->inbound = (struct plane_ring *)((uint8_t *)region->base + control->inbound_off);
+    region->outbound = (struct plane_ring *)((uint8_t *)region->base + control->outbound_off);
     if (ring_init(region->inbound, capacity) != 0 || ring_init(region->outbound, capacity) != 0) {
         set_err("ring init failed");
         region_unmap(region);
@@ -356,29 +356,29 @@ struct mp_region *mp_region_create(uint32_t worker_index, uint32_t pool_size) {
     return region;
 }
 
-struct mp_region *mp_region_from_fd(int fd) {
+struct plane_region *plane_region_from_fd(int fd) {
     struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(struct mp_control)) {
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(struct plane_control)) {
         fprintf(stderr, "lisp worker: shared-memory fd %d is not a ring\n", fd);
         if (fd >= 0) {
             close(fd);
         }
         return NULL;
     }
-    struct mp_region *region = region_map("parent", fd, (size_t)st.st_size);
+    struct plane_region *region = region_map("parent", fd, (size_t)st.st_size);
     if (!region) {
         fprintf(stderr, "lisp worker: %s\n", plane_err);
         return NULL;
     }
-    struct mp_control *control = region->control;
-    if (control->magic != MP_CTL_MAGIC || control->version != MP_PLANE_VERSION) {
+    struct plane_control *control = region->control;
+    if (control->magic != PLANE_CTL_MAGIC || control->version != PLANE_VERSION) {
         fprintf(stderr, "lisp worker: shared mapping has a bad control block\n");
         region_unmap(region);
         return NULL;
     }
-    region->inbound = (struct mp_ring *)((uint8_t *)region->base + control->inbound_off);
-    region->outbound = (struct mp_ring *)((uint8_t *)region->base + control->outbound_off);
-    if (region->inbound->magic != MP_RING_MAGIC || region->outbound->magic != MP_RING_MAGIC) {
+    region->inbound = (struct plane_ring *)((uint8_t *)region->base + control->inbound_off);
+    region->outbound = (struct plane_ring *)((uint8_t *)region->base + control->outbound_off);
+    if (region->inbound->magic != PLANE_RING_MAGIC || region->outbound->magic != PLANE_RING_MAGIC) {
         fprintf(stderr, "lisp worker: shared rings are not initialized\n");
         region_unmap(region);
         return NULL;
@@ -390,23 +390,23 @@ struct mp_region *mp_region_from_fd(int fd) {
     return region;
 }
 
-void mp_region_close(struct mp_region *region) {
+void plane_region_close(struct plane_region *region) {
     region_unmap(region);
 }
 
-struct mp_control *mp_region_control(struct mp_region *region) {
+struct plane_control *plane_region_control(struct plane_region *region) {
     return region ? region->control : NULL;
 }
 
-struct mp_ring *mp_region_inbound(struct mp_region *region) {
+struct plane_ring *plane_region_inbound(struct plane_region *region) {
     return region ? region->inbound : NULL;
 }
 
-struct mp_ring *mp_region_outbound(struct mp_region *region) {
+struct plane_ring *plane_region_outbound(struct plane_region *region) {
     return region ? region->outbound : NULL;
 }
 
-int myproject_pin_self(int cpu) {
+int agent_pin_self(int cpu) {
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu < 1) {
         return -1;
@@ -424,14 +424,14 @@ int myproject_pin_self(int cpu) {
     return cpu;
 }
 
-void mp_wire_install(mp_wire_fn fn, void *userdata) {
+void plane_wire_install(plane_wire_fn fn, void *userdata) {
     /* userdata is published by the release store of the function. */
     wire_ud = userdata;
     __atomic_store_n(&wire_fn, fn, __ATOMIC_RELEASE);
 }
 
-int mp_wire_call(int a, int b, int *result) {
-    mp_wire_fn fn = __atomic_load_n(&wire_fn, __ATOMIC_ACQUIRE);
+int plane_wire_call(int a, int b, int *result) {
+    plane_wire_fn fn = __atomic_load_n(&wire_fn, __ATOMIC_ACQUIRE);
     if (!fn || !result) {
         return -1;
     }
@@ -475,26 +475,26 @@ static int resolve_core(const char *requested, char *out, size_t outlen) {
         snprintf(out, outlen, "%s", requested);
         return 0;
     }
-    const char *env = getenv("MYPROJECT_LISP_CORE");
+    const char *env = getenv("AGENT_LISP_CORE");
     if (readable(env)) {
         snprintf(out, outlen, "%s", env);
         return 0;
     }
     char beside[PATH_MAX];
-    if (beside_exe("/myproject.core", beside, sizeof beside) == 0 && readable(beside)) {
+    if (beside_exe("/agent.core", beside, sizeof beside) == 0 && readable(beside)) {
         snprintf(out, outlen, "%s", beside);
         return 0;
     }
-    if (readable(MYPROJECT_LISP_CORE_DEFAULT)) {
-        snprintf(out, outlen, "%s", MYPROJECT_LISP_CORE_DEFAULT);
+    if (readable(AGENT_LISP_CORE_DEFAULT)) {
+        snprintf(out, outlen, "%s", AGENT_LISP_CORE_DEFAULT);
         return 0;
     }
-    set_err("Could not find myproject.core. Pass a path, or set MYPROJECT_LISP_CORE.");
+    set_err("Could not find agent.core. Pass a path, or set AGENT_LISP_CORE.");
     return -1;
 }
 
 static int resolve_worker(char *out, size_t outlen) {
-    const char *env = getenv("MYPROJECT_LISP_WORKER");
+    const char *env = getenv("AGENT_LISP_WORKER");
     if (executable(env)) {
         snprintf(out, outlen, "%s", env);
         return 0;
@@ -504,11 +504,11 @@ static int resolve_worker(char *out, size_t outlen) {
         snprintf(out, outlen, "%s", beside);
         return 0;
     }
-    if (executable(MYPROJECT_LISP_WORKER_DEFAULT)) {
-        snprintf(out, outlen, "%s", MYPROJECT_LISP_WORKER_DEFAULT);
+    if (executable(AGENT_LISP_WORKER_DEFAULT)) {
+        snprintf(out, outlen, "%s", AGENT_LISP_WORKER_DEFAULT);
         return 0;
     }
-    set_err("Could not find lisp_worker. Build it, or set MYPROJECT_LISP_WORKER.");
+    set_err("Could not find lisp_worker. Build it, or set AGENT_LISP_WORKER.");
     return -1;
 }
 
@@ -530,7 +530,7 @@ static void kill_and_reap(pid_t pid) {
     waitpid(pid, NULL, 0);
 }
 
-static int worker_alive(const struct mp_worker_slot *worker) {
+static int worker_alive(const struct plane_worker_slot *worker) {
     if (!worker || worker->pid <= 0) {
         return 0;
     }
@@ -540,22 +540,22 @@ static int worker_alive(const struct mp_worker_slot *worker) {
     return 1;
 }
 
-int mp_plane_stop(struct mp_plane *plane) {
+int plane_stop(struct plane *plane) {
     if (!plane || plane->reaped) {
         return 0;
     }
     for (int i = 0; i < plane->nworkers; i++) {
-        struct mp_worker_slot *worker = &plane->workers[i];
+        struct plane_worker_slot *worker = &plane->workers[i];
         if (!worker->region) {
             continue;
         }
         uint32_t state = load_u32(&worker->region->control->state);
-        if (state == MP_STATE_READY) {
-            store_u32(&worker->region->control->state, MP_STATE_STOP);
+        if (state == PLANE_STATE_READY) {
+            store_u32(&worker->region->control->state, PLANE_STATE_STOP);
         }
     }
     for (int i = 0; i < plane->nworkers; i++) {
-        struct mp_worker_slot *worker = &plane->workers[i];
+        struct plane_worker_slot *worker = &plane->workers[i];
         if (worker->pid <= 0) {
             continue;
         }
@@ -569,7 +569,7 @@ int mp_plane_stop(struct mp_plane *plane) {
             }
             if (worker->region) {
                 uint32_t state = load_u32(&worker->region->control->state);
-                if (state == MP_STATE_DEAD) {
+                if (state == PLANE_STATE_DEAD) {
                     /* Ingress has left Lisp. Give the process a moment to exit. */
                 }
             }
@@ -596,16 +596,16 @@ int mp_plane_stop(struct mp_plane *plane) {
 
 static void plane_atexit(void) {
     if (g_plane) {
-        mp_plane_stop(g_plane);
+        plane_stop(g_plane);
     }
 }
 
-static int wait_ready(struct mp_worker_slot *worker, int index) {
+static int wait_ready(struct plane_worker_slot *worker, int index) {
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
         uint32_t state = load_u32(&worker->region->control->state);
-        if (state == MP_STATE_READY) {
+        if (state == PLANE_STATE_READY) {
             return 0;
         }
         int status = 0;
@@ -615,7 +615,7 @@ static int wait_ready(struct mp_worker_slot *worker, int index) {
             set_err("lisp worker %d exited during boot (status %d)", index, status);
             return -1;
         }
-        if (state == MP_STATE_DEAD) {
+        if (state == PLANE_STATE_DEAD) {
             set_err("lisp worker %d marked itself dead during boot", index);
             return -1;
         }
@@ -632,22 +632,22 @@ static int wait_ready(struct mp_worker_slot *worker, int index) {
     }
 }
 
-int mp_plane_start(struct mp_plane **out, int nworkers, int pool_size, const char *core_path) {
+int plane_start(struct plane **out, int nworkers, int pool_size, const char *core_path) {
     if (out) {
         *out = NULL;
     }
-    if (!out || nworkers < 1 || nworkers > MP_LISP_WORKERS_MAX) {
-        set_err("worker count must be between 1 and %d", MP_LISP_WORKERS_MAX);
+    if (!out || nworkers < 1 || nworkers > PLANE_WORKERS_MAX) {
+        set_err("worker count must be between 1 and %d", PLANE_WORKERS_MAX);
         return -1;
     }
     if (pool_size < 1) {
         pool_size = 2;
     }
-    if (pool_size > MP_LISP_POOL_MAX) {
-        pool_size = MP_LISP_POOL_MAX;
+    if (pool_size > PLANE_POOL_MAX) {
+        pool_size = PLANE_POOL_MAX;
     }
 
-    struct mp_plane *plane = calloc(1, sizeof *plane);
+    struct plane *plane = calloc(1, sizeof *plane);
     if (!plane) {
         set_err("out of memory");
         return -1;
@@ -677,9 +677,9 @@ int mp_plane_start(struct mp_plane **out, int nworkers, int pool_size, const cha
     }
 
     for (int i = 0; i < nworkers; i++) {
-        struct mp_region *region = mp_region_create((uint32_t)i, (uint32_t)pool_size);
+        struct plane_region *region = plane_region_create((uint32_t)i, (uint32_t)pool_size);
         if (!region) {
-            mp_plane_stop(plane);
+            plane_stop(plane);
             free(plane);
             return -1;
         }
@@ -693,7 +693,7 @@ int mp_plane_start(struct mp_plane **out, int nworkers, int pool_size, const cha
         snprintf(pool_s, sizeof pool_s, "%d", pool_size);
         snprintf(cpu_s, sizeof cpu_s, "%d", ingress_cpu);
         snprintf(pool_cpu_s, sizeof pool_cpu_s, "%d", pool_cpu);
-        snprintf(fd_s, sizeof fd_s, "%d", MP_PLANE_FD);
+        snprintf(fd_s, sizeof fd_s, "%d", PLANE_FD);
         char *argv[] = {
             worker_path,
             "--index", index_s,
@@ -706,8 +706,8 @@ int mp_plane_start(struct mp_plane **out, int nworkers, int pool_size, const cha
         };
         posix_spawn_file_actions_t actions;
         posix_spawn_file_actions_init(&actions);
-        posix_spawn_file_actions_adddup2(&actions, region->fd, MP_PLANE_FD);
-        if (region->fd != MP_PLANE_FD) {
+        posix_spawn_file_actions_adddup2(&actions, region->fd, PLANE_FD);
+        if (region->fd != PLANE_FD) {
             posix_spawn_file_actions_addclose(&actions, region->fd);
         }
         pid_t pid = 0;
@@ -718,13 +718,13 @@ int mp_plane_start(struct mp_plane **out, int nworkers, int pool_size, const cha
         region->fd = -1;
         if (rc != 0) {
             set_err("posix_spawn %s failed: %s", worker_path, strerror(rc));
-            mp_plane_stop(plane);
+            plane_stop(plane);
             free(plane);
             return -1;
         }
         plane->workers[i].pid = pid;
         if (wait_ready(&plane->workers[i], i) != 0) {
-            mp_plane_stop(plane);
+            plane_stop(plane);
             free(plane);
             return -1;
         }
@@ -733,27 +733,27 @@ int mp_plane_start(struct mp_plane **out, int nworkers, int pool_size, const cha
     return 0;
 }
 
-uint32_t mp_control_state(struct mp_control *control) {
+uint32_t plane_control_state(struct plane_control *control) {
     return load_u32(&control->state);
 }
 
-void mp_control_store_state(struct mp_control *control, uint32_t state) {
+void plane_control_store_state(struct plane_control *control, uint32_t state) {
     store_u32(&control->state, state);
 }
 
-int mp_control_cas_state(struct mp_control *control, uint32_t expected, uint32_t next) {
+int plane_control_cas_state(struct plane_control *control, uint32_t expected, uint32_t next) {
     return __atomic_compare_exchange_n(&control->state, &expected, next, 0,
                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED)
         ? 0
         : -1;
 }
 
-void mp_control_set_pin(struct mp_control *control, int cpu, int result) {
+void plane_control_set_pin(struct plane_control *control, int cpu, int result) {
     control->pin_cpu = cpu;
     control->pin_result = result;
 }
 
-void mp_control_set_sample(struct mp_control *control, uint64_t last_ns, uint64_t max_ns,
+void plane_control_set_sample(struct plane_control *control, uint64_t last_ns, uint64_t max_ns,
                            uint64_t gc_count, uint64_t bytes, uint64_t tasks,
                            uint64_t mailbox_full, int arenas) {
     store_u64(&control->gc_pause_ns_last, last_ns);
@@ -765,7 +765,7 @@ void mp_control_set_sample(struct mp_control *control, uint64_t last_ns, uint64_
     __atomic_store_n(&control->arenas, arenas, __ATOMIC_RELEASE);
 }
 
-static struct mp_worker_slot *slot_at(struct mp_plane *plane, int worker) {
+static struct plane_worker_slot *slot_at(struct plane *plane, int worker) {
     if (!plane || plane->reaped || worker < 0 || worker >= plane->nworkers) {
         return NULL;
     }
@@ -775,21 +775,21 @@ static struct mp_worker_slot *slot_at(struct mp_plane *plane, int worker) {
     return &plane->workers[worker];
 }
 
-int mp_plane_try_send(struct mp_plane *plane, int worker,
-                      const struct mp_msg *msgs, uint32_t n,
+int plane_try_send(struct plane *plane, int worker,
+                      const struct plane_msg *msgs, uint32_t n,
                       uint32_t *accepted) {
     if (accepted) {
         *accepted = 0;
     }
-    struct mp_worker_slot *slot = slot_at(plane, worker);
+    struct plane_worker_slot *slot = slot_at(plane, worker);
     if (!slot || !msgs || !accepted) {
         return -2;
     }
-    if (!worker_alive(slot) || load_u32(&slot->region->control->state) != MP_STATE_READY) {
+    if (!worker_alive(slot) || load_u32(&slot->region->control->state) != PLANE_STATE_READY) {
         return -2;
     }
     uint32_t wrote = 0;
-    int rc = mp_ring_write(slot->region->inbound, msgs, n, &wrote);
+    int rc = plane_ring_write(slot->region->inbound, msgs, n, &wrote);
     if (rc == -3) {
         return -3;
     }
@@ -805,22 +805,22 @@ int mp_plane_try_send(struct mp_plane *plane, int worker,
     return 0;
 }
 
-int mp_plane_try_recv(struct mp_plane *plane, int worker,
-                      struct mp_msg *msgs, uint32_t n,
+int plane_try_recv(struct plane *plane, int worker,
+                      struct plane_msg *msgs, uint32_t n,
                       uint32_t *got) {
     if (got) {
         *got = 0;
     }
-    struct mp_worker_slot *slot = slot_at(plane, worker);
+    struct plane_worker_slot *slot = slot_at(plane, worker);
     if (!slot || !msgs || !got) {
         return -2;
     }
     uint32_t state = load_u32(&slot->region->control->state);
-    if (state != MP_STATE_READY && state != MP_STATE_STOP && state != MP_STATE_DEAD) {
+    if (state != PLANE_STATE_READY && state != PLANE_STATE_STOP && state != PLANE_STATE_DEAD) {
         return -2;
     }
     uint32_t nread = 0;
-    int rc = mp_ring_peek(slot->region->outbound, msgs, n, &nread);
+    int rc = plane_ring_peek(slot->region->outbound, msgs, n, &nread);
     if (rc == -3) {
         return -3;
     }
@@ -828,18 +828,18 @@ int mp_plane_try_recv(struct mp_plane *plane, int worker,
         return -2;
     }
     if (nread > 0) {
-        mp_ring_commit(slot->region->outbound, nread);
+        plane_ring_commit(slot->region->outbound, nread);
     }
     *got = nread;
     return 0;
 }
 
-int mp_plane_stats(struct mp_plane *plane, int worker, struct mp_plane_sample *out) {
-    struct mp_worker_slot *slot = slot_at(plane, worker);
+int plane_stats(struct plane *plane, int worker, struct plane_sample *out) {
+    struct plane_worker_slot *slot = slot_at(plane, worker);
     if (!slot || !out) {
         return -1;
     }
-    struct mp_control *control = slot->region->control;
+    struct plane_control *control = slot->region->control;
     memset(out, 0, sizeof *out);
     out->gc_pause_ns_last = load_u64(&control->gc_pause_ns_last);
     out->gc_pause_ns_max = load_u64(&control->gc_pause_ns_max);
@@ -853,11 +853,11 @@ int mp_plane_stats(struct mp_plane *plane, int worker, struct mp_plane_sample *o
     out->pin_cpu = control->pin_cpu;
     out->pin_result = control->pin_result;
     out->arenas = __atomic_load_n(&control->arenas, __ATOMIC_ACQUIRE);
-    out->alive = worker_alive(slot) || out->state == MP_STATE_READY;
+    out->alive = worker_alive(slot) || out->state == PLANE_STATE_READY;
     return 0;
 }
 
-int mp_plane_worker_count(const struct mp_plane *plane) {
+int plane_worker_count(const struct plane *plane) {
     return plane ? plane->nworkers : 0;
 }
 
@@ -874,28 +874,28 @@ static int self_test_fill(void) {
         fprintf(stderr, "ring self-test: posix_memalign failed\n");
         return -1;
     }
-    struct mp_ring *ring = mem;
+    struct plane_ring *ring = mem;
     if (ring_init(ring, cap) != 0) {
         free(mem);
         return -1;
     }
-    struct mp_msg msgs[8];
+    struct plane_msg msgs[8];
     memset(msgs, 0, sizeof msgs);
     for (uint32_t i = 0; i < cap; i++) {
         msgs[i].id = i + 1;
         msgs[i].a = (int32_t)i;
     }
     uint32_t wrote = 0;
-    if (mp_ring_write(ring, msgs, cap, &wrote) != 0 || wrote != cap) {
+    if (plane_ring_write(ring, msgs, cap, &wrote) != 0 || wrote != cap) {
         fprintf(stderr, "ring self-test: initial fill wrote %u\n", wrote);
         free(mem);
         return -1;
     }
-    struct mp_msg extra;
+    struct plane_msg extra;
     memset(&extra, 0, sizeof extra);
     extra.id = 99;
     int64_t t0 = mono_ns();
-    int rc = mp_ring_write(ring, &extra, 1, &wrote);
+    int rc = plane_ring_write(ring, &extra, 1, &wrote);
     int64_t dt = mono_ns() - t0;
     if (rc != -1 || wrote != 0) {
         fprintf(stderr, "ring self-test: full ring returned %d wrote %u\n", rc, wrote);
@@ -907,20 +907,20 @@ static int self_test_fill(void) {
         free(mem);
         return -1;
     }
-    struct mp_msg out[8];
+    struct plane_msg out[8];
     uint32_t got = 0;
-    if (mp_ring_peek(ring, out, cap, &got) != 0 || got != cap) {
+    if (plane_ring_peek(ring, out, cap, &got) != 0 || got != cap) {
         fprintf(stderr, "ring self-test: peek got %u\n", got);
         free(mem);
         return -1;
     }
-    mp_ring_commit(ring, got);
+    plane_ring_commit(ring, got);
     if (out[0].id != 1 || out[cap - 1].id != cap) {
         fprintf(stderr, "ring self-test: slot order mismatch\n");
         free(mem);
         return -1;
     }
-    if (mp_ring_write(ring, &extra, 1, &wrote) != 0 || wrote != 1) {
+    if (plane_ring_write(ring, &extra, 1, &wrote) != 0 || wrote != 1) {
         fprintf(stderr, "ring self-test: write after drain failed\n");
         free(mem);
         return -1;
@@ -930,7 +930,7 @@ static int self_test_fill(void) {
 }
 
 struct self_test_shared {
-    struct mp_ring *ring;
+    struct plane_ring *ring;
     uint32_t total;
     int producer_rc;
     int consumer_rc;
@@ -941,12 +941,12 @@ static void *self_test_producer(void *arg) {
     uint32_t sent = 0;
     int64_t deadline = mono_ns() + 2000000000ll;
     while (sent < shared->total) {
-        struct mp_msg msg;
+        struct plane_msg msg;
         memset(&msg, 0, sizeof msg);
         msg.id = sent + 1;
         msg.a = (int32_t)sent;
         uint32_t wrote = 0;
-        int rc = mp_ring_write(shared->ring, &msg, 1, &wrote);
+        int rc = plane_ring_write(shared->ring, &msg, 1, &wrote);
         if (rc == -3) {
             shared->producer_rc = -3;
             return NULL;
@@ -972,9 +972,9 @@ static void *self_test_consumer(void *arg) {
     uint32_t seen = 0;
     int64_t deadline = mono_ns() + 2000000000ll;
     while (seen < shared->total) {
-        struct mp_msg buf[16];
+        struct plane_msg buf[16];
         uint32_t got = 0;
-        int rc = mp_ring_peek(shared->ring, buf, 16, &got);
+        int rc = plane_ring_peek(shared->ring, buf, 16, &got);
         if (rc != 0) {
             shared->consumer_rc = rc;
             return NULL;
@@ -996,7 +996,7 @@ static void *self_test_consumer(void *arg) {
             }
             seen++;
         }
-        mp_ring_commit(shared->ring, got);
+        plane_ring_commit(shared->ring, got);
     }
     shared->consumer_rc = 0;
     return NULL;
@@ -1010,7 +1010,7 @@ static int self_test_threads(void) {
         fprintf(stderr, "ring self-test: posix_memalign failed\n");
         return -1;
     }
-    struct mp_ring *ring = mem;
+    struct plane_ring *ring = mem;
     if (ring_init(ring, cap) != 0) {
         free(mem);
         return -1;
@@ -1039,7 +1039,7 @@ static int self_test_threads(void) {
     return 0;
 }
 
-int mp_ring_self_test(void) {
+int plane_ring_self_test(void) {
     if (self_test_fill() != 0) {
         return -1;
     }

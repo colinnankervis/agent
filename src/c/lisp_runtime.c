@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 
-#include "myproject.h"
-#include "myproject_lisp.h"
+#include "agent.h"
+#include "agent_lisp.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -16,23 +16,23 @@
    They have to be global data symbols so SBCL can dlsym them and store
    the function pointers. Ingress on lisp-main is the only caller. */
 __attribute__((visibility("default"), used))
-int (*mp_lisp_pool_start_impl)(int, int) = 0;
+int (*agent_lisp_pool_start_impl)(int, int) = 0;
 
 /* Lisp resolves these with dlsym. A direct reference keeps add.c in the
    link and puts the symbols in the dynamic table. */
 __attribute__((used))
-static void *mp_c_entries[] = {
-    (void *)myproject_add,
-    (void *)myproject_mul
+static void *agent_c_entries[] = {
+    (void *)agent_add,
+    (void *)agent_mul
 };
 __attribute__((visibility("default"), used))
-int (*mp_lisp_post_task_impl)(unsigned long, int, int, int) = 0;
+int (*agent_lisp_post_task_impl)(unsigned long, int, int, int) = 0;
 __attribute__((visibility("default"), used))
-int (*mp_lisp_poll_reply_impl)(unsigned long *, int *, int *) = 0;
+int (*agent_lisp_poll_reply_impl)(unsigned long *, int *, int *) = 0;
 __attribute__((visibility("default"), used))
-int (*mp_lisp_pool_stop_impl)(void) = 0;
+int (*agent_lisp_pool_stop_impl)(void) = 0;
 __attribute__((visibility("default"), used))
-int (*mp_lisp_gc_sample_impl)(unsigned long *, unsigned long *,
+int (*agent_lisp_gc_sample_impl)(unsigned long *, unsigned long *,
                              unsigned long *, unsigned long *,
                              unsigned long *, unsigned long *,
                              int *) = 0;
@@ -40,26 +40,26 @@ int (*mp_lisp_gc_sample_impl)(unsigned long *, unsigned long *,
 extern int initialize_lisp(int argc, char **argv, char **envp);
 extern char **environ;
 
-#ifndef MYPROJECT_SBCL_HOME
-#define MYPROJECT_SBCL_HOME ""
+#ifndef AGENT_SBCL_HOME
+#define AGENT_SBCL_HOME ""
 #endif
-#ifndef MYPROJECT_LISP_CORE_DEFAULT
-#define MYPROJECT_LISP_CORE_DEFAULT ""
+#ifndef AGENT_LISP_CORE_DEFAULT
+#define AGENT_LISP_CORE_DEFAULT ""
 #endif
 
-struct mp_job {
+struct agent_job {
     int status;
     int done;
     void (*fn)(void *);
     void *fn_arg;
-    struct mp_job *next;
+    struct agent_job *next;
 };
 
 static pthread_mutex_t qmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t work_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t lisp_thread;
-static struct mp_job *q_head;
-static struct mp_job *q_tail;
+static struct agent_job *q_head;
+static struct agent_job *q_tail;
 static int start_called;
 static int lisp_ready;
 static int lisp_failed;
@@ -70,7 +70,7 @@ static void set_error(const char *msg) {
     snprintf(error_buf, sizeof error_buf, "%s", msg ? msg : "");
 }
 
-const char *myproject_lisp_last_error(void) {
+const char *agent_lisp_last_error(void) {
     return error_buf;
 }
 
@@ -88,7 +88,7 @@ static int resolve_core(const char *requested) {
         return 0;
     }
 
-    const char *env = getenv("MYPROJECT_LISP_CORE");
+    const char *env = getenv("AGENT_LISP_CORE");
     if (readable(env)) {
         snprintf(core_path, sizeof core_path, "%s", env);
         return 0;
@@ -101,7 +101,7 @@ static int resolve_core(const char *requested) {
         char *slash = strrchr(exe, '/');
         if (slash) {
             *slash = '\0';
-            const char suffix[] = "/myproject.core";
+            const char suffix[] = "/agent.core";
             size_t elen = strlen(exe);
             if (elen + sizeof suffix <= sizeof core_path) {
                 char beside[PATH_MAX];
@@ -115,22 +115,22 @@ static int resolve_core(const char *requested) {
         }
     }
 
-    if (readable(MYPROJECT_LISP_CORE_DEFAULT)) {
-        snprintf(core_path, sizeof core_path, "%s", MYPROJECT_LISP_CORE_DEFAULT);
+    if (readable(AGENT_LISP_CORE_DEFAULT)) {
+        snprintf(core_path, sizeof core_path, "%s", AGENT_LISP_CORE_DEFAULT);
         return 0;
     }
 
     snprintf(error_buf, sizeof error_buf,
-             "Could not find myproject.core. Pass a path, or set MYPROJECT_LISP_CORE.");
+             "Could not find agent.core. Pass a path, or set AGENT_LISP_CORE.");
     return -1;
 }
 
 static int boot_lisp(void) {
-    if (MYPROJECT_SBCL_HOME[0]) {
-        setenv("SBCL_HOME", MYPROJECT_SBCL_HOME, 0);
+    if (AGENT_SBCL_HOME[0]) {
+        setenv("SBCL_HOME", AGENT_SBCL_HOME, 0);
     }
 
-    char arg0[] = "myproject";
+    char arg0[] = "agent";
     char opt_core[] = "--core";
     char opt_noinform[] = "--noinform";
     char opt_nodebug[] = "--disable-debugger";
@@ -147,9 +147,9 @@ static int boot_lisp(void) {
         snprintf(error_buf, sizeof error_buf, "initialize_lisp returned %d", rc);
         return -1;
     }
-    if (!mp_lisp_pool_start_impl || !mp_lisp_post_task_impl
-        || !mp_lisp_poll_reply_impl || !mp_lisp_pool_stop_impl
-        || !mp_lisp_gc_sample_impl) {
+    if (!agent_lisp_pool_start_impl || !agent_lisp_post_task_impl
+        || !agent_lisp_poll_reply_impl || !agent_lisp_pool_stop_impl
+        || !agent_lisp_gc_sample_impl) {
         set_error("Lisp runtime returned without installing callable exports");
         return -1;
     }
@@ -175,7 +175,7 @@ static void *lisp_thread_main(void *unused) {
         while (!q_head) {
             pthread_cond_wait(&work_cv, &qmu);
         }
-        struct mp_job *job = q_head;
+        struct agent_job *job = q_head;
         q_head = job->next;
         if (!q_head) {
             q_tail = NULL;
@@ -184,7 +184,7 @@ static void *lisp_thread_main(void *unused) {
 
         /* fn runs on this thread, which is the only thread that may
            enter Lisp. It calls the pool exports directly. It must not
-           call myproject_lisp_on_main: that waits for this same thread
+           call agent_lisp_on_main: that waits for this same thread
            and deadlocks. The wire process does not use this path. */
         int status = 0;
         if (job->fn) {
@@ -201,7 +201,7 @@ static void *lisp_thread_main(void *unused) {
     return NULL;
 }
 
-int myproject_lisp_start(const char *requested_core) {
+int agent_lisp_start(const char *requested_core) {
     pthread_mutex_lock(&qmu);
     if (start_called) {
         while (!lisp_ready) {
@@ -239,7 +239,7 @@ int myproject_lisp_start(const char *requested_core) {
     return rc;
 }
 
-int myproject_lisp_on_main(void (*fn)(void *), void *arg) {
+int agent_lisp_on_main(void (*fn)(void *), void *arg) {
     if (!fn) {
         set_error("on_main function is NULL");
         return -1;
@@ -254,7 +254,7 @@ int myproject_lisp_on_main(void (*fn)(void *), void *arg) {
         return -1;
     }
 
-    struct mp_job job;
+    struct agent_job job;
     memset(&job, 0, sizeof job);
     job.fn = fn;
     job.fn_arg = arg;

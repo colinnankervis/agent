@@ -5,7 +5,7 @@ C++ process                         SBCL process i
 +------------------------------+    +----------------------------------+
 | pinned wire thread           |    | one heap, one stop-the-world GC  |
 |   try_send / try_recv        |    | lisp-main: ingress only          |
-|   mp_wire_call: local fn ptr |===>| pool of N sb-threads (capped)    |
+|   plane_wire_call: local fn ptr |===>| pool of N sb-threads (capped)    |
 |   full ring: drop, continue  |memfd| bounded mailbox, arena rewind   |
 +------------------------------+    +----------------------------------+
 one SPSC ring pair per process; scale by adding processes
@@ -34,38 +34,38 @@ Where it lives:
 • src/lisp/image.lisp is the capped sb-thread pool, the preallocated mailbox, per-tick arena rewind, and compile-off-tick.
 • src/cpp/lisp_plane_host.cpp is the wire burst.
 
-mp_plane_start(nworkers, pool_size, core) is how you attach more images. Pool size defaults to 2 and will not go above 8.
+plane_start(nworkers, pool_size, core) is how you attach more images. Pool size defaults to 2 and will not go above 8.
 
 Use the C++ process for anything that has to finish on the wire's clock, and use a Lisp process for anything that can finish a tick later. A Lisp image is a worker you shard, the way you would shard by book or strategy, with its own heap and its own garbage collector.
 
-The wire thread owns the NIC, the parse, the book, and the timers. It is pinned, it uses memory it allocated up front, and the only Lisp-shaped call on that thread is mp_wire_call, which runs a function already installed in the C++ process. Anything still being decided in Lisp goes out through mp_plane_try_send in a batch and the wire does not wait for the answer. mp_plane_start is where that work becomes a task on a worker.
+The wire thread owns the NIC, the parse, the book, and the timers. It is pinned, it uses memory it allocated up front, and the only Lisp-shaped call on that thread is plane_wire_call, which runs a function already installed in the C++ process. Anything still being decided in Lisp goes out through plane_try_send in a batch and the wire does not wait for the answer. plane_start is where that work becomes a task on a worker.
 
 Do
 
-• Start the plane before the wire threads exist. mp_plane_start is startup. It waits until each image is ready, up to 30 seconds. After it returns, one pinned thread publishes and a different thread, or the same thread only after the burst, drains replies.
+• Start the plane before the wire threads exist. plane_start is startup. It waits until each image is ready, up to 30 seconds. After it returns, one pinned thread publishes and a different thread, or the same thread only after the burst, drains replies.
 • Shard by a stable id. One SBCL process per strategy family, book group, or research job. Route with that id so the same publisher thread owns that process's inbound ring for the life of the process. The ring is single-producer. Caps are 16 processes and 8 threads inside each one. Start at 2 threads. Raise the pool only after gc_pause_ns_max stays small.
-• Send batches of plain slots. Fill mp_msg with an id, an op, and unboxed fields, then mp_plane_try_send of up to a few dozen. Keep ids under 2^62 so the mailbox can store them without allocating. Add a field to mp_msg when the payload grows. A pointer in that slot is not a message.
+• Send batches of plain slots. Fill plane_msg with an id, an op, and unboxed fields, then plane_try_send of up to a few dozen. Keep ids under 2^62 so the mailbox can store them without allocating. Add a field to plane_msg when the payload grows. A pointer in that slot is not a message.
 • Decide what a full ring means before you need it. try_send returns immediately. On -1 the tail was dropped and counted in inbound_drops. Keep the last good decision in the C++ book and move on, or coalesce to the newest tick. The drop counter is the signal that Lisp is behind, usually because it is in a collection.
-• Drain on the outbound ring's own consumer. One thread calls mp_plane_try_recv for a given worker. An empty ring returns with *got == 0. That wait belongs to strategy completion, after the wire burst. mailbox_full climbing means the pool is behind the ingress. inbound_drops climbing means the wire is behind the image.
+• Drain on the outbound ring's own consumer. One thread calls plane_try_recv for a given worker. An empty ring returns with *got == 0. That wait belongs to strategy completion, after the wire burst. mailbox_full climbing means the pool is behind the ingress. inbound_drops climbing means the wire is behind the image.
 • Put rules and research on the pool as tasks. lisp-main only moves slots onto the preallocated mailbox and moves integer replies back. The pool threads run the strategy. A thread that lives for the life of one feed, one book, or one strategy and pulls tasks is the right shape. Give blocking I/O, such as a data load, its own pool thread inside the cap, and keep it off the ingress thread.
-• Compile on the control plane, then call the compiled function. Strategies call myproject-lisp:compile-off-tick while idle. The tick path calls the function that compile already produced. SBCL turns that into machine code at image save and at that control-plane compile. The tick does not enter the compiler.
-• Promote a hot decision into the wire process. When a rule stops changing every tick, have Lisp write a shared object from the control plane, load it in the C++ process, and install it with mp_wire_install before the wire thread is running. From then on the book calls mp_wire_call. Lisp keeps producing the next version. It does not evaluate the current one.
+• Compile on the control plane, then call the compiled function. Strategies call agent-lisp:compile-off-tick while idle. The tick path calls the function that compile already produced. SBCL turns that into machine code at image save and at that control-plane compile. The tick does not enter the compiler.
+• Promote a hot decision into the wire process. When a rule stops changing every tick, have Lisp write a shared object from the control plane, load it in the C++ process, and install it with plane_wire_install before the wire thread is running. From then on the book calls plane_wire_call. Lisp keeps producing the next version. It does not evaluate the current one.
 • Let each task allocate in its arena, then rewind. The pool threads already do this. Compute, copy the integer result into the reply cell, and let the arena rewind. The next tick starts clean and the global heap is what bytes_since_ready is watching.
-• Read the counters on a quiet thread. mp_plane_stats is a control-plane read. Watch gc_pause_ns_max, gc_count, bytes_since_ready, inbound_drops, mailbox_full, and alive. bytes_since_ready moves in large steps because SBCL's allocator accounts a whole region at once. A rising pause or a rising drop count is the reason to add a process. A dead state is a reason to restart that one process.
+• Read the counters on a quiet thread. plane_stats is a control-plane read. Watch gc_pause_ns_max, gc_count, bytes_since_ready, inbound_drops, mailbox_full, and alive. bytes_since_ready moves in large steps because SBCL's allocator accounts a whole region at once. A rising pause or a rising drop count is the reason to add a process. A dead state is a reason to restart that one process.
 • Pin the cores you actually have. The supervisor leaves cpu 0 for the wire and places each image's ingress and pool on the following cpus, wrapping when the machine is small. Overlap on a laptop is expected. On a real box, give the wire its cores and give each image a disjoint set, still inside the pool cap.
-• Shut the plane down with mp_plane_stop. It tells every image to leave, reaps the processes, and unmaps the rings. One image crashing stays inside that process. The wire keeps running, and you start a replacement image for that shard.
+• Shut the plane down with plane_stop. It tells every image to leave, reaps the processes, and unmaps the rings. One image crashing stays inside that process. The wire keeps running, and you start a replacement image for that shard.
 
 A practical split is: the book and the gateway stay in C++ and call an installed function if they need an answer in this tick; a strategy that may lag one tick is a task on a pool; a family of strategies that must not share a garbage collector gets its own SBCL process; loading, compiling, and generating the next wire function happen through compile-off-tick while that image is idle.
 
 DO NOT
 
-• Call initialize_lisp, an alien callable, or myproject_lisp_* from a wire, NIC, book, or timer thread. A pthread SBCL did not create cannot run Lisp, and waiting there waits out a GC pause.
+• Call initialize_lisp, an alien callable, or agent_lisp_* from a wire, NIC, book, or timer thread. A pthread SBCL did not create cannot run Lisp, and waiting there waits out a GC pause.
 • Spawn an SBCL thread per order, request, or tick. One thread per feed, book, or strategy is a real pattern. One thread per request is not.
 • Grow one image toward the machine's core count because there is no GIL. More threads on one heap make stop-the-world pauses worse. Scale with processes.
-• compile, load, or eval on the tick path. myproject-lisp:compile-off-tick is serialized and errors if a worker is in a tick.
+• compile, load, or eval on the tick path. agent-lisp:compile-off-tick is serialized and errors if a worker is in a tick.
 • Share a mutable Lisp graph on the hot path. Cross the process boundary only with the plain slots in the rings.
 • Put the exchange behind a chatty RPC or the old blocking submit(). A full ring drops, counts the drop, and the wire continues.
 • Embed Lisp on every C++ worker, or fork after initialize_lisp. The supervisor does not link the SBCL runtime.
 • Call into Lisp by name from C. The worker's ingress loop is the only C code that enters the image, and it only feeds the pool.
-• Install a Lisp function pointer in the wire process. A pointer is valid only in the image that made it. The wire calls mp_wire_install. Moving code across means a shared object loaded off the tick path.
+• Install a Lisp function pointer in the wire process. A pointer is valid only in the image that made it. The wire calls plane_wire_install. Moving code across means a shared object loaded off the tick path.
 • Keep an object allocated in the per-tick arena. The arena is rewound after the task. Replies are unboxed integers in preallocated cells.
