@@ -13,13 +13,13 @@ constexpr int kPool = 2;
 constexpr int kTasks = 200;
 
 const char kTopology[] =
-    "C++ process                         SBCL process i\n"
-    "+------------------------------+    +----------------------------------+\n"
-    "| pinned wire thread           |    | one heap, one stop-the-world GC  |\n"
-    "|   try_send / try_recv        |    | lisp-main: ingress only          |\n"
-    "|   plane_wire_call: local fn ptr |===>| pool of N sb-threads (capped)    |\n"
-    "|   full ring: drop, continue  |memfd| bounded mailbox, arena rewind   |\n"
-    "+------------------------------+    +----------------------------------+\n"
+    "C++ process                             SBCL process i\n"
+    "+---------------------------------+     +----------------------------------+\n"
+    "| pinned wire thread              |     | one heap, one stop-the-world GC  |\n"
+    "|   try_send / try_recv           |     | lisp-main: ingress only          |\n"
+    "|   plane_wire_call: local fn ptr |====>| pool of N sb-threads (capped)    |\n"
+    "|   full ring: drop, continue     |memfd| bounded mailbox, arena rewind    |\n"
+    "+---------------------------------+     +----------------------------------+\n"
     "one SPSC ring pair per process; scale by adding processes\n";
 
 int local_add(int a, int b, void *) {

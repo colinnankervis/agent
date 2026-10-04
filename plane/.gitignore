@@ -40,3 +40,6 @@ build/
 .venv/
 venv/
 env/
+
+# grok session file
+session-resume
