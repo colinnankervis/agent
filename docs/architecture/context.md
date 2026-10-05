@@ -26,6 +26,7 @@ First product: twenty workers and one leader who can feed a hall or walk a ridge
 - Build readable agency before adaptation, and deterministic replay before evolution. Scripted competence is the regression floor.
 - Packets are data-only. Reader evaluation is off.
 - Roles are bound at assignment time. A body does not switch hunter and hauler mid-life in v1.
+- Pinned names for belief, desire, order, intention, plan-sketch, genome, and capability-request are in docs/architecture/agent-schema.md.
 
 ## Constraints
 
@@ -58,7 +59,7 @@ First product: twenty workers and one leader who can feed a hall or walk a ridge
 - Starting bound on network adjustment, near ±0.4, is a start not a law.
 - MAP-Elites archive axes, deferred until three viable styles exist.
 - Wire encoding: s-expression versus a tighter binary, decided at the contract milestone.
-- Schema card: field-level pages for the six objects and the packets, still to pin names for implementation.
+- Field types and units marked [open] in docs/architecture/agent-schema.md.
 
 ## Interfaces and invariants
 
