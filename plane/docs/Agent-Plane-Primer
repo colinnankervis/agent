@@ -1,0 +1,751 @@
+Agent Plane primer
+==================
+
+This document explains the agent control plane in ~/agent-plane: what
+the processes are, what SBCL is doing inside a worker, and how a C++
+program sends a task and gets an integer back. It is written for
+someone who is comfortable in C and C++ and new to Lisp.
+
+The control plane is the C++ process lisp_plane_host. It never loads
+SBCL. Each agent is a separate lisp_worker process with its own Lisp
+image. You steer the plane from C++ through include/lisp_plane.h.
+Lisp stays inside the worker.
+
+
+1. Build and run
+----------------
+
+From the repo root:
+
+    ./scripts/build-sbcl-runtime.sh     # once, unless .local/sbcl exists
+    ./build.sh
+    ./build/bin/lisp_plane_host
+
+./build.sh deletes build/, configures with Ninja, and compiles. The
+linkable SBCL under .local/sbcl stays put. After the first configure,
+an incremental rebuild is:
+
+    export PATH="$PWD/.local/bin:$PATH"
+    ninja -C build
+
+The driver starts 2 workers, each with a pool of 2 Lisp threads,
+publishes 200 messages, and drains the replies. A good run ends with:
+
+    plane stopped; each SBCL process was reaped on its own
+
+The line "second publisher on worker 0 was rejected" is the
+single-producer check passing. Section 8 explains it.
+
+You do not need the distro /usr/bin/sbcl to build or run the plane.
+That binary is a different SBCL (the Debian build). It cannot load
+agent.core, because a core only matches the SBCL that saved it. The
+worker embeds the SBCL built under .local/sbcl.
+
+
+2. The two processes
+--------------------
+
+    lisp_plane_host                         lisp_worker 0
+    C++ process, no SBCL                    one SBCL image
+      wire thread  -- inbound ring -->      lisp-main
+                   <-- outbound ring --     pool threads
+
+    lisp_worker 1 is the same shape, with its own rings and its own heap.
+
+plane_start creates the workers. It does not fork a process that is
+already running Lisp. Forking a live SBCL image copies a heap the
+runtime is in the middle of using, and the child is not a usable
+second Lisp. Each worker is a fresh program. The supervisor calls
+posix_spawn on lisp_worker and passes it the shared-memory file
+descriptor, the path to agent.core, the pool size, and the CPU hints.
+
+If the supervisor dies, the kernel delivers SIGTERM to each worker
+(PR_SET_PDEATHSIG). A leftover image does not outlive the plane.
+
+The rings are the only connection. There is no socket between the
+supervisor and a worker in this tree, and the supervisor does not
+call into the image by name.
+
+
+3. Four memories
+----------------
+
+Keeping these apart is most of the design.
+
+  1. The supervisor process holds struct plane. That struct is a table
+     of workers. For each worker it stores a process id and a pointer
+     to a shared-memory region. The supervisor has no Lisp heap.
+
+  2. Each worker has its own SBCL image, restored from
+     build/bin/agent.core. The image is one heap. A second worker is a
+     second process, so it has a second heap and a second garbage
+     collector. A pause in worker 0 does not pause worker 1, and it
+     does not pause the supervisor.
+
+  3. Inside one image, every Lisp thread allocates from that same
+     heap. Each thread also has its own control stack (the chain of
+     function calls) and a thread-local allocation buffer, a small
+     private slice of the heap. The thread fills its slice without
+     locking the whole heap on every object. When the slice is empty
+     it asks the heap for another.
+
+  4. The ring region, one per worker, is a shared mapping. The
+     supervisor and that worker see the same bytes. This machine's
+     /dev/shm is not writable, so the mapping is a memfd the
+     supervisor creates and passes to the child. The region holds a
+     small control block (state, pin result, counters) plus two rings
+     of 1024 slots. A slot is a plane_msg, 64 bytes, so two adjacent
+     messages do not share a cache line. One ring is inbound,
+     supervisor to worker. The other is outbound, worker to supervisor.
+
+
+4. What an SBCL image is
+------------------------
+
+SBCL is a Common Lisp implementation that compiles Lisp to native
+machine code. An image is a snapshot of a running SBCL process: the
+runtime, the functions that were defined, and the data they closed
+over, written out as a core file. agent.core is that snapshot for
+this project. It is about 32 MB.
+
+The build produces it. The linkable SBCL under .local/sbcl loads
+src/lisp/image.lisp and calls save-image. save-image is a thin wrapper
+around SBCL's save-lisp-and-die. That function writes the core and
+exits. The :callable-exports list names five Lisp functions. When a
+worker later restores the core, SBCL looks those names up in the
+lisp_worker executable and stores function pointers into C globals:
+
+    agent_lisp_pool_start_impl
+    agent_lisp_post_task_impl
+    agent_lisp_poll_reply_impl
+    agent_lisp_pool_stop_impl
+    agent_lisp_gc_sample_impl
+
+Those five pointers are the whole door from C into this image. If any
+of them is missing after restore, the worker refuses to become ready.
+The names in Lisp use hyphens (agent-lisp-pool-start-impl). SBCL turns
+the hyphens into underscores when it looks for the C symbol.
+
+At runtime the worker does not read src/lisp/*.lisp. A change to a
+Lisp file shows up only after the core is rebuilt and the worker is
+started again on the new core.
+
+Inside the running image, the heap is called the dynamic space. This
+core reserves about 1 GB of virtual address space for it and sits
+around 50 MB resident while idle. Those figures were measured on this
+machine for an idle image of this class. Live data (maps, plans,
+search nodes you retain) is what grows the resident size. The virtual
+reservation is not the amount of RAM one idle agent consumes.
+
+lisp-main is created with a 16 MB stack, and SBCL uses that stack as
+its control stack. Each pool thread gets SBCL's ordinary control
+stack, about 2 MB.
+
+There is no global lock around ordinary Lisp evaluation. Several pool
+threads in one image really do run at the same time. The cost shows
+up in the collector. This SBCL uses a generational stop-the-world
+collector (gencgc). When a collection runs, every Lisp thread in that
+process pauses together. Other worker processes, and the C++
+supervisor, keep running. More threads and a larger live heap make
+those pauses longer. plane_stats reports gc_count, gc_pause_ns_max,
+and bytes_since_ready so you can see that before you raise the pool.
+
+The absence of a global lock is not a reason to put one thread per
+request on the image. Logical work is a task on the capped pool. One
+thread per feed, book, or strategy is a reasonable shape. One thread
+per order is not. The pool cap is PLANE_POOL_MAX, which is 8. A ninth
+thread of work is another worker process, with its own heap and its
+own collector. The worker count cap is PLANE_WORKERS_MAX, which is 16.
+
+All Lisp threads in one worker share the heap. A value created by
+pool thread 0 is visible to pool thread 1. That is why a task must
+not put a Lisp object into the mailbox for another thread to keep.
+The mailbox carries integers, which are copied. The reply that
+crosses back to C++ is also integers, in the result field of a
+plane_msg.
+
+A pointer to a Lisp function is valid only inside the image that
+created it. The supervisor must not be handed such a pointer.
+plane_wire_install stores a C function pointer, and that function
+runs in the supervisor.
+
+
+5. Threads inside one worker
+----------------------------
+
+After boot, one worker looks like this:
+
+    lisp_worker process
+      lisp-main         the thread that restored the core
+                        runs serve: ring -> mailbox, mailbox -> ring
+      agent-pool-0      waits on the mailbox, runs tasks
+      agent-pool-1      same, on the same heap
+
+agent_lisp_start creates the pthread named lisp-main and calls
+initialize_lisp on it with --core, --noinform, and --disable-debugger.
+Restoring the core fills the five function pointers and returns to C.
+lisp-main then waits.
+
+The supervisor is still inside plane_start, polling the control
+block. The worker becomes ready by calling
+agent_lisp_on_main(serve, ...). That runs serve on lisp-main and does
+not return until shutdown. serve calls agent_lisp_pool_start_impl,
+which is the Lisp function start-pool. start-pool calls
+sb-thread:make-thread once per pool slot. Those threads are real
+pthreads, created by SBCL, siblings of lisp-main. They share the
+heap. They run worker-loop, which waits on the mailbox. lisp-main
+does not run your tasks. It only moves integers.
+
+agent_lisp_on_main is already running on the Lisp thread. Calling it
+again from inside serve deadlocks: the new call would wait for
+lisp-main to finish the job that lisp-main is currently running. The
+supervisor never calls this function. include/agent_lisp.h is the
+worker's private header. A wire thread, a NIC thread, a book thread,
+or a timer thread must not call it either. Waiting there waits out a
+garbage-collection pause, and a pthread SBCL did not create cannot
+run Lisp.
+
+SBCL also has its own finalizer thread. After a collection it runs
+note-gc, which records the pause. note-gc does not allocate. serve
+samples those counters later, about every 64 loops, and publishes
+them into the control block for plane_stats.
+
+
+6. Boot, in order
+-----------------
+
+  1. The supervisor creates a memfd region for worker i and sets the
+     control state to PLANE_STATE_INIT (0).
+
+  2. posix_spawn starts lisp_worker. The child receives the memfd as
+     a file descriptor, plus --index, --core, --pool, --cpu, and
+     --pool-cpu.
+
+  3. The child maps the region. If its parent has already become init
+     (pid 1), it exits. The parent died before the child finished
+     starting.
+
+  4. agent_lisp_start finds the core, creates lisp-main with a 16 MB
+     stack, and blocks until initialize_lisp returns and the five
+     pointers are set. SBCL_HOME points at .local/sbcl/lib/sbcl when
+     it was not already set.
+
+  5. The child's main then calls agent_lisp_on_main(serve). serve
+     runs on lisp-main. It pins itself with agent_pin_self and
+     publishes the CPU it asked for and the CPU it got, before it
+     publishes READY. The parent's read of the state therefore sees
+     the pin result.
+
+  6. serve calls start-pool. Each pool thread pins itself if a CPU
+     was requested, makes its tick arena, and increments
+     *workers-ready*. start-pool waits until every pool thread has
+     reported in, then records a baseline of sb-ext:get-bytes-consed.
+     bytes_since_ready is allocation after that baseline.
+
+  7. serve publishes a GC sample and compare-and-swaps the state from
+     INIT to PLANE_STATE_READY (1). plane_start sees that and returns.
+
+  8. serve loops: pull inbound slots, post them to the mailbox, pull
+     replies, write them to the outbound ring. Every 64 loops it
+     publishes a fresh sample. When the ring is quiet it pauses
+     briefly so an idle agent does not spin a core.
+
+plane_stop writes PLANE_STATE_STOP (2) into each control block. serve
+sees that on its next loop, stops the pool, drains replies it already
+has, publishes PLANE_STATE_DEAD (3), and returns from
+agent_lisp_on_main. The process exits. plane_stop waits, and kills a
+worker that does not exit. Calling plane_stop again does nothing. An
+atexit handler also stops the plane, so a supervisor that returns
+from main still reaps the workers.
+
+    PLANE_STATE_INIT   0   region created, image not ready
+    PLANE_STATE_READY  1   pool is up, serve is looping
+    PLANE_STATE_STOP   2   supervisor has asked the worker to leave
+    PLANE_STATE_DEAD   3   ingress has left Lisp, or boot failed
+
+A CPU hint wraps onto the CPUs the machine actually has. agent_pin_self
+returns the CPU used, or -1 if the kernel refused. A refusal is
+recorded and the process keeps serving. Nothing in this design pins
+the whole process to one CPU.
+
+
+7. One message, with the numbers
+--------------------------------
+
+This is 20 + 22 on worker 0, with id 7.
+
+    plane_msg msg{};
+    msg.id = 7;
+    msg.op = PLANE_ADD;   /* 1 */
+    msg.a  = 20;
+    msg.b  = 22;
+
+    uint32_t accepted = 0;
+    int rc = plane_try_send(plane, 0, &msg, 1, &accepted);
+
+plane_try_send copies those 64 bytes into worker 0's inbound ring and
+returns. It does not call Lisp.
+
+The ring is a pair of counters, head and tail, plus an array of
+slots. The length is a power of two (1024), so the index is the
+counter masked with 1023. The producer writes slots at tail, then
+publishes the new tail with a release store. The consumer reads tail
+with an acquire load, copies the slots out, and later publishes a new
+head. The release/acquire pair is what makes the slot contents
+visible across the two processes. tail - head is how many slots are
+occupied. When that distance reaches 1024, the ring is full.
+
+    return   meaning
+    ------   -------------------------------------------------------
+    0        every slot in the batch was copied
+    -1       the ring held only part of the batch; accepted is the
+             count that fit; the rest are added to inbound_drops;
+             the wire continues
+    -2       the worker index is bad, or the worker is dead;
+             nothing was written
+    -3       this thread does not own that ring; nothing was written
+
+On the worker, serve is looping on lisp-main. Each pass peeks up to
+32 slots from the inbound ring. For each one it calls
+agent_lisp_post_task_impl(7, 1, 20, 22). That pointer is the Lisp
+function mailbox-post.
+
+mailbox-post takes the task mutex and looks at *task-tail* and
+*task-head*. Their difference is how many tasks are waiting. The
+mailbox holds 1024 cells, allocated once when the pool started, so
+posting a task does not allocate. The cell index is tail masked with
+1023. The function writes id, op, a, and b into that cell, increments
+tail, and wakes a pool thread. It returns 0.
+
+If all 1024 cells are full, it increments mailbox_full and returns 1.
+serve then stops accepting the rest of the peeked batch and does not
+commit those slots. They stay in the ring. The supervisor sees a full
+ring (plane_try_send returns -1) instead of a message that vanished.
+If the pool is stopping, mailbox-post returns -1 and the same thing
+happens.
+
+A pool thread is inside take-task, waiting on the condition variable.
+It locks the same mutex, copies the four integers out of the cell,
+increments *task-head*, and releases the mutex. The cell can be
+reused. The thread now holds plain integers: 7, 1, 20, and 22. It
+does not hold a pointer into the ring, and it does not hold a pointer
+at the cell.
+
+worker-loop passes those integers to run-task. The first thing
+run-task does is bind *in-tick* to true for this thread. Section 10
+explains that variable. run-task then calls call-dispatch.
+
+    (defun call-dispatch (op a b)
+      (declare (fixnum op a b))
+      (cond ((= op 1) (values (%c-add a b) 0))
+            ((= op 2) (values (%c-mul a b) 0))
+            (t (values 0 -1))))
+
+(= op 1) matches PLANE_ADD. (%c-add 20 22) calls the C function
+agent_add, which returns 42. (values 42 0) returns two results: the
+sum, and a status of 0. An opcode this function does not recognize
+returns 0 and status -1.
+
+fit-i32 checks that the value fits in a signed 32-bit integer,
+because plane_msg.result is an int32_t. A value that does not fit
+becomes result 0 and status -1. run-task wraps the call in
+handler-case, so a Lisp error becomes the same pair instead of
+entering the debugger. The worker was also started with
+--disable-debugger.
+
+If this SBCL was built with its arena allocator, run-task wraps the
+call in a per-thread arena of 1 MB. Objects allocated during the task
+come out of that arena. When the task returns, rewind-arena throws
+that memory away in one step, which keeps those short-lived objects
+out of the main heap. The integer 42 was copied into the local
+variables result and status before the rewind, so it survives. An
+object allocated inside the arena must not be stored anywhere that
+outlives the task. The reply path only stores integers, which is what
+makes the rewind safe. The current linkable runtime may or may not
+include the arena allocator. The code checks. When the feature is
+absent, the task allocates on the normal heap and the collector
+reclaims the garbage later.
+
+The pool thread calls push-reply with 7, 0, and 42. That writes
+another preallocated cell, on the reply side, under *reply-lock*. If
+the reply mailbox is full, the pool thread waits. It does not drop
+the answer. Then it increments tasks_completed.
+
+serve, still on lisp-main, calls agent_lisp_poll_reply_impl. That is
+poll-reply. It takes one reply cell if one is waiting and returns the
+three integers, or reports that the mailbox is empty. serve builds a
+plane_msg with id 7, status 0, and result 42, and writes it to the
+outbound ring. Replies are buffered in a small hold array of 32 so a
+short outbound ring does not lose them. Whatever does not fit stays
+in the hold buffer and is written on a later pass.
+
+The supervisor collects the answer with:
+
+    plane_msg buf[32];
+    uint32_t n = 0;
+    plane_try_recv(plane, 0, buf, 32, &n);
+
+n is 0 when the outbound ring is empty. That is an ordinary return,
+not an error. The demo drains in a loop, sleeps 100 microseconds when
+a pass finds nothing, and gives up after 5 seconds. Match on id. A
+pool of two threads finishes work in whatever order the tasks
+complete, so reply 8 can arrive before reply 7. status 0 means
+result is the value. Any other status means the task failed, and the
+demo records -1 for that id.
+
+The demo publishes all 200 messages before it receives any. serve
+keeps moving replies onto the outbound ring during the burst, so the
+answers are waiting. The publishing thread never blocks inside a
+worker. A collection pause does not stall the wire.
+
+plane_stats, called after the burst, reads the control block:
+
+    state              1 while serving (PLANE_STATE_READY)
+    pin_cpu            the CPU lisp-main asked for
+    pin_result         the CPU it got, or -1
+    arenas             how many pool threads made a tick arena
+    published          slots the supervisor successfully wrote
+    inbound_drops      slots refused because the inbound ring was full
+    mailbox_full       posts refused because the mailbox was full
+    tasks_completed    tasks a pool thread finished
+    gc_count           collections since the pool started
+    gc_pause_ns_last   most recent pause, nanoseconds
+    gc_pause_ns_max    longest pause since the pool started
+    bytes_since_ready  bytes consed since the pool became ready
+    alive              the process is still running
+
+Read gc_pause_ns_max and bytes_since_ready before raising the pool.
+
+
+8. Who may publish
+------------------
+
+The first successful plane_try_send on a ring claims it. The claim is
+a ticket stored in thread-local memory, not the pthread id. A pthread
+id can be reused after a thread is joined, so a later thread could
+otherwise look like the original owner. The ticket is allocated once
+per thread and is not reused. It stays recorded on the ring for the
+life of the process.
+
+The demo's wire thread claims worker 0 and worker 1 during the burst.
+After that thread has finished, the demo starts one more thread and
+that thread calls plane_try_send on worker 0. Its ticket does not
+match, so the call returns -3 and writes nothing. accepted stays 0.
+The program prints "second publisher on worker 0 was rejected" only
+when the return value is -3. Any other code, or a slot that actually
+landed, fails the run.
+
+One thread may own several workers' rings. Two threads may not
+publish to the same ring. The outbound ring has the same rule for its
+consumer: the first plane_try_recv on that ring claims it, and a
+second consumer gets -3.
+
+plane_ring_self_test runs in the supervisor before any worker is
+spawned. It checks that a full ring returns immediately and that the
+single-producer rule holds, using a ring that is private to the test.
+
+
+9. How to read the Lisp
+-----------------------
+
+Lisp writes a function call with the function name first, inside
+parentheses.
+
+    (+ a (* b b))     means     a + (b * b)
+    (= op 1)          means     op == 1
+    (path-cost 10 4)  means     path_cost(10, 4)
+
+defun defines a function. The name comes first, then the parameter
+list, then the body.
+
+    (defun path-cost (a b)
+      (+ a (* b b)))
+
+cond tries each test in order and runs the body of the first test
+that is true. t as a test means "otherwise".
+
+    (cond ((= op 1) (values (%c-add a b) 0))
+          ((= op 2) (values (%c-mul a b) 0))
+          (t (values 0 -1)))
+
+values returns more than one result. (values 42 0) returns 42 and 0.
+The caller receives both with multiple-value-bind. That is how status
+travels next to the integer. A function that returns one ordinary
+value is still fine; the second result is then absent and the caller
+treats it as nil, which fit-i32 turns into a failure if a status was
+required. call-dispatch always returns both.
+
+let introduces local variables. A variable wrapped in asterisks in
+this file (*in-tick*, *task-lock*, *stop*) is a special variable.
+Binding it with let is visible to functions called from inside that
+let, on this thread only. The other pool thread has its own binding.
+lisp-main does not bind *in-tick*.
+
+declare is a hint to the compiler, not a runtime check.
+
+    (declare (fixnum op a b))
+
+fixnum means a small integer that fits in a machine word with a tag.
+SBCL can then emit a direct compare instead of a generic function
+call. The ring already guaranteed these are small integers.
+
+defpackage and in-package put the names in the agent-lisp package, so
+they do not collide with Common Lisp's own names. image.lisp enters
+that package. A new file does the same:
+
+    (in-package #:agent-lisp)
+
+defstruct defines a structure and its accessors. agent-cell is the
+mailbox slot. The accessors are agent-cell-id, agent-cell-op, and so
+on. setf writes a place. (setf (agent-cell-a cell) 20) stores 20.
+
+A name that starts with % in this file is an alien: a Lisp name for a
+C function.
+
+    (sb-alien:define-alien-routine ("agent_add" %c-add) sb-alien:int
+      (a sb-alien:int)
+      (b sb-alien:int))
+
+The string is the C symbol. %c-add is the name used in Lisp. The
+return type and the argument types are C int. SBCL looks the symbol
+up in the lisp_worker executable when the function is called. The
+same form connects agent_mul to %c-mul and agent_pin_self to
+%pin-self.
+
+handler-case runs a body and, if a Lisp error is signaled, runs the
+error clause instead. run-task uses it so a bad task becomes status
+-1. It does not kill the pool thread.
+
+Comments start with a semicolon.
+
+
+10. The tick, the arena, and the compiler
+-----------------------------------------
+
+*in-tick* is bound to true around every task, on the pool thread that
+is running the task. compile-off-tick checks it:
+
+    (defun compile-off-tick (definition)
+      (when *in-tick*
+        (error "compile/load is serialized and is not allowed on the tick path"))
+      (sb-thread:with-mutex (*compile-gate*)
+        (compile nil definition)))
+
+SBCL's compiler lock is process-wide. Compiling stops other Lisp
+threads in that image from compiling, and a compilation can cause a
+collection, which pauses every Lisp thread in the image. The tick
+path is native code that was compiled before the burst. compile,
+load, and eval stay off that path.
+
+start-pool calls compile-off-tick once with *in-tick* bound, and
+expects the error. That is a self-test of the gate. It then calls it
+again with *in-tick* unbound, to compile a tiny function and throw
+the result away. Nothing on the ring calls compile-off-tick. For
+routines you mean to keep, saving them into agent.core is the path
+this tree supports.
+
+The per-tick arena, when the runtime has one, is a bump allocator
+private to that task. rewind-arena resets it. Anything still pointing
+into the arena is then garbage of the worst kind: the memory will be
+handed out again. Copy the integer out first. Do not store an arena
+object in the mailbox, in a global, or in a structure that survives
+the task.
+
+
+11. Adding a routine you intend to keep
+---------------------------------------
+
+Write it in a file beside src/lisp/image.lisp.
+
+    (in-package #:agent-lisp)
+
+    (defun path-cost (a b)
+      (+ a (* b b)))
+
+Load that file from image.lisp before save-image runs:
+
+    (load (merge-pathnames "path.lisp" *load-truename*))
+
+*load-truename* is the path of the file currently being loaded. At
+that moment the file is image.lisp, so this finds path.lisp in the
+same directory. Add path.lisp to the DEPENDS list of the core rule in
+CMakeLists.txt. Otherwise ninja will not rebuild the core when only
+that file changes.
+
+In call-dispatch, add a clause before the final t test:
+
+    ((= op 3) (values (path-cost a b) 0))
+
+Name the opcode in include/lisp_plane.h, next to the two that exist:
+
+    #define PLANE_ADD 1
+    #define PLANE_MUL 2
+    #define PLANE_PATH 3
+
+Rebuild:
+
+    ninja -C build
+
+The new core contains the compiled function. The next plane_start
+restores that core. A worker that is already running keeps the old
+core until it is started again.
+
+The supervisor sends it like any other task:
+
+    msg.id = 9;
+    msg.op = PLANE_PATH;
+    msg.a  = 10;
+    msg.b  = 4;
+
+(path-cost 10 4) is 10 + (4 * 4), which is 26. The reply comes back
+with id 9, status 0, and result 26.
+
+The two integer fields are the whole payload. A richer argument is
+another field on struct plane_msg, in include/lisp_plane.h, carried
+through mailbox-post and the cell. It is still plain data. A Lisp
+object does not go on the ring.
+
+A C function that Lisp should call, the way it calls agent_add, is
+declared in include/agent.h and defined in src/c/. It has to stay
+linked into lisp_worker. agent_c_entries in src/c/lisp_runtime.c holds
+the addresses of agent_add and agent_mul so the linker does not drop
+add.c as unused. A new function needs the same treatment, and a
+define-alien-routine in the Lisp file. The CMake export list
+AGENT_LISP_EXPORTS must name any new symbol SBCL will look up. If the
+symbol is missing at runtime, SBCL signals an undefined alien
+function and run-task turns that into status -1.
+
+
+12. A decision that no longer needs Lisp
+----------------------------------------
+
+plane_wire_install stores a C function pointer in the supervisor.
+plane_wire_call runs it there. The demo does this before it starts
+any worker:
+
+    int local_add(int a, int b, void *) { return a + b; }
+
+    plane_wire_install(local_add, nullptr);
+    int got = 0;
+    plane_wire_call(20, 22, &got);   /* 42, no worker involved */
+
+Install the function before the wire thread starts calling it. The
+third argument is a void* you can use to reach a C++ object: the C
+function is a plain function, and it calls the method on the object
+you passed. The ring still carries a plane_msg. The C++ object stays
+in the supervisor.
+
+When a hot decision has stopped changing, this is where it belongs.
+The wire thread then does not pay a trip through a worker for it.
+
+
+13. What you call, and when
+---------------------------
+
+Startup and shutdown. These block. They are not for the wire thread
+to call on every tick.
+
+    plane_start(&plane, nworkers, pool, core_path)
+    plane_stop(plane)
+    plane_worker_count(plane)
+    plane_last_error()
+
+core_path NULL searches beside the executable, then the environment
+variable AGENT_LISP_CORE, then the path baked in at build time.
+plane_last_error() is a string the supervisor set. It is valid until
+the next plane call that fails.
+
+The wire, during play:
+
+    plane_try_send(plane, worker, msgs, n, &accepted)
+    plane_try_recv(plane, worker, buf, maxn, &got)
+
+Both return immediately. Send the batch, keep going, and collect
+replies on their own time. worker is an index from 0 to
+plane_worker_count(plane) - 1.
+
+The quiet read, after a burst or on a control thread:
+
+    plane_stats(plane, worker, &sample)
+
+Pinning, on the thread you want pinned:
+
+    agent_pin_self(cpu)
+
+Local work that must not enter a worker:
+
+    plane_wire_install(fn, userdata)
+    plane_wire_call(a, b, &result)
+
+Before any of that, the demo runs:
+
+    plane_ring_self_test()
+
+Include lisp_plane.h. Do not include agent_lisp.h from the
+supervisor. The functions in that header (agent_lisp_start,
+agent_lisp_on_main) exist so lisp_worker can boot the image. Calling
+them from the supervisor would embed SBCL in the wire process, which
+is the arrangement this plane was built to avoid.
+
+
+14. Where the files are
+-----------------------
+
+    include/lisp_plane.h          the supervisor API, the diagram,
+                                  and the do-not list
+    include/agent.h               C functions Lisp may call
+    include/agent_lisp.h          the worker's private boot API
+    src/c/lisp_plane.c            rings, pin, posix_spawn, reap
+    src/c/lisp_plane_internal.h   the shared-memory layout
+    src/c/lisp_worker.c           one agent process; serve() lives here
+    src/c/lisp_runtime.c          lisp-main, the five pointers,
+                                  agent_c_entries
+    src/c/add.c                   agent_add and agent_mul
+    src/lisp/image.lisp           the image: pool, mailbox, arenas,
+                                  call-dispatch, save-image
+    src/cpp/lisp_plane_host.cpp   the C++ driver described above
+    scripts/build-sbcl-runtime.sh the linkable SBCL under .local/sbcl
+    CMakeLists.txt                builds agent.core, lisp_worker,
+                                  and lisp_plane_host
+
+.local/ and build/ are generated. The core in build/bin belongs to
+the SBCL in .local/sbcl. Rebuild the runtime with
+./scripts/build-sbcl-runtime.sh --force only when you mean to replace
+that SBCL, and then rebuild the core. An old core will not load in a
+new runtime.
+
+
+15. Capacity, on this machine
+-----------------------------
+
+An idle worker is on the order of 50 MB resident, with about 1.7 GB
+virtual because the dynamic space reserves about 1 GB. The core file
+is about 32 MB. Those are measurements of an idle image of this
+class, taken on this laptop (about 32 GB of RAM, 24 cores).
+
+Busy agents are limited by live data and by CPU before they are
+limited by the reservation. A few hundred megabytes of retained Lisp
+data per agent is a different budget from an idle image. Read
+bytes_since_ready after a real workload before you decide how many
+workers fit. CPU saturates first when every agent is busy. Sixteen
+workers is the cap in the header; raising it is a code change, and it
+is not the first response to a slow tick.
+
+
+16. What this tree does not do yet
+----------------------------------
+
+There is no socket. The agreed shape, when one is added, is a reader
+thread inside the worker process that blocks in recv and enqueues a
+copied frame for lisp-main. A reply is not a second writer thread.
+The pool thread that decided calls one C function, and that function
+holds one mutex around the socket write. The C function does not call
+back into Lisp.
+
+There is no hot load of a new definition into a running image. The
+gate is compile-off-tick, and it is not connected to the ring.
+Routines you expect to keep are saved into agent.core.
+
+C++ objects (a scheduler, a geometric map, a team) belong in the
+supervisor. They call the C API in lisp_plane.h. They are not sent to
+a worker. The worker receives the plain fields the task needs.
