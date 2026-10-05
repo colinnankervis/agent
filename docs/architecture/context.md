@@ -28,6 +28,7 @@ First product: twenty workers and one leader who can feed a hall or walk a ridge
 - Roles are bound at assignment time. A body does not switch hunter and hauler mid-life in v1.
 - Pinned names for belief, desire, order, intention, plan-sketch, genome, and capability-request are in docs/architecture/agent-schema.md.
 - Implementable bindings for those names are in docs/architecture/schema-spec.md.
+- The supervisor process that owns the worker rings is specified in docs/architecture/daemon.md.
 
 ## Constraints
 
