@@ -27,6 +27,9 @@ First product: twenty workers and one leader who can feed a hall or walk a ridge
 - Packets are data-only. Reader evaluation is off.
 - Roles are bound at assignment time. A body does not switch hunter and hauler mid-life in v1.
 - Pinned names for belief, desire, order, intention, plan-sketch, genome, and capability-request are in docs/architecture/agent-schema.md.
+- Implementable bindings for those names are in docs/architecture/schema-spec.md.
+- The supervisor process that owns the worker rings is specified in docs/architecture/daemon.md.
+- The worker map copy and the in-worker debug log are specified in docs/architecture/map-copy.md and docs/architecture/debug-log.md. Neither crosses the supervisor ring.
 
 ## Constraints
 
@@ -59,7 +62,6 @@ First product: twenty workers and one leader who can feed a hall or walk a ridge
 - Starting bound on network adjustment, near ±0.4, is a start not a law.
 - MAP-Elites archive axes, deferred until three viable styles exist.
 - Wire encoding: s-expression versus a tighter binary, decided at the contract milestone.
-- Field types and units marked [open] in docs/architecture/agent-schema.md.
 
 ## Interfaces and invariants
 
