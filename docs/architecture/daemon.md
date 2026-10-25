@@ -56,6 +56,10 @@ One C++ process owns the workers, the game-server socket, and the logger socket.
 - `SIGHUP` rereads `--config`, then replaces workers.
 - Launchers stay foreground: OpenRC `supervise-daemon`, sysvinit `start-stop-daemon --background`, systemd `Type=simple`. Environment file names are the same four: `AGENT_LISP_CORE`, `AGENT_LISP_WORKER`, `SBCL_HOME`, `PATH`.
 
+## Host stderr
+
+The master does not spawn this daemon. When the agent writes its own stderr log, the file is `/var/log/gamed/agent.<agent_id>.log`. `agent_id` is this agent. That matches the game daemons: the master uses `/var/log/gamed/master.<host_id>.log`, and each game pair uses `/var/log/gamed/simulation.<host_id>.<game_id>.log` and `/var/log/gamed/communication.<host_id>.<game_id>.log`. `host_id` comes from the master's topology file `/etc/gamed/master.conf`. `game_id` is the catalog id. The directory is created by root. A missing directory is the `/dev/null` fallback, and a terminal stays on the terminal. Stdout and stderr share the file so the log is the whole stream.
+
 ## Out of scope
 
 - `lisp_plane_host` does not parse these flags, mask signals, call `sigwait`, or set `posix_spawn` attributes yet. The test driver remains the way to run the burst.
