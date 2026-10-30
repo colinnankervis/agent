@@ -192,9 +192,14 @@ in as AGENT_LISP_CORE_DEFAULT or AGENT_LISP_WORKER_DEFAULT.
         Keep it short. The daemon and the worker do not search PATH
         for lisp_worker or for the core. Those are absolute paths.
 
-Nothing else needs to cross. HOME, a MySQL password, and the game
-server's credentials stay in the daemon. The in-worker logger from
-Agent-Logger-Sync has its own connection inside the image. The
+Nothing else needs to cross. HOME and a MySQL password stay out of
+the worker environment. The game key is not an environment variable.
+The worker's C layer reads /home/gamed/<config_name>/agent/<agent_name>.key
+and does not copy those bytes into the Lisp image. The line is key=
+and 64 lowercase hex digits of the raw 32-byte key. Login is LGN1
+type PROTO_LOGIN_AGENT. agent.key_hash is SHA-256 of those bytes.
+The supervisor does not open the game socket. The in-worker logger
+from Agent-Logger-Sync has its own connection inside the image. The
 daemon's log socket is a different channel and is not configured by
 copying a password into the worker environment.
 
@@ -456,14 +461,14 @@ and it should be longer than the daemon's own reap timeout.
 12. The two sockets
 -------------------
 
-One thread owns the game-server connection. One thread owns the
-connection to the logger daemon. Each waits in poll. The ring code
-does not touch those file descriptors.
-
-The game-server thread reads a frame and hands a plain struct to the
-control thread. It does not call plane_try_send. The control thread
-already owns each worker ring. Decisions and admin commands flow back
-as a queue the control thread drains.
+The supervisor's socket thread owns the connection to the logger
+daemon. It waits in poll. The ring code does not touch that file
+descriptor. The game-server socket is the worker's C layer. That
+thread logs in with PROTO_LOGIN_AGENT and then reads view frames.
+It does not call plane_try_send. The control thread already owns
+each worker ring. Decisions and admin commands flow back as a
+queue the control thread drains. The key file is not copied onto
+the ring.
 
 The logger connection comes up before plane_start, so a worker that
 fails to boot has somewhere to be reported. On shutdown the workers
@@ -477,11 +482,11 @@ inside the image. This socket is the supervisor's own log.
 13. Order
 ---------
 
-Startup is the logger socket, then the game-server socket, then
-plane_start. Shutdown stops accepting frames, runs SIGTERM through
-plane_stop, then closes the logger. SIGHUP keeps both sockets up and
-replaces the workers. SIGCHLD is the unplanned version of that
-replacement.
+Startup is the logger socket, then plane_start. The worker's C
+layer opens the game connection. Shutdown stops the workers, runs
+SIGTERM through plane_stop, then closes the logger. SIGHUP keeps
+the logger up and replaces the workers. SIGCHLD is the unplanned
+version of that replacement.
 
 A pid file, locked with flock, matters when the process detached
 itself and init is not holding the pid. The lock stops two daemons

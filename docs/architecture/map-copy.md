@@ -4,7 +4,7 @@ Bulk world state does not cross the supervisor ring. The ring is administration:
 
 ## Goal
 
-One agent is one process, one SBCL image, and one connection. A pool thread already inside a task copies the latest map into storage Lisp owns, decides against that copy, and hands a POD decision to the socket thread. A newer frame cannot change a cell under the decision.
+One agent is one process, one SBCL image, and one connection. That socket is the view connection the worker's C layer opened with `PROTO_LOGIN_AGENT`. It feeds `agent_map_copy`. The supervisor does not own it. A pool thread already inside a task copies the latest map into storage Lisp owns, decides against that copy, and hands a POD decision to the socket thread. A newer frame cannot change a cell under the decision.
 
 ## Decisions
 
