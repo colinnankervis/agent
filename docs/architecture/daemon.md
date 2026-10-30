@@ -4,7 +4,7 @@ The long-lived parent of the Lisp workers. Today `lisp_plane_host` is a test dri
 
 ## Goal
 
-One C++ process owns the workers, the game-server socket, and the logger socket. Workers are `lisp_worker` processes, one image each, reached only through the rings in `lisp_plane.h`. The sim and the sockets never enter a worker. The control thread is the only publisher on a worker ring.
+One C++ process owns the workers and the logger socket. It does not open the game socket and it does not log in. Workers are `lisp_worker` processes, one image each, reached only through the rings in `lisp_plane.h`. The sim never enters a worker. Game interaction lives in the worker's C layer. The control thread is the only publisher on a worker ring.
 
 ## Decisions
 
@@ -22,9 +22,9 @@ One C++ process owns the workers, the game-server socket, and the logger socket.
 - The daemon builds the worker command line. Flags already accepted: `--index`, `--fd`, `--core`, `--pool`, `--cpu`, `--pool-cpu`. `--fd` is 3. A missing flag exits 2. If `getppid` is 1 at startup, the worker exits 1 before it boots the image.
 - The child gets a short environment, not the daemon's environ. `AGENT_LISP_CORE`, `AGENT_LISP_WORKER`, `SBCL_HOME`, and a short `PATH` may cross. A flag overrides the variable. The variable overrides the file beside the executable, which overrides the compiled default. The `--core` passed to the worker is the resolved path.
 - `chdir` to `/` or to a directory that is supposed to stay mounted. umask `027` or `022`. Drop root before the first spawn. `RLIMIT_NOFILE` covers two memfds per worker plus the sockets. Shutdown wait uses `CLOCK_MONOTONIC`.
-- Two socket threads, each in `poll`. Neither calls `plane_try_send`. The game-server thread hands a plain struct to the control thread. The control thread owns every ring. A second publisher gets `-3`.
+- The supervisor's socket thread is the logger. It waits in `poll` and does not call `plane_try_send`. The control thread owns every ring. A second publisher gets `-3`. The game socket belongs to the worker's C layer.
 - Logger socket connects before `plane_start` and closes after workers are reaped. A log failure retries on that thread and does not stall a ring publish. The in-worker logger stays inside the image. This socket is the supervisor's own log.
-- Startup order: logger socket, game-server socket, `plane_start`. Shutdown stops accepting frames, runs `SIGTERM` through `plane_stop`, then closes the logger. `SIGHUP` keeps both sockets up.
+- Startup order: logger socket, then `plane_start`. The worker's C layer opens the game connection after the image is up. Shutdown stops the workers, runs `SIGTERM` through `plane_stop`, then closes the logger. `SIGHUP` keeps the logger up.
 - A pid file with `flock` is for `--daemon` from a shell and for sysvinit. Write it after the process is the long-lived one. Remove it on the clean `SIGTERM` path. OpenRC's pidfile and systemd `Type=simple` cover the other launchers. Do not pass `--daemon` under `start-stop-daemon --background` or OpenRC `command_background`.
 - Defaults for the daemon: 1 worker, pool 2, clamped to `PLANE_WORKERS_MAX` (16) and `PLANE_POOL_MAX` (8). The test driver stays the burst runner and still uses 2 workers.
 
@@ -33,7 +33,7 @@ One C++ process owns the workers, the game-server socket, and the logger socket.
 - Socket threads do not enter a worker and do not publish on a ring.
 - A handler does not call `plane_stop`, `malloc`, `printf`, or a database client. Those are not async-signal-safe.
 - `SBCL_HOME` is the linkable runtime that saved `agent.core`. The distro `sbcl` cannot load that core. An existing `SBCL_HOME` is left alone when the worker boots.
-- Game-server credentials and a database password stay in the daemon. They are not copied into the worker environment.
+- The worker's C layer reads `/home/gamed/<config_name>/agent/<agent_name>.key`, mode 0400. The line is `key=` and 64 lowercase hex digits, the raw 32 key bytes. It decodes those bytes and sends `LGN1` type `PROTO_LOGIN_AGENT` (2). `agent.key_hash` in that game's database is SHA-256 of those bytes, 64 lowercase hex characters, no salt. After HELLO the same socket speaks the ordinary view frames: snapshot, actions, command, heartbeat, and say. The key is not copied into the Lisp image and is not placed in the worker environment. The supervisor does not read the file. A later options file may be `<agent_name>.conf` beside it. This cut does not create one. The in-worker logger's database password stays out of the Lisp image.
 - The daemon's reap timeout is shorter than the init stop timeout (`TERM/15` or `TimeoutStopSec=20`), so the clean path finishes first.
 - Init respawn of the daemon and the daemon's respawn of a worker are different events.
 
@@ -52,7 +52,7 @@ One C++ process owns the workers, the game-server socket, and the logger socket.
 - Rings: `plane_try_send` / `plane_try_recv` only from the control thread. Full ring drops and returns. The wire continues.
 - Worker argv: `lisp_worker --index N --fd 3 --core PATH --pool N --cpu N --pool-cpu N`.
 - Daemon flags: `--foreground`, `--daemon`, `--pidfile`, `--workers`, `--pool`, `--core`, `--worker`, `--game`, `--log`, `--config`, `--user`. Unknown flag exits 2. A missing core or worker binary fails before any child is spawned.
-- `--game` and `--log` are a UNIX socket or `host:port`.
+- `--log` is a UNIX socket or `host:port` for the supervisor's logger. `--game` names the communication daemon the worker's C layer logs into. The supervisor does not open it. The key is the `.key` file, not this flag.
 - `SIGHUP` rereads `--config`, then replaces workers.
 - Launchers stay foreground: OpenRC `supervise-daemon`, sysvinit `start-stop-daemon --background`, systemd `Type=simple`. Environment file names are the same four: `AGENT_LISP_CORE`, `AGENT_LISP_WORKER`, `SBCL_HOME`, `PATH`.
 
@@ -64,4 +64,4 @@ The master does not spawn this daemon. When the agent writes its own stderr log,
 
 - `lisp_plane_host` does not parse these flags, mask signals, call `sigwait`, or set `posix_spawn` attributes yet. The test driver remains the way to run the burst.
 - Init scripts are not installed by the current build.
-- The view protocol, capability requests, and the cognitive schema are not this process. They cross the rings this daemon owns.
+- The view protocol is the worker C layer's login and the frames that follow. It does not cross the supervisor ring. Capability requests cross as a POD the C layer sends. The cognitive schema stays in the image.

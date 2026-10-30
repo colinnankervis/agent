@@ -9,6 +9,8 @@ small results. It does not carry the map, and it does not own the
 agent's network socket.
 
 Bulk world state and the connection live inside the worker process.
+That socket is the view connection the worker's C layer opened
+with PROTO_LOGIN_AGENT. The supervisor does not own it.
 Lisp calls C. The socket thread does not call Lisp. A pool thread,
 already inside a task, calls C to copy the latest map in and to hand
 a decision out.
