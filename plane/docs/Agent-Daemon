@@ -195,9 +195,13 @@ in as AGENT_LISP_CORE_DEFAULT or AGENT_LISP_WORKER_DEFAULT.
 Nothing else needs to cross. HOME and a MySQL password stay out of
 the worker environment. The game key is not an environment variable.
 The worker's C layer reads /home/gamed/<config_name>/agent/<agent_name>.key
-and does not copy those bytes into the Lisp image. The line is key=
-and 64 lowercase hex digits of the raw 32-byte key. Login is LGN1
-type PROTO_LOGIN_AGENT. agent.key_hash is SHA-256 of those bytes.
+and does not copy those bytes into the Lisp image. The file is three
+lines. key= is 64 lowercase hex digits of the raw 32-byte key. host=
+is the master's bind address. port= is the game's published port.
+The game keeps that port across stop and start. The C layer
+connects to that host and port and decodes
+only the key bytes. Login is LGN1 type PROTO_LOGIN_AGENT.
+agent.key_hash is SHA-256 of those bytes.
 The supervisor does not open the game socket. The in-worker logger
 from Agent-Logger-Sync has its own connection inside the image. The
 daemon's log socket is a different channel and is not configured by
