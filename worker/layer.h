@@ -1,0 +1,50 @@
+/* Internal door between the worker's C files.
+   Lisp sees only the aliens in include/agent.h. */
+#ifndef AGENT_LAYER_H
+#define AGENT_LAYER_H
+
+#include "ruleset_contract.h"
+
+#include <stdint.h>
+
+void agent_ruleset_announce(void);
+/* A pthread SBCL did not create must not receive a GC signal. */
+void agent_block_signals(void);
+const struct agent_ruleset *agent_ruleset_for(uint32_t id);
+
+void agent_layer_configure(const char *cnf, const char *game,
+                           const char *database, const char *core);
+
+/* 0 script path is ready. 1 no script, process stays up.
+   -1 login failed. The caller exits the process. */
+int agent_layer_on_start(int login_type, const char *name);
+void agent_layer_shutdown(void);
+
+void agent_session_set_account(uint64_t account);
+uint64_t agent_session_account(void);
+
+/* 0 stored or an older generation was ignored. -1 the view is unusable. */
+int agent_view_publish(const struct agent_observed *view);
+/* 0 copied the published view. 1 nothing published yet. */
+int agent_view_copy(struct agent_observed *dst);
+/* sim_tick and generation from the published view. Both are 0 when none. */
+void agent_view_clock(uint64_t *sim_tick, uint64_t *generation);
+
+void agent_command_init(void);
+/* 0 queued. 3 the ring is full. */
+int agent_command_enqueue(const struct proto_action *action);
+int agent_command_fd(void);
+/* 1 wrote one action and removed it. 0 the queue is empty. */
+int agent_command_pop(struct proto_action *out);
+
+void agent_log_configure(const char *cnf, const char *database);
+void agent_log_start(void);
+void agent_log_stop(void);
+void agent_log_set_agent(long long agent_id, int known);
+
+void agent_script_configure(const char *cnf, const char *database, const char *core);
+/* 0 a path is stored. 1 no script. A reached table with a mismatched
+   HELLO id does not fall back to the identity name. */
+int agent_script_resolve(const char *identity, uint64_t account, int login_type);
+
+#endif

@@ -1,0 +1,15 @@
+# Sample MariaDB option file for agentd and the workers.
+# Group client. The account is gamed_agent. It inserts
+# core.operator_audit (actor, target, action, outcome) and selects
+# database_name, game_name, and config_name on core.catalog. Per
+# game it selects id, agent_name, and config_name on agent, id and
+# family_name on family, and id, family_id, and caste on
+# family_actor, and it inserts agent_log. The agent and family
+# selects omit key_hash. This sample user is local only.
+
+[client]
+host=127.0.0.1
+port=3306
+user=gamed_agent
+password=gamed
+socket=/run/mysqld/mysqld.sock

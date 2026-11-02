@@ -1,0 +1,52 @@
+/* Aliens the pool calls. Lisp never touches the socket or MySQL.
+   A dropped object file is an undefined alien at the call. */
+#ifndef AGENT_H
+#define AGENT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct agent_object {
+    uint64_t object_id;
+    int32_t x;
+    int32_t y;
+    uint32_t designation_id;
+    uint64_t actor_id;
+};
+
+/* 0 copied a new generation. 1 unchanged, or no frame yet. */
+int agent_map_copy(uint8_t *dst, int dst_len,
+                   int32_t *width, int32_t *height,
+                   uint32_t *generation);
+
+int agent_view_objects(struct agent_object *dst, int cap, int32_t *count,
+                       uint32_t *generation);
+
+int agent_self(int32_t *x, int32_t *y, uint64_t *actor_id,
+               int32_t *carrying, uint32_t *generation);
+
+int agent_view_cargo(uint64_t *object_ids, int cap, int32_t *count,
+                     uint32_t *generation);
+
+/* 0 queued, 1 arrived, 2 no route, 3 full. */
+int agent_command_move_to(uint64_t object_id);
+
+/* 0 queued, 3 full, 4 unknown id. */
+int agent_command_harvest(uint64_t object_id);
+int agent_command_deposit(uint64_t object_id);
+
+/* 0 queued, 1 dropped. */
+int agent_log(int level, const char *text);
+
+/* 0 filled, 1 none. */
+int agent_script_path(char *dst, int dst_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
