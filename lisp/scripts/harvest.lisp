@@ -45,16 +45,15 @@
                            (sb-alien:addr w) (sb-alien:addr h) (sb-alien:addr gen)))))
       (when (= rc 1)
         (return-from harvest-think nil))
-      (setf *seen* gen)
-      (%agent-log 1 (format nil "generation ~D" gen)))
+      (setf *seen* gen))
     (when (= 1 (sb-sys:with-pinned-objects (*objs*)
                 (%view-objects (sb-sys:vector-sap *objs*) 128
                                (sb-alien:addr count) (sb-alien:addr gen))))
-      (%agent-log 1 "self missing")
+      (%agent-log 1 "self-missing")
       (return-from harvest-think nil))
     (when (= 1 (%self (sb-alien:addr sx) (sb-alien:addr sy) (sb-alien:addr self-actor)
                       (sb-alien:addr carrying) (sb-alien:addr gen)))
-      (%agent-log 1 "self missing")
+      (%agent-log 1 "self-missing")
       (return-from harvest-think nil))
     (sb-sys:with-pinned-objects (*cargo*)
       (%view-cargo (sb-sys:vector-sap *cargo*) 8 (sb-alien:addr ccount) (sb-alien:addr gen)))
@@ -72,18 +71,29 @@
                  (setf deer-id id deer-x x deer-y y))
                 ((= designation 20)
                  (setf hall-id id hall-x x hall-y y)))))
-      (setf rc
-            (cond ((and (> carrying 0) hall-id)
-                   (if (<= (chebyshev sx sy hall-x hall-y) 1)
-                       (if (> ccount 0)
-                           (%deposit (aref *cargo* 0))
-                           4)
-                       (%move-to hall-id)))
-                  (deer-id
-                   (if (<= (chebyshev sx sy deer-x deer-y) 1)
-                       (%harvest deer-id)
-                       (%move-to deer-id)))
-                  (t 2)))
-      (%agent-log 1 (format nil "command ~D" rc)))))
+      (let ((verb "idle")
+            (id nil))
+        (cond ((and (> carrying 0) hall-id)
+               (if (<= (chebyshev sx sy hall-x hall-y) 1)
+                   (progn
+                     (setf verb "deposit")
+                     (if (> ccount 0)
+                         (let ((carried (aref *cargo* 0)))
+                           (setf id carried
+                                 rc (%deposit carried)))
+                         (setf rc 4)))
+                   (setf verb "move-to"
+                         id hall-id
+                         rc (%move-to hall-id))))
+              (deer-id
+               (setf verb (if (<= (chebyshev sx sy deer-x deer-y) 1) "harvest" "move-to")
+                     id deer-id
+                     rc (if (<= (chebyshev sx sy deer-x deer-y) 1)
+                            (%harvest deer-id)
+                            (%move-to deer-id))))
+              (t (setf verb "idle" rc 2)))
+        (if id
+            (%agent-log 1 (format nil "~A ~D ~D" verb rc id))
+            (%agent-log 1 (format nil "~A ~D" verb rc)))))))
 
 (setf *agent-think* #'harvest-think)

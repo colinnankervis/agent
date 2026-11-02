@@ -122,65 +122,149 @@ static void bind_u64(MYSQL_BIND *b, uint64_t *value) {
     b->is_unsigned = 1;
 }
 
-/* First word, cut to 32 characters, is action. The remainder, cut to
-   64 characters, is target. No remainder leaves target NULL. */
-static void split_words(const char *text, char *action, size_t action_n,
-                        char *target, size_t target_n, int *have_target) {
-    const char *s = text ? text : "";
-    size_t n = 0;
+static const char *skip_ws(const char *s) {
     while (*s == ' ' || *s == '\t') {
         s++;
     }
-    while (s[n] && s[n] != ' ' && s[n] != '\t') {
-        n++;
+    return s;
+}
+
+/* Points *start at the word and returns the byte after it. */
+static const char *take_word(const char *s, const char **start, size_t *n) {
+    s = skip_ws(s);
+    *start = s;
+    *n = 0;
+    while (s[*n] != '\0' && s[*n] != ' ' && s[*n] != '\t') {
+        (*n)++;
     }
-    if (n >= action_n) {
-        n = action_n - 1;
-    }
-    memcpy(action, s, n);
-    action[n] = '\0';
-    s += n;
-    while (*s && *s != ' ' && *s != '\t') {
-        s++;
-    }
-    while (*s == ' ' || *s == '\t') {
-        s++;
-    }
-    if (*s == '\0') {
-        *have_target = 0;
-        if (target_n > 0) {
-            target[0] = '\0';
-        }
+    return s + *n;
+}
+
+static void copy_cut(char *dst, size_t dst_n, const char *src, size_t n) {
+    if (dst_n == 0) {
         return;
     }
-    *have_target = 1;
-    snprintf(target, target_n, "%s", s);
+    if (n >= dst_n) {
+        n = dst_n - 1;
+    }
+    if (n != 0) {
+        memcpy(dst, src, n);
+    }
+    dst[n] = '\0';
+}
+
+/* Unsigned and at most 65535, so it fits SMALLINT UNSIGNED. */
+static int fits_command(const char *s, size_t n, unsigned *out) {
+    unsigned v = 0;
+    size_t i;
+    if (n == 0 || n > 5) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        unsigned d;
+        if (s[i] < '0' || s[i] > '9') {
+            return 0;
+        }
+        d = (unsigned)(s[i] - '0');
+        if (v > (65535u - d) / 10u) {
+            return 0;
+        }
+        v = v * 10u + d;
+    }
+    *out = v;
+    return 1;
+}
+
+/* First word is action. A second word that fits in command is the
+ * code, and the next word is target. Otherwise both stay empty and
+ * the rest of the line is the comment.
+ */
+static void split_line(const char *text, char *action, size_t action_n,
+                       unsigned *command, int *have_command,
+                       char *target, size_t target_n, int *have_target,
+                       char *comment, size_t comment_n, int *have_comment) {
+    const char *s = text ? text : "";
+    const char *word;
+    size_t n = 0;
+    unsigned code = 0;
+
+    *have_command = 0;
+    *have_target = 0;
+    *have_comment = 0;
+    *command = 0;
+    action[0] = '\0';
+    if (target_n > 0) {
+        target[0] = '\0';
+    }
+    if (comment_n > 0) {
+        comment[0] = '\0';
+    }
+    s = take_word(s, &word, &n);
+    copy_cut(action, action_n, word, n);
+    if (*skip_ws(s) == '\0') {
+        return;
+    }
+    {
+        const char *after = take_word(s, &word, &n);
+        if (fits_command(word, n, &code)) {
+            *have_command = 1;
+            *command = code;
+            s = after;
+            if (*skip_ws(s) == '\0') {
+                return;
+            }
+            s = take_word(s, &word, &n);
+            *have_target = 1;
+            copy_cut(target, target_n, word, n);
+            s = skip_ws(s);
+            if (*s == '\0') {
+                return;
+            }
+            *have_comment = 1;
+            snprintf(comment, comment_n, "%s", s);
+            return;
+        }
+    }
+    s = skip_ws(s);
+    if (*s == '\0') {
+        return;
+    }
+    *have_comment = 1;
+    snprintf(comment, comment_n, "%s", s);
 }
 
 static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
                       const char *event_kind, long long agent_id, int known,
-                      const char *action, const char *target, int have_target,
+                      const char *action, int have_command, unsigned command,
+                      const char *target, int have_target,
+                      const char *comment, int have_comment,
                       const char *outcome) {
     static const char sql[] =
         "INSERT INTO agent_log "
-        "(sim_tick, generation, event_kind, agent_id, action, target, outcome) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)";
+        "(sim_tick, generation, event_kind, agent_id, action, command, target, comment, outcome) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
     MYSQL_STMT *st;
-    MYSQL_BIND b[7];
-    unsigned long lens[4];
+    MYSQL_BIND b[9];
+    unsigned long lens[5];
     my_bool agent_null;
+    my_bool command_null;
     my_bool target_null;
+    my_bool comment_null;
     uint64_t tick;
     uint64_t gen;
+    unsigned short code;
 
     tick = sim_tick;
     gen = generation;
+    code = (unsigned short)command;
     st = mysql_stmt_init(db);
     if (!st) {
         return -1;
     }
     agent_null = known ? 0 : 1;
+    command_null = have_command ? 0 : 1;
     target_null = have_target ? 0 : 1;
+    comment_null = have_comment ? 0 : 1;
     bind_u64(&b[0], &tick);
     bind_u64(&b[1], &gen);
     bind_str(&b[2], event_kind, &lens[0]);
@@ -190,9 +274,16 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     b[3].is_null = &agent_null;
     b[3].is_unsigned = 0;
     bind_str(&b[4], action, &lens[1]);
-    bind_str(&b[5], have_target ? target : "", &lens[2]);
-    b[5].is_null = &target_null;
-    bind_str(&b[6], outcome, &lens[3]);
+    memset(&b[5], 0, sizeof b[5]);
+    b[5].buffer_type = MYSQL_TYPE_SHORT;
+    b[5].buffer = &code;
+    b[5].is_unsigned = 1;
+    b[5].is_null = &command_null;
+    bind_str(&b[6], have_target ? target : "", &lens[2]);
+    b[6].is_null = &target_null;
+    bind_str(&b[7], have_comment ? comment : "", &lens[3]);
+    b[7].is_null = &comment_null;
+    bind_str(&b[8], outcome, &lens[4]);
     if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0 ||
         mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
         worker_note("agent_log: %s\n", mysql_stmt_error(st));
@@ -205,16 +296,24 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
 
 static int insert_log(MYSQL *db, const struct log_slot *slot, long long agent_id, int known) {
     char action[33];
-    char target[65];
+    char target[33];
+    char comment[256];
+    unsigned command = 0;
+    int have_command = 0;
     int have_target = 0;
-    split_words(slot->text, action, sizeof action, target, sizeof target, &have_target);
+    int have_comment = 0;
+    split_line(slot->text, action, sizeof action, &command, &have_command,
+               target, sizeof target, &have_target,
+               comment, sizeof comment, &have_comment);
     return insert_row(db, slot->sim_tick, slot->generation, "think",
-                      agent_id, known, action, target, have_target, "ok");
+                      agent_id, known, action, have_command, command,
+                      target, have_target, comment, have_comment, "ok");
 }
 
 static int insert_drop(MYSQL *db, const struct drop_mark *mark) {
     return insert_row(db, mark->sim_tick, mark->generation, "log_drop",
-                      mark->agent_id, mark->known, "drop", "", 0, "dropped");
+                      mark->agent_id, mark->known, "drop", 0, 0,
+                      "", 0, "", 0, "dropped");
 }
 
 static MYSQL *connect_game(void) {
