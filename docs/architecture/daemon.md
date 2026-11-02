@@ -1,23 +1,21 @@
 # Supervisor daemon
 
-Three C programs. `agentd` is the game-agnostic parent. `lisp_plane_host` is one administrative supervisor per game. `lisp_worker` is one SBCL image per worker, and the C layer that owns the view lives in that same process. None of the three is C++. `agentd` and `lisp_plane_host` do not link SBCL and do not link a ruleset.
+Two C programs. `lisp_plane_host` is one administrative supervisor per game. `lisp_worker` is one SBCL image per worker, and the C layer that owns the view lives in that same process. Neither is C++. `lisp_plane_host` does not link SBCL and does not link a ruleset. The parent is the master in the server repository.
 
 ## Goal
 
-`agentd` reads a list of game names and spawns one host for each. The host reads that game's worker list, owns the rings, and spawns one `lisp_worker` per entry. The host does not open the view socket, does not hold the map, and does not call the ruleset. The worker logs in, keeps the view, and runs the image. Lisp calls C. Lisp does not touch the socket or MySQL.
+When the master's `agent` role is `yes`, `start-agent` posix_spawns one host for a catalog `config_name` that is a line in `agent.conf`. The host reads that game's worker list, owns the rings, and spawns one `lisp_worker` per entry. The host does not open the view socket, does not hold the map, and does not call the ruleset. The worker logs in, keeps the view, and runs the image. Lisp calls C. Lisp does not touch the socket or MySQL.
 
 ## Decisions
 
-- `agentd` stays in the foreground unless `--daemon` is set. Init owns backgrounding. `--daemon` is the shell detach path: one fork, `setsid`, then the parent prints the pid and exits. No fork after a host exists.
-- Spawn attributes reset `SIGHUP`, `SIGTERM`, `SIGINT`, and `SIGCHLD` to `SIG_DFL` in the child and give the child an empty signal mask. Each child sets `PR_SET_PDEATHSIG` to `SIGTERM` in its own main and exits if `getppid` is already 1. The worker blocks `SIGTERM` and `SIGINT` on its other threads. One thread accepts those two and exits the process, so a terminal `SIGINT` or the host's `SIGTERM` is reapable while a log insert is still inside the client. The host then `waitpid`s that exit. If the process is still there, the host sends `SIGKILL` and waits again.
-- One control thread in `agentd` takes `SIGHUP`, `SIGTERM`, `SIGINT`, and `SIGCHLD` from a `signalfd` opened `SFD_NONBLOCK|SFD_CLOEXEC`. `SIGPIPE` is `SIG_IGN`. The same shape is the host's control thread. Handlers do not call `malloc`, `printf`, `plane_stop`, or a database client.
-- `SIGTERM` and `SIGINT` stop every child, flush the audit row with a short deadline, remove the pidfile when one was requested, and exit 0. A second `SIGTERM` moves to `SIGKILL`. The reap deadline is 10 seconds on `CLOCK_MONOTONIC`, then `SIGKILL`, then 2 seconds.
-- `SIGHUP` does not re-exec. `agentd` rereads `agent.conf` and replaces the host set: a name that left is stopped, a name that arrived is spawned, a name that stayed is stopped and spawned again. A bad reread keeps the previous set. The host's `SIGHUP` destroys its plane, rereads `host.conf`, and opens a new plane. The host pid stays. A bad `host.conf` on that reload logs and leaves the worker list empty.
-- `SIGCHLD` stays delivered. One thread loops `waitpid(-1, WNOHANG)` until `ECHILD`. An unexpected exit respawns with backoff from 1 second, doubling to 30 seconds. An exit requested by stop or reload is not respawned.
-- The child environment is `PATH`, `SBCL_HOME`, `AGENT_LISP_CORE`, and `AGENT_LISP_WORKER`. A flag overrides the variable, then the file beside the executable, then the compiled default. Secrets stay in files.
-- umask is 027. `RLIMIT_NOFILE` is raised. Root is dropped only when `--user` is set and the effective uid is 0, and only before the first spawn. A pidfile with `flock` is written only when `--pidfile` is set.
-- `agentd` announces on `core.operator_audit`: its own startup (`actor=agent`, `target=agent`, `action=startup`, `outcome=ok`), and each host start or stop (`start-host` / `stop-host`, outcomes `ok`, `spawn-failed`, or `kill`). The insert is `INSERT INTO core.operator_audit (actor, target, action, outcome) VALUES (?,?,?,?)`. The option file is the cnf, group `client`, database `core`. A missing cnf is fatal. A connect failure is retried. A full audit queue drops the new row and writes one stderr line. An audit failure does not block a spawn.
-- Game names match `^[A-Za-z][A-Za-z0-9_]{0,31}$`. At most 64. `agent.conf` is one name per line. `#` starts a comment. A missing game directory does not block the other games. That host is retried with the same backoff.
+- The master is the service. This repository does not background the host. The host sets `PR_SET_PDEATHSIG` to `SIGTERM` in its own main and exits if `getppid` is already 1. The worker does the same toward the host. Spawn attributes reset `SIGHUP`, `SIGTERM`, `SIGINT`, and `SIGCHLD` to `SIG_DFL` in the child and give the child an empty signal mask. The worker blocks `SIGTERM` and `SIGINT` on its other threads. One thread accepts those two and exits the process, so the host's `SIGTERM` is reapable while a log insert is still inside the client. The host then `waitpid`s that exit. If the process is still there, the host sends `SIGKILL` and waits again.
+- One control thread in the host takes `SIGHUP`, `SIGTERM`, `SIGINT`, and `SIGCHLD` from a `signalfd` opened `SFD_NONBLOCK|SFD_CLOEXEC`. `SIGPIPE` is `SIG_IGN`. Handlers do not call `malloc`, `printf`, `plane_stop`, or a database client.
+- `SIGTERM` and `SIGINT` on the host stop every worker and the host exits. The master's stop of a host it spawned waits 10 seconds on `CLOCK_MONOTONIC`, then sends `SIGKILL`, then waits 2 seconds. That shutdown sets `agent_state` to `stopped` for those hosts. It does not mark another master's agents stopped.
+- `SIGHUP` does not re-exec. The host's `SIGHUP` destroys its plane, rereads `host.conf`, and opens a new plane. The host pid stays. A bad `host.conf` on that reload logs and leaves the worker list empty. `restart-agent` is the frame that sends this `SIGHUP`. The master's own `SIGHUP` replaces pairs and does not signal a plane host.
+- `SIGCHLD` stays delivered on the host. One thread loops `waitpid(-1, WNOHANG)` until `ECHILD`. An unexpected worker exit respawns with backoff from 1 second, doubling to 30 seconds. An exit requested by stop or reload is not respawned. An unexpected host exit is not respawned. The master sets `agent_state` to `failed` and writes a stderr line.
+- The master passes the host `PATH`, `SBCL_HOME`, `AGENT_LISP_CORE`, and `AGENT_LISP_WORKER`. The host passes each worker `PATH` and `SBCL_HOME`. A flag on the host overrides the variable, then the file beside the executable, then the compiled default. Secrets stay in files.
+- The master writes `core.operator_audit`. Startup is action `supervise`, target `master.conf`. A host start or stop is action `start-host` or `stop-host`, target the config name, outcome `ok`, `spawn-failed`, or `kill`. The plane host does not write that table. The host uses `agent.cnf` for `agent_log` when a database name is known.
+- Game names match `^[A-Za-z][A-Za-z0-9_]{0,31}$`. `agent.conf` is one name per line, at most 64. `#` starts a comment. A bad line rejects the file. A missing agent directory fails that start. The master does not create the directory for the spawn and does not retry it.
 - The host's working directory is `/home/gamed/<gamename>/agent/`, set with `posix_spawn_file_actions_addchdir_np`. It checks that `getcwd` ends in `/<gamename>/agent`.
 - `host.conf` keys are `database`, `pool` (1..8, default 2), `think-hz` (1..10, default 2), and `worker agent|family <name>` (at most 16). An unknown key, a repeated name, or a bad token logs the path and exits 1 before any worker is spawned. A worker identity may contain a hyphen (`deer-01`). A game name and a database name may not. A database name matches `[A-Za-z0-9_]`.
 - When `database` is absent, the host looks up `SELECT database_name FROM catalog WHERE game_name = ? OR config_name = ? LIMIT 1` against database `core`. Lookup failure skips inserts and still spawns. The worker receives `--database` as a name, not a password.
@@ -34,7 +32,7 @@ Three C programs. `agentd` is the game-agnostic parent. `lisp_plane_host` is one
 - A C thread that SBCL did not create does not allocate a Lisp object or call into the image.
 - `SBCL_HOME` is the linkable runtime that saved `agent.core`. The distro `sbcl` cannot load that core. An existing `SBCL_HOME` is left alone (`setenv` with overwrite 0).
 - The worker reads `/home/gamed/<gamename>/agent/<agent_or_family>.key`, mode 0400, written by the master. Three lines: `key=` and 64 lowercase hex digits, `host=`, `port=`. The key is wiped after the login frame is sent. It is not copied into the image and it is not placed in the environment.
-- `agentd`'s reap budget is shorter than an init stop timeout of 15 or 20 seconds.
+- The master's reap budget for a plane host is 10 seconds, then `SIGKILL`, then 2 seconds. An init stop timeout of 15 or 20 seconds stays longer than that.
 
 ## Rejected
 
@@ -49,34 +47,26 @@ Three C programs. `agentd` is the game-agnostic parent. `lisp_plane_host` is one
 
 ## Interfaces
 
-- `agentd` flags: `--foreground` (default), `--daemon`, `--pidfile`, `--user`, `--config`, `--cnf`, `--host`, `--worker`, `--core`, `--game-root`. Unknown flag or missing value exits 2. Defaults are `AGENT_CONFIG` `/etc/gamed/agent.conf`, `AGENT_CNF` `/etc/gamed/agent.cnf`, `AGENT_GAME_ROOT` `/home/gamed`, plus `AGENT_HOST`, `AGENT_LISP_WORKER`, and `AGENT_LISP_CORE`.
-- Host argv: `lisp_plane_host --game NAME --cnf PATH --core PATH --worker PATH --game-root PATH`.
+- Host argv: `lisp_plane_host --game NAME --cnf PATH --core PATH --worker PATH --game-root PATH`. Unknown flag or missing value exits 2. The working directory is set by the parent. `--core` and `--worker` override `AGENT_LISP_CORE` and `AGENT_LISP_WORKER`.
 - Worker argv: `lisp_worker --index N --fd 3 --core PATH --pool N --cpu N --pool-cpu N [--cnf PATH --game NAME --database NAME]`. `--fd` is 3. A missing required flag exits 2.
 - Rings: `plane_try_send` / `plane_try_recv` only from the host control thread.
-- Samples: `config/etc-gamed/agent.conf`, `config/etc-gamed/agent.cnf`, `config/game-agent/host.conf`, and `config/start-up/`. The build does not install them.
+- Samples: `config/etc-gamed/agent.conf`, `config/etc-gamed/agent.cnf`, and `config/game-agent/host.conf`. The master is started from the server repository. The build does not install the samples.
 
 ## Logging
 
-`agentd` writes `/var/log/gamed/agent.log` when that directory exists. In the foreground, a terminal stays a terminal and a pipe stays a pipe. `--daemon` uses the log file when the directory exists, and `/dev/null` only when it does not. Each host's stderr is `/var/log/gamed/agent.<gamename>.log` when the log directory exists and `agentd`'s stderr is not a terminal. A pipe is not a terminal, so the host still gets that file. The worker inherits the host's stderr.
+The master points each host's stderr at `/var/log/gamed/agent.<gamename>.log` when that directory exists and the master's stderr is not a terminal. A pipe is not a terminal, so the host still gets that file. The worker inherits the host's stderr. A foreground master whose stderr is a terminal leaves the host on that terminal.
 
-Each line from these three programs starts with the local time and the program name: `agentd`, `host`, or `worker`. The stamp is `%Y-%m-%d %H:%M:%S`. `flockfile` keeps one line whole. Lisp `format` to `*error-output*` and the SBCL runtime are not prefixed. A database row does not include the stamp.
+Each line from these two programs starts with the local time and the program name: `host` or `worker`. The stamp is `%Y-%m-%d %H:%M:%S`. `flockfile` keeps one line whole. Lisp `format` to `*error-output*` and the SBCL runtime are not prefixed. A database row does not include the stamp.
 
-Game-instance rows go to `<database>.agent_log`. Columns are `sim_tick`, `generation`, `event_kind`, `agent_id`, `action`, `command`, `target`, `comment`, `outcome`, and `created_at`. A host row uses `agent_id` NULL, `sim_tick` 0, `generation` 0, `command` NULL, and `comment` NULL. `event_kind` `host` is action `start`, `stop`, or `reload`, with the game name in `target` and `ok` or `failed` in `outcome`. `event_kind` `worker` is action `spawn`, `ready`, `reap`, or `fail`, with the worker name in `target`. `outcome` is `ok` or the status text. The stderr line is kind, action, target, and outcome. A full host ring prints `agent_log dropped` once and does not insert `log_drop`. The worker's own logger is `docs/architecture/debug-log.md`.
+Game-instance rows go to `<database>.agent_log`. Columns are `sim_tick`, `generation`, `event_kind`, `agent_id`, `action`, `command`, `target`, `target_kind`, `comment`, `outcome`, and `created_at`. A host row uses `agent_id` NULL, `sim_tick` 0, `generation` 0, `command` NULL, `target_kind` NULL, and `comment` NULL. `event_kind` `host` is action `start`, `stop`, or `reload`, with the game name in `target` and `ok` or `failed` in `outcome`. `event_kind` `worker` is action `spawn`, `ready`, `reap`, or `fail`, with the worker name in `target` and `target_kind` NULL. `outcome` is `ok` or the status text. The stderr line is kind, action, target, and outcome. A full host ring prints `agent_log dropped` once and does not insert `log_drop`. The worker's own logger is `docs/architecture/debug-log.md`.
 
 ## Launchers
 
-The service starts the foreground program. Do not pass `--daemon` under OpenRC `command_background`, `start-stop-daemon --background`, or systemd `Type=simple`.
-
-- `config/start-up/foreground` execs `agentd --foreground`.
-- `config/start-up/openrc-agentd` installs as `/etc/init.d/agentd`. `config/start-up/openrc-agentd.conf` installs as `/etc/conf.d/agentd`.
-- `config/start-up/sysvinit-agentd` is the sysvinit `/etc/init.d/agentd`. Stop retries `TERM/15/KILL/5`.
-- `config/start-up/agentd.service` is `Type=simple`, `TimeoutStopSec=20`. Reload is `SIGHUP`.
-
-The sample account is `sim`, the same account as the master. That account has to be able to read the `.key` files. The environment names are `AGENT_HOST`, `AGENT_LISP_WORKER`, `AGENT_LISP_CORE`, `SBCL_HOME`, and `PATH`.
+The master is the service. Its samples live in the server repository, `config/start-up/`. The environment it passes to the host is `PATH`, `SBCL_HOME`, `AGENT_LISP_CORE`, and `AGENT_LISP_WORKER`. The names the master's launcher exports are `PLANE_HOST`, `AGENT_WORKER`, `AGENT_CORE`, `AGENT_CNF`, `AGENT_CONFIG`, and `SBCL_HOME`. The sample account is `sim`. That account has to be able to read the `.key` files.
 
 ## Game login
 
-The worker's C layer logs in. The host does not open the socket and does not read the key. The master does not spawn `agentd`.
+The worker's C layer logs in. The host does not open the socket and does not read the key. The master spawns the host. `host=` and `port=` in the key file are the communication daemon: `core.hosts.address` for the catalog pair host, and the published port.
 
 The login frame is magic `LGN1` plus 32 raw key bytes. The 64 hex digits in the key file are those raw bytes. Communication hashes the bytes on the wire. The file is not the stored hash. The type is `PROTO_LOGIN_KEY` (1) for a player, `PROTO_LOGIN_AGENT` (2) for one agent, or `PROTO_LOGIN_AGENT_FAMILY` (3) for one family. A single agent worker sends type 2. A family worker sends type 3. An all-zero key is refused. A refused login writes one stderr line and the worker exits 1. The line does not include the key.
 
@@ -106,6 +96,5 @@ Identity is the kind (player, agent, or family), `family_id`, caste, and `actor_
 - A capability-request packet on the wire. The worker sends `proto_action`.
 - Fanning one family socket out by `actor_id`.
 - A third map buffer, a query path back into the image, and a live view reconnect.
-- Installing the samples, writing historian grants, and having the master spawn `agentd`.
+- Installing the samples and writing historian grants.
 - `dlopen`, a second ruleset id, and hot reload.
-- Removing `plane-old/`. It stays as history and is not built.

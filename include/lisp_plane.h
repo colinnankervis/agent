@@ -1,7 +1,6 @@
-/* Three C processes. The rings stay administrative.
+/* Two C processes. The rings stay administrative.
+ * The master posix_spawns and reaps lisp_plane_host.
  *
- *   agentd
- *     posix_spawn / reap
  *   lisp_plane_host                 one per game name
  *     rings, memfds, the only publisher
  *     posix_spawn / reap

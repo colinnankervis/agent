@@ -29,6 +29,12 @@ int agent_view_publish(const struct agent_observed *view);
 int agent_view_copy(struct agent_observed *dst);
 /* sim_tick and generation from the published view. Both are 0 when none. */
 void agent_view_clock(uint64_t *sim_tick, uint64_t *generation);
+/* Same counters. When seek is non-zero and object_id is in the published
+   objects or cargo with a non-zero designation, *kind is that designation
+   and *have_kind is 1. Otherwise *have_kind is 0. */
+void agent_view_log_stamp(uint64_t *sim_tick, uint64_t *generation,
+                          uint64_t object_id, int seek,
+                          uint32_t *kind, int *have_kind);
 
 void agent_command_init(void);
 /* 0 queued. 3 the ring is full. */

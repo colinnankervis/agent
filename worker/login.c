@@ -476,6 +476,7 @@ static int finish_snapshot(void) {
         memcpy(rx_hold.affords, done.affords, sizeof done.affords);
         rx_hold.cargo_count = done.cargo_count;
         memcpy(rx_hold.cargo_id, done.cargo_id, sizeof done.cargo_id);
+        memcpy(rx_hold.cargo_kind, done.cargo_kind, sizeof done.cargo_kind);
         rx_hold.action_count = done.action_count;
         memcpy(rx_hold.actions, done.actions, sizeof done.actions);
         rx_hold.flags = done.flags;

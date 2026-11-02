@@ -175,6 +175,7 @@ static int ruleset5_read_tail(struct agent_cursor *in, struct agent_observed *vi
             return 1;
         }
         if (view->cargo_count < PROTO_MAP5_CARGO_CAP) {
+            view->cargo_kind[view->cargo_count] = item.designation_id;
             view->cargo_id[view->cargo_count++] = item.object_id;
         }
     }

@@ -32,8 +32,9 @@ struct agent_afford {
     struct proto_afford_target targets[PROTO_MAP5_AFFORD_TARGETS];
 };
 
-/* Cells and objects are protocol records. affords and cargo_id are
-   this account only. actions is the ACTIONS frame, filled by the
+/* Cells and objects are protocol records. affords, cargo_id, and
+   cargo_kind are this account only. cargo_kind[i] is the designation
+   of cargo_id[i]. actions is the ACTIONS frame, filled by the
    framework after read_tail returns. */
 struct agent_observed {
     struct proto_map_cell cells[PROTO_VIEW_MAX_CELLS];
@@ -47,6 +48,7 @@ struct agent_observed {
     struct agent_afford affords[PROTO_MAP5_AFFORD_ACTIONS];
     uint32_t afford_count;
     uint64_t cargo_id[PROTO_MAP5_CARGO_CAP];
+    uint32_t cargo_kind[PROTO_MAP5_CARGO_CAP];
     uint32_t cargo_count;
     uint16_t actions[PROTO_VIEW_MAX_ACTIONS];
     uint32_t action_count;

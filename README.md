@@ -1,6 +1,6 @@
 # agent
 
-For AI agents, running, training, and the system C/C++ <--> Lisp agent plane
+For AI agents, running, training, and the C and Lisp agent plane
 
 Lanes:
 
