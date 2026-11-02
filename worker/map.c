@@ -1,6 +1,6 @@
 /* Double-buffered view. The socket thread fills a private observed
    record and calls agent_view_publish. The pool copies under map_mu.
-   The ruleset offer lives here. agentd and the host do not link it. */
+   The ruleset offer lives here. The host does not link it. */
 #include "agent.h"
 #include "layer.h"
 #include "log_line.h"
@@ -113,13 +113,57 @@ int agent_view_copy(struct agent_observed *dst) {
     return 0;
 }
 
-void agent_view_clock(uint64_t *sim_tick, uint64_t *generation) {
+/* Called under map_mu with a published view. Objects win over cargo. */
+static int designation_of(uint64_t object_id, uint32_t *kind) {
+    uint32_t i;
+    uint32_t n;
+
+    n = published.object_count;
+    if (n > PROTO_VIEW_MAX_OBJECTS) {
+        n = PROTO_VIEW_MAX_OBJECTS;
+    }
+    for (i = 0; i < n; i++) {
+        if (published.objects[i].object_id != object_id) {
+            continue;
+        }
+        if (published.objects[i].designation_id == 0) {
+            return 0;
+        }
+        *kind = published.objects[i].designation_id;
+        return 1;
+    }
+    n = published.cargo_count;
+    if (n > PROTO_MAP5_CARGO_CAP) {
+        n = PROTO_MAP5_CARGO_CAP;
+    }
+    for (i = 0; i < n; i++) {
+        if (published.cargo_id[i] != object_id) {
+            continue;
+        }
+        if (published.cargo_kind[i] == 0) {
+            return 0;
+        }
+        *kind = published.cargo_kind[i];
+        return 1;
+    }
+    return 0;
+}
+
+void agent_view_log_stamp(uint64_t *sim_tick, uint64_t *generation,
+                          uint64_t object_id, int seek,
+                          uint32_t *kind, int *have_kind) {
     uint64_t tick = 0;
     uint64_t gen = 0;
+    uint32_t found = 0;
+    int have = 0;
+
     pthread_mutex_lock(&map_mu);
     if (have_view) {
         tick = published.sim_tick;
         gen = published.generation;
+        if (seek) {
+            have = designation_of(object_id, &found);
+        }
     }
     pthread_mutex_unlock(&map_mu);
     if (sim_tick) {
@@ -128,6 +172,16 @@ void agent_view_clock(uint64_t *sim_tick, uint64_t *generation) {
     if (generation) {
         *generation = gen;
     }
+    if (kind) {
+        *kind = have ? found : 0;
+    }
+    if (have_kind) {
+        *have_kind = have;
+    }
+}
+
+void agent_view_clock(uint64_t *sim_tick, uint64_t *generation) {
+    agent_view_log_stamp(sim_tick, generation, 0, 0, NULL, NULL);
 }
 
 int agent_map_copy(uint8_t *dst, int dst_len, int32_t *width, int32_t *height,

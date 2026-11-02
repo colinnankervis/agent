@@ -13,7 +13,7 @@ The UNIX programs are the mechanism: the processes, the rings, the socket, and t
 - The dependency arrow points from the ruleset to `worker/ruleset_contract.h` and to protocol. A protocol header does not include an agent ruleset.
 - Version the contract. `AGENT_RULESET_VERSION` is 1. `agent_ruleset.version` carries that value. The framework refuses a different version. The version is the shape of this struct, not the snapshot's ruleset id.
 - Select by the snapshot's `ruleset_id`. The game.conf `ruleset_name` is not the selector. An id with no linked policy fails the view.
-- Each ruleset lives in its own static library. `build/libruleset5.a` is built from `worker/ruleset5.c` only. `agentd` and `lisp_plane_host` do not link it. The worker prints `ruleset: ruleset5 abi 1` before the image boots.
+- Each ruleset lives in its own static library. `build/libruleset5.a` is built from `worker/ruleset5.c` only. `lisp_plane_host` does not link it. The worker prints `ruleset: ruleset5 abi 1` before the image boots.
 - `read_tail` returns 0 when the tail was consumed, 1 when the cursor ran short, and -1 when the tail is bad. On 1 the caller does not advance. On 0 the cursor sits on the first byte after the tail. `project` writes the grid the alien copies. `next_step` returns 0 when one step was filled, 1 when the agent is already in range, and 2 when there is no route. `fill_harvest` and `fill_deposit` return 0 when filled and 4 when the target is not in the published set.
 
 ## ruleset5
@@ -26,7 +26,7 @@ Walkable search is 4-connected. The neighbor order is north, west, south, east. 
 
 `fits` requires 100 cells that cover the grid, each in range, with a terrain id from water through mountain, and every object inside the grid.
 
-`read_tail` consumes the ruleset5 name table, the affordance sets, and the cargo section. Designation 10 and designation 20 are named in this file so the sample script and the ruleset agree on the deer and the hall. The search does not branch on those numbers. `lisp/scripts/harvest.lisp` is the script that does.
+`read_tail` consumes the ruleset5 name table, the affordance sets, and the cargo section. Each cargo item keeps its designation beside the object id. A carried piece of meat has no cell, so that designation is what a deposit line stores in `agent_log.target_kind`. Designation 10 and designation 20 are named in this file so the sample script and the ruleset agree on the deer and the hall. The search does not branch on those numbers. `lisp/scripts/harvest.lisp` is the script that does.
 
 `make ruleset-test` checks `fits` on a 10 by 10 and on a short grid, and checks that the first step around a water wall is uniquely north. The test does not open a socket and does not start SBCL.
 

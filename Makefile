@@ -1,5 +1,5 @@
-# Three binaries. No C++, no CMake. agentd and lisp_plane_host do not
-# link a ruleset and do not link SBCL.
+# Two programs. No C++, no CMake. lisp_plane_host does not
+# link a ruleset and does not link SBCL.
 CC := cc
 CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread
 INCLUDES := -Iinclude -Iplane -Iworker -I../protocol
@@ -14,8 +14,7 @@ SBCL_OBJECT := $(SBCL_PREFIX)/lib/sbcl.o
 DEFS := \
 	-DAGENT_SBCL_HOME=\"$(SBCL_HOME_DIR)\" \
 	-DAGENT_LISP_CORE_DEFAULT=\"$(abspath build/agent.core)\" \
-	-DAGENT_LISP_WORKER_DEFAULT=\"$(abspath build/lisp_worker)\" \
-	-DAGENT_HOST_DEFAULT=\"$(abspath build/lisp_plane_host)\"
+	-DAGENT_LISP_WORKER_DEFAULT=\"$(abspath build/lisp_worker)\"
 
 EXPORTS := \
 	-Wl,--export-dynamic \
@@ -50,16 +49,10 @@ WORKER_OBJS := \
 
 .PHONY: all clean ring-test ruleset-test slice
 
-all: build/agentd build/lisp_plane_host build/libruleset5.a build/lisp_worker build/agent.core build/view_fixture
+all: build/lisp_plane_host build/libruleset5.a build/lisp_worker build/agent.core build/view_fixture
 
 build:
 	mkdir -p build
-
-build/agentd.o: daemon/agentd.c | build
-	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) $(DEFS) -c -o $@ daemon/agentd.c
-
-build/agentd: build/agentd.o
-	$(CC) $(CFLAGS) -o $@ build/agentd.o $(MYSQL_LIBS)
 
 build/lisp_plane.o: plane/lisp_plane.c include/lisp_plane.h plane/lisp_plane_internal.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ plane/lisp_plane.c
@@ -144,7 +137,7 @@ ring-test: build/ring_test
 ruleset-test: build/ruleset_test
 	./build/ruleset_test
 
-slice: build/agentd build/lisp_plane_host build/lisp_worker build/view_fixture build/agent.core
+slice: build/lisp_plane_host build/lisp_worker build/view_fixture build/agent.core
 	./fixture/slice.sh
 
 clean:

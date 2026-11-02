@@ -185,8 +185,8 @@ static void bind_u64(MYSQL_BIND *b, uint64_t *value) {
 static int insert_log(MYSQL *db, const struct hlog_slot *slot) {
     static const char sql[] =
         "INSERT INTO agent_log "
-        "(sim_tick, generation, event_kind, agent_id, action, command, target, comment, outcome) "
-        "VALUES (?, ?, ?, NULL, ?, NULL, ?, NULL, ?)";
+        "(sim_tick, generation, event_kind, agent_id, action, command, target, target_kind, comment, outcome) "
+        "VALUES (?, ?, ?, NULL, ?, NULL, ?, NULL, NULL, ?)";
     MYSQL_STMT *st;
     MYSQL_BIND b[6];
     unsigned long lens[4];

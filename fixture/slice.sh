@@ -1,30 +1,28 @@
 #!/bin/bash
-# Proves agentd -> lisp_plane_host -> lisp_worker -> login -> view -> move.
+# Proves lisp_plane_host -> lisp_worker -> login -> view -> move.
+# The master is the parent in production. This fixture starts the host
+# itself, in the agent directory, the way that spawn sets the cwd.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+root=$PWD
 
 tmp=$(mktemp -d)
-agentd_pid=""
-tee_pid=""
+host_pid=""
 fix_pid=""
 cleanup() {
-    if [[ -n "$agentd_pid" ]] && kill -0 "$agentd_pid" 2>/dev/null; then
-        kill -TERM "$agentd_pid" 2>/dev/null || true
+    if [[ -n "$host_pid" ]] && kill -0 "$host_pid" 2>/dev/null; then
+        kill -TERM "$host_pid" 2>/dev/null || true
         sleep 0.2
-        kill -KILL "$agentd_pid" 2>/dev/null || true
+        kill -KILL "$host_pid" 2>/dev/null || true
     fi
     if [[ -n "$fix_pid" ]]; then
         kill "$fix_pid" 2>/dev/null || true
-    fi
-    if [[ -n "$tee_pid" ]]; then
-        kill "$tee_pid" 2>/dev/null || true
     fi
     rm -rf "$tmp"
 }
 trap cleanup EXIT
 
 mkdir -p "$tmp/slice/agent/scripts"
-printf 'slice\n' >"$tmp/agent.conf"
 cat >"$tmp/slice/agent/host.conf" <<'EOF'
 pool 2
 think-hz 10
@@ -51,15 +49,18 @@ fi
     printf '\nhost=127.0.0.1\nport=%s\n' "$port"
 } >"$tmp/slice/agent/deer-01.key"
 
-mkfifo "$tmp/err"
-tee "$tmp/agentd.log" <"$tmp/err" >/dev/null &
-tee_pid=$!
-./build/agentd --foreground \
-    --game-root "$tmp" \
-    --config "$tmp/agent.conf" \
-    --cnf "$PWD/config/etc-gamed/agent.cnf" \
-    >"$tmp/agentd.out" 2>"$tmp/err" &
-agentd_pid=$!
+# cwd must end in /slice/agent. stderr is the host log the master opens
+# when its own stderr is not a terminal.
+(
+    cd "$tmp/slice/agent"
+    exec "$root/build/lisp_plane_host" \
+        --game slice \
+        --cnf "$root/config/etc-gamed/agent.cnf" \
+        --core "$root/build/agent.core" \
+        --worker "$root/build/lisp_worker" \
+        --game-root "$tmp"
+) >/var/log/gamed/agent.slice.log 2>&1 &
+host_pid=$!
 
 if ! read -r -t 30 hello_line <&"${FIX[0]}"; then
     echo "slice: no hello" >&2
@@ -73,19 +74,15 @@ fi
 child_of() {
     awk '{print $1}' "/proc/$1/task/$1/children" 2>/dev/null || true
 }
-host_pid=""
 worker_pid=""
 for _ in $(seq 1 50); do
-    host_pid=$(child_of "$agentd_pid")
-    if [[ -n "$host_pid" ]]; then
-        worker_pid=$(child_of "$host_pid")
-    fi
+    worker_pid=$(child_of "$host_pid")
     if [[ -n "$worker_pid" ]]; then
         break
     fi
     sleep 0.1
 done
-if [[ -z "$host_pid" || -z "$worker_pid" ]]; then
+if [[ -z "$worker_pid" ]]; then
     echo "slice: process tree missing" >&2
     exit 1
 fi
@@ -99,8 +96,8 @@ if [[ "$(cat /proc/"$worker_pid"/comm)" != "lisp_worker" ]]; then
 fi
 host_ppid=$(awk '/^PPid:/ {print $2}' /proc/"$host_pid"/status)
 worker_ppid=$(awk '/^PPid:/ {print $2}' /proc/"$worker_pid"/status)
-if [[ "$host_ppid" != "$agentd_pid" || "$worker_ppid" != "$host_pid" ]]; then
-    echo "slice: parent chain is $worker_ppid -> $host_ppid -> $agentd_pid" >&2
+if [[ "$host_ppid" != "$$" || "$worker_ppid" != "$host_pid" ]]; then
+    echo "slice: parent chain is $worker_ppid -> $host_ppid -> $$" >&2
     exit 1
 fi
 
@@ -158,20 +155,20 @@ if grep -q "THINK slot name is not empty" "$log"; then
     exit 1
 fi
 
-kill -TERM "$agentd_pid"
+kill -TERM "$host_pid"
 for _ in $(seq 1 150); do
-    if ! kill -0 "$agentd_pid" 2>/dev/null; then
+    if ! kill -0 "$host_pid" 2>/dev/null; then
         break
     fi
     sleep 0.1
 done
-if kill -0 "$agentd_pid" 2>/dev/null; then
-    echo "slice: agentd did not exit" >&2
+if kill -0 "$host_pid" 2>/dev/null; then
+    echo "slice: host did not exit" >&2
     exit 1
 fi
-if kill -0 "$host_pid" 2>/dev/null || kill -0 "$worker_pid" 2>/dev/null; then
+if kill -0 "$worker_pid" 2>/dev/null; then
     echo "slice: a child is still alive" >&2
     exit 1
 fi
-agentd_pid=""
+host_pid=""
 echo "slice ok"
