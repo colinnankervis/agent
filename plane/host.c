@@ -185,18 +185,24 @@ static void bind_u64(MYSQL_BIND *b, uint64_t *value) {
 static int insert_log(MYSQL *db, const struct hlog_slot *slot) {
     static const char sql[] =
         "INSERT INTO agent_log "
-        "(sim_tick, generation, event_kind, agent_id, action, target, outcome) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)";
+        "(sim_tick, generation, event_kind, agent_id, action, command, target, comment, outcome) "
+        "VALUES (?, ?, ?, NULL, ?, NULL, ?, NULL, ?)";
     MYSQL_STMT *st;
-    MYSQL_BIND b[7];
+    MYSQL_BIND b[6];
     unsigned long lens[4];
-    my_bool agent_null = 1;
-    long long agent_id = 0;
+    char target[33];
+    size_t n;
     uint64_t tick;
     uint64_t generation;
 
     tick = slot->sim_tick;
     generation = slot->generation;
+    n = strlen(slot->target);
+    if (n >= sizeof target) {
+        n = sizeof target - 1;
+    }
+    memcpy(target, slot->target, n);
+    target[n] = '\0';
     st = mysql_stmt_init(db);
     if (!st) {
         return -1;
@@ -204,14 +210,9 @@ static int insert_log(MYSQL *db, const struct hlog_slot *slot) {
     bind_u64(&b[0], &tick);
     bind_u64(&b[1], &generation);
     bind_str(&b[2], slot->event_kind, &lens[0]);
-    memset(&b[3], 0, sizeof b[3]);
-    b[3].buffer_type = MYSQL_TYPE_LONGLONG;
-    b[3].buffer = &agent_id;
-    b[3].is_null = &agent_null;
-    b[3].is_unsigned = 1;
-    bind_str(&b[4], slot->action, &lens[1]);
-    bind_str(&b[5], slot->target, &lens[2]);
-    bind_str(&b[6], slot->outcome, &lens[3]);
+    bind_str(&b[3], slot->action, &lens[1]);
+    bind_str(&b[4], target, &lens[2]);
+    bind_str(&b[5], slot->outcome, &lens[3]);
     if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0 ||
         mysql_stmt_bind_param(st, b) != 0 ||
         mysql_stmt_execute(st) != 0) {
