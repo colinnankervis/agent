@@ -1,0 +1,151 @@
+# Three binaries. No C++, no CMake. agentd and lisp_plane_host do not
+# link a ruleset and do not link SBCL.
+CC := cc
+CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread
+INCLUDES := -Iinclude -Iplane -Iworker -I../protocol
+MYSQL_CFLAGS := $(shell pkg-config --cflags libmariadb)
+MYSQL_LIBS := $(shell pkg-config --libs libmariadb)
+
+SBCL_PREFIX := $(abspath .local/sbcl)
+SBCL_BIN := $(SBCL_PREFIX)/bin/sbcl
+SBCL_HOME_DIR := $(SBCL_PREFIX)/lib/sbcl
+SBCL_OBJECT := $(SBCL_PREFIX)/lib/sbcl.o
+
+DEFS := \
+	-DAGENT_SBCL_HOME=\"$(SBCL_HOME_DIR)\" \
+	-DAGENT_LISP_CORE_DEFAULT=\"$(abspath build/agent.core)\" \
+	-DAGENT_LISP_WORKER_DEFAULT=\"$(abspath build/lisp_worker)\" \
+	-DAGENT_HOST_DEFAULT=\"$(abspath build/lisp_plane_host)\"
+
+EXPORTS := \
+	-Wl,--export-dynamic \
+	-Wl,--export-dynamic-symbol=agent_map_copy \
+	-Wl,--export-dynamic-symbol=agent_view_objects \
+	-Wl,--export-dynamic-symbol=agent_self \
+	-Wl,--export-dynamic-symbol=agent_view_cargo \
+	-Wl,--export-dynamic-symbol=agent_command_move_to \
+	-Wl,--export-dynamic-symbol=agent_command_harvest \
+	-Wl,--export-dynamic-symbol=agent_command_deposit \
+	-Wl,--export-dynamic-symbol=agent_log \
+	-Wl,--export-dynamic-symbol=agent_script_path \
+	-Wl,--export-dynamic-symbol=agent_pin_self \
+	-Wl,--export-dynamic-symbol=agent_serve_loop \
+	-Wl,--export-dynamic-symbol=agent_lisp_pool_start_impl \
+	-Wl,--export-dynamic-symbol=agent_lisp_post_task_impl \
+	-Wl,--export-dynamic-symbol=agent_lisp_poll_reply_impl \
+	-Wl,--export-dynamic-symbol=agent_lisp_pool_stop_impl \
+	-Wl,--export-dynamic-symbol=agent_lisp_gc_sample_impl \
+	-Wl,--export-dynamic-symbol=agent_lisp_handle_start_impl \
+	-Wl,--export-dynamic-symbol=agent_lisp_enter_impl
+
+WORKER_OBJS := \
+	build/lisp_worker.o \
+	build/lisp_runtime.o \
+	build/login.o \
+	build/map.o \
+	build/command.o \
+	build/log.o \
+	build/script.o \
+	build/lisp_plane.o
+
+.PHONY: all clean ring-test ruleset-test slice
+
+all: build/agentd build/lisp_plane_host build/libruleset5.a build/lisp_worker build/agent.core build/view_fixture
+
+build:
+	mkdir -p build
+
+build/agentd.o: daemon/agentd.c | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) $(DEFS) -c -o $@ daemon/agentd.c
+
+build/agentd: build/agentd.o
+	$(CC) $(CFLAGS) -o $@ build/agentd.o $(MYSQL_LIBS)
+
+build/lisp_plane.o: plane/lisp_plane.c include/lisp_plane.h plane/lisp_plane_internal.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ plane/lisp_plane.c
+
+build/host.o: plane/host.c include/lisp_plane.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) $(DEFS) -c -o $@ plane/host.c
+
+build/lisp_plane_host: build/host.o build/lisp_plane.o
+	$(CC) $(CFLAGS) -o $@ build/host.o build/lisp_plane.o $(MYSQL_LIBS)
+
+build/ruleset5.o: worker/ruleset5.c worker/ruleset5.h worker/ruleset_contract.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ worker/ruleset5.c
+
+build/libruleset5.a: build/ruleset5.o
+	ar rcs $@ build/ruleset5.o
+
+build/lisp_worker.o: worker/lisp_worker.c | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ worker/lisp_worker.c
+
+build/lisp_runtime.o: worker/lisp_runtime.c | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ worker/lisp_runtime.c
+
+build/login.o: worker/login.c worker/layer.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ worker/login.c
+
+build/map.o: worker/map.c worker/layer.h worker/ruleset5.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ worker/map.c
+
+build/command.o: worker/command.c worker/layer.h worker/ruleset_contract.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ worker/command.c
+
+build/log.o: worker/log.c worker/layer.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) -c -o $@ worker/log.c
+
+build/script.o: worker/script.c worker/layer.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) -c -o $@ worker/script.c
+
+build/sbcl-nomain.o: | build
+	@if [ ! -f "$(SBCL_OBJECT)" ]; then \
+		echo "Linkable SBCL runtime not found under $(SBCL_PREFIX)."; \
+		echo "From the repo root, run:  ./sbcl/scripts/build-sbcl-runtime.sh"; \
+		exit 1; \
+	fi
+	objcopy --redefine-sym main=sbcl_runtime_main $(SBCL_OBJECT) $@
+
+build/agent.core: lisp/image.lisp | build
+	@if [ ! -x "$(SBCL_BIN)" ]; then \
+		echo "Linkable SBCL runtime not found under $(SBCL_PREFIX)."; \
+		echo "From the repo root, run:  ./sbcl/scripts/build-sbcl-runtime.sh"; \
+		exit 1; \
+	fi
+	SBCL_HOME=$(SBCL_HOME_DIR) $(SBCL_BIN) \
+		--noinform --disable-debugger --no-userinit --no-sysinit \
+		--load lisp/image.lisp \
+		--eval '(agent-lisp:save-image "build/agent.core")'
+
+build/lisp_worker: $(WORKER_OBJS) build/sbcl-nomain.o build/agent.core build/libruleset5.a
+	$(CC) $(CFLAGS) -o $@ $(WORKER_OBJS) build/sbcl-nomain.o build/libruleset5.a \
+		$(MYSQL_LIBS) -ldl -lm $(EXPORTS)
+
+build/view_fixture.o: fixture/view_fixture.c | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/view_fixture.c
+
+build/view_fixture: build/view_fixture.o
+	$(CC) $(CFLAGS) -o $@ build/view_fixture.o
+
+build/ring_test.o: fixture/ring_test.c include/lisp_plane.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/ring_test.c
+
+build/ring_test: build/ring_test.o build/lisp_plane.o
+	$(CC) $(CFLAGS) -o $@ build/ring_test.o build/lisp_plane.o
+
+build/ruleset_test.o: fixture/ruleset_test.c worker/ruleset5.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/ruleset_test.c
+
+build/ruleset_test: build/ruleset_test.o build/libruleset5.a
+	$(CC) $(CFLAGS) -o $@ build/ruleset_test.o build/libruleset5.a
+
+ring-test: build/ring_test
+	./build/ring_test
+
+ruleset-test: build/ruleset_test
+	./build/ruleset_test
+
+slice: build/agentd build/lisp_plane_host build/lisp_worker build/view_fixture build/agent.core
+	./fixture/slice.sh
+
+clean:
+	rm -rf build
