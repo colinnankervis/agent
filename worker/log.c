@@ -81,7 +81,6 @@ int agent_log(int level, const char *text) {
     slot.have_target_kind = have_kind;
     snprintf(slot.text, sizeof slot.text, "%s", text ? text : "");
     slot.len = (int)strlen(slot.text);
-    worker_note("%s\n", slot.text);
     pthread_mutex_lock(&log_mu);
     if (log_count >= LOG_CAP) {
         int tell = 0;
