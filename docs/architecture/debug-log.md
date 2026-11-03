@@ -23,7 +23,7 @@ A pool thread can record a debug line and return at once. A slow or dead databas
 - On stop, the logger leaves an insert retry and discards the rest. A failed statement does not hold the process for the long connect retry. The stop flag is checked with the empty-ring test and again inside a retry. Setting the flag signals the condition variable.
 - The statement is `INSERT INTO agent_log (sim_tick, generation, event_kind, agent_id, action, command, target, target_kind, comment, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`. `event_kind` is `think`. The first word of the text, cut to 32 characters, is `action`. A second word that is an unsigned integer fitting in `SMALLINT UNSIGNED` is `command`, and the next word, cut to 32 characters, is `target`. The remainder is `comment`. When the second word is not that integer, `command` and `target` are NULL and the remainder is `comment`. `target_kind` is the designation copied with the counters, or NULL. `outcome` is `ok`. `agent_id` is the id from the script lookup, or NULL before that lookup. `created_at` is the column default at insert. There is no `task` column and no `level` column. `level` is still an argument and is not stored. The `generation` column is the published frame. The text does not repeat it.
 - A dropped line is one row when the drop ring has room: `event_kind` `log_drop`, `action` `drop`, `command` NULL, `target` NULL, `target_kind` NULL, `comment` NULL, `outcome` `dropped`, with the `sim_tick` and `generation` copied at the drop. The drop ring has 256 marks. Past that, the new drop is not queued and does not wait. The first dropped line prints `agent_log dropped` once on stderr. Later drops do not print again.
-- With no database the logger prints `agent_log: no database, inserts skipped` once, then pops without inserting. That pop is not a drop. `agent_log` also writes the text to stderr so a foreground run can see it. That stderr line, and the other worker stderr lines, carry the `worker` timestamp prefix. The inserted columns do not.
+- With no database the logger prints `agent_log: no database, inserts skipped` once, then pops without inserting. That pop is not a drop. A think line is the MySQL row. stderr carries a drop, a missing database, and a failed insert. Those lines, and the other worker stderr lines, carry the `worker` timestamp prefix. The inserted columns do not.
 - `agent_log` runs when the pool thread holds neither `map_mu` nor `send_mu`. It takes `map_mu` only long enough to copy the two counters and, when the line names an object, that object's designation. It releases that mutex before `log_mu`. The logger never takes `map_mu` or `send_mu`. The log hold stays a copy of 240 bytes plus the counters and the designation.
 - Two workers do not share this ring or this connection.
 
@@ -46,6 +46,7 @@ A pool thread can record a debug line and return at once. A slow or dead databas
 - [rejected] A `SELECT` path back into the image.
 - [rejected] Formatting the line in SQL.
 - [rejected] An unbounded ring.
+- [rejected] Copying each think line to stderr. The decision is the MySQL row.
 
 ## Interfaces
 
