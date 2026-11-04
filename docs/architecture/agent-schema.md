@@ -2,6 +2,8 @@
 
 Names pinned from docs/architecture/context.md. Not a new design. A type or unit not decided there is [open]. No objects, desires, or message kinds are added.
 
+The records below are the unit ontology. Leader and overmind reuse the envelope and resume token but carry their own belief predicates and order vocabulary. See docs/architecture/ranks.md and docs/architecture/ontology.md.
+
 Envelope fields below are the packet fields named in that record. They ride on capability-request. intention-commit is named there and is not specified here.
 
 ## belief
@@ -15,7 +17,7 @@ Envelope fields below are the packet fields named in that record. They ride on c
 | valid-until | [open] | sim-tick | Lisp; culture on insert | Lisp cognition; inspector |
 | world-version | [open] | [open] | C++ supplies the version; Lisp records it | Lisp cognition; C++ does not treat the belief as fact |
 
-Stale is not false. Contradictory beliefs may coexist. Queries resolve by source, confidence, and recency. A culture-fact is a belief with source culture. Suggestion writes order-pressure; that pressure is not a separate object.
+Stale is not false. Contradictory beliefs may coexist. Queries resolve by source, confidence, and recency. A culture-fact is a belief with source culture. Suggestion writes order-pressure; that pressure is not a separate object. DF-style needs, facets, or values are annotations, not new objects.
 
 ## desire
 
@@ -30,7 +32,7 @@ Catalog kinds, authored, not fields: preserve-self, satisfy-hunger, hunt-food, r
 | network-adjustment | [open]; starts near ±0.4 | [open] | lifetime weight nudge on eligible connections; not a live topology write | Lisp arbitration |
 | risk | [open] | [open] | Lisp | Lisp arbitration; inspector |
 
-Score is base + urgency + authority + network-adjustment − risk. Hard violations are disqualified before scoring.
+Score is base + urgency + authority + network-adjustment − risk. Hard violations are disqualified before scoring. Networks output ranks (intensities, priorities, stance, willingness, preference among legally generated sketches), not actions.
 
 ## order
 
@@ -45,7 +47,7 @@ Score is base + urgency + authority + network-adjustment − risk. Hard violatio
 | deadline | [open] | sim-tick | issuer | recipient Lisp; inspector |
 | compulsion | suggestion, directive, or command | [open] | issuer; player may not write command | recipient Lisp; inspector |
 
-Reply status, not a new message kind: accepted, deferred, rejected, or failed, with a reason. Command is survival or leader emergency only.
+Reply status, not a new message kind: accepted, deferred, rejected, or failed, with a reason. Command is survival or leader emergency only. Orders are want-shaped pressure.
 
 ## intention
 
@@ -73,7 +75,7 @@ Switch only if the challenger beats current score plus K plus margin. Guards ski
 | resume-token | [open] | [open] | Lisp on request; C++ echoes it | Lisp; C++ |
 | tail | unexecuted steps of the same template | [open] | Lisp may replace the tail; may not invent a step kind | Lisp |
 
-Each step is one capability request. C++ executes. Persisted across the process boundary: cursor, revision, bindings, retry-count, resume-token.
+Each step is one capability request. C++ executes. Persisted across the process boundary: cursor, revision, bindings, retry-count, resume-token. Lisp never emits a waypoint or path.
 
 ## genome
 
@@ -88,7 +90,7 @@ Each step is one capability request. C++ executes. Persisted across the process 
 | guard | authored; typed interpreter | [open] | author | Lisp, before scoring; inspector |
 | eligible-unwired | node not yet connected | [open] | unlock event registers it; epoch may add at most one connection | offline pass |
 
-After a battle the genome record is not rewritten; only a fitness sample is queued. No other writer. A living topology is never rewritten.
+After a battle the genome record is not rewritten; only a fitness sample is queued. No other writer. A living topology is never rewritten. Each caste is its own species. Networks output ranks on these ports, not actions.
 
 ## capability-request
 

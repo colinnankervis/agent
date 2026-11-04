@@ -2,6 +2,8 @@
 
 Implementable companion to docs/architecture/agent-schema.md. Names come from docs/architecture/context.md. This file binds those names for the contract milestone. It does not add objects, desire kinds, or message kinds.
 
+The records below are the unit ontology. Leader and overmind reuse the envelope and resume token but carry their own belief predicates and order vocabulary. See docs/architecture/ranks.md and docs/architecture/ontology.md.
+
 Wire encoding remains [open]: s-expression or a tighter binary. Examples are s-expressions. Reader evaluation is off. Data only.
 
 Times are sim-ticks. Confidence is a real in [0,1]. A missing value is absent, not zero.
@@ -47,7 +49,7 @@ Illegal: executable forms; a packet with no expiry; Lisp inventing a world-versi
 
 Stale is not false. Contradictory beliefs may coexist. A query resolves by source, then confidence, then recency. A culture-fact is this record with source culture. Suggestion writes order-pressure as a belief, not as a new object.
 
-Illegal: treating a belief as a sim fact; deleting a contradiction on insert; encoding absence as zero.
+Illegal: treating a belief as a sim fact; deleting a contradiction on insert; encoding absence as zero. DF-style needs, facets, or values are annotations on this record, not new objects.
 
 ## desire
 
@@ -64,7 +66,9 @@ Kinds, authored: preserve-self, satisfy-hunger, hunt-food, return-food, explore,
 
 Score is base + urgency + authority + network-adjustment − risk. A hard violation is disqualified before this sum. Coefficients of commitment cost K stay [open].
 
-Illegal: a network-created kind; a waived hard constraint; a waypoint inside a desire.
+Networks output ranks (intensities, priorities, stance, willingness, preference among legally generated sketches), not actions. The classical planner proposes; the mind ranks.
+
+Illegal: a network-created kind; a waived hard constraint; a waypoint inside a desire; a network emitting a coordinate, path, or new step kind.
 
 ## order
 
@@ -79,7 +83,7 @@ Illegal: a network-created kind; a waived hard constraint; a waypoint inside a d
 | deadline | integer | sim-tick | issuer | recipient Lisp |
 | compulsion | suggestion, directive, or command | tag | issuer; player may not write command | recipient Lisp; inspector |
 
-Reply status: accepted, deferred, rejected, or failed, with a reason. Command is survival or leader emergency only.
+Reply status: accepted, deferred, rejected, or failed, with a reason. Command is survival or leader emergency only. Orders are want-shaped pressure that units may accept, defer, refuse, or abandon for a reason the inspector can quote.
 
 Illegal: a path or waypoint in an order; player command; culture writing directive or command.
 
@@ -147,7 +151,11 @@ Illegal: an invented step kind; a path inside a step; a serialized continuation.
 
 A battle queues a fitness sample. It does not rewrite the genome. Fitness axes already named: task, survival, efficiency, appropriate compliance, compute, withheld-replay generalization.
 
-Illegal: a live topology write; eval of a guard; a new desire kind on a port; a write other than fitness sample, then offline pass, then next spawn or succession.
+Each caste is its own species (own genome family, own input alphabet, own desire heads). Shared culture genome only. Cross-caste crossover rare and mostly cultural. Promotion is phenotype. v1 is one genome per caste.
+
+Networks output ranks on the ports above, not actions. See docs/architecture/ontology.md.
+
+Illegal: a live topology write; eval of a guard; a new desire kind on a port; a write other than fitness sample, then offline pass, then next spawn or succession; a network emitting a path or a new step kind.
 
 ## capability-request
 
@@ -190,4 +198,4 @@ The common outbound packet. intention-commit stays the rare outbound and is not 
 
 C++ validates version, expiry, affordance, preconditions, constraints, and arguments. Reject reasons already named: stale version, target invalidated, no route, constraint violation, capability unavailable, expired. C++ echoes the resume token.
 
-Illegal: a path, coordinate, or entity outside the candidate set; a belief accepted as a fact; a request with no resume token; reader evaluation.
+Illegal: a path, coordinate, or entity outside the candidate set; a belief accepted as a fact; a request with no resume token; reader evaluation; Lisp inventing a step kind.
