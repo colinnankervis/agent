@@ -881,6 +881,7 @@ int agent_layer_on_start(int type, const char *name) {
     login_type = type;
     memcpy(identity, name, n);
     identity[n] = '\0';
+    log_set_who(identity);
     if (!thread_up) {
         return -1;
     }

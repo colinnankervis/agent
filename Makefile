@@ -45,7 +45,8 @@ WORKER_OBJS := \
 	build/command.o \
 	build/log.o \
 	build/script.o \
-	build/lisp_plane.o
+	build/lisp_plane.o \
+	build/log_line.o
 
 .PHONY: all clean ring-test ruleset-test slice
 
@@ -60,8 +61,11 @@ build/lisp_plane.o: plane/lisp_plane.c include/lisp_plane.h plane/lisp_plane_int
 build/host.o: plane/host.c include/lisp_plane.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) $(DEFS) -c -o $@ plane/host.c
 
-build/agenthost: build/host.o build/lisp_plane.o
-	$(CC) $(CFLAGS) -o $@ build/host.o build/lisp_plane.o $(MYSQL_LIBS)
+build/log_line.o: log_line.c include/log_line.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ log_line.c
+
+build/agenthost: build/host.o build/lisp_plane.o build/log_line.o
+	$(CC) $(CFLAGS) -o $@ build/host.o build/lisp_plane.o build/log_line.o $(MYSQL_LIBS)
 
 build/ruleset5.o: rulesets/ruleset5/ruleset5.c rulesets/ruleset5/ruleset5.h rulesets/ruleset5/ruleset_contract.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ rulesets/ruleset5/ruleset5.c
@@ -122,8 +126,8 @@ build/view_fixture: build/view_fixture.o
 build/ring_test.o: fixture/ring_test.c include/lisp_plane.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/ring_test.c
 
-build/ring_test: build/ring_test.o build/lisp_plane.o
-	$(CC) $(CFLAGS) -o $@ build/ring_test.o build/lisp_plane.o
+build/ring_test: build/ring_test.o build/lisp_plane.o build/log_line.o
+	$(CC) $(CFLAGS) -o $@ build/ring_test.o build/lisp_plane.o build/log_line.o
 
 build/ruleset_test.o: fixture/ruleset_test.c rulesets/ruleset5/ruleset5.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/ruleset_test.c
