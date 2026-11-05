@@ -3,11 +3,10 @@
    here. The framework does not name them. Helpers are static. The
    only global is agent_ruleset5_export. */
 #include "ruleset5.h"
+#include "rulesets/ruleset5.h"
 
 #include <string.h>
 
-#define RULESET5_KIND_DEER 10u
-#define RULESET5_KIND_HALL 20u
 #define GRID 10
 
 static int take(struct agent_cursor *in, void *dst, size_t n) {

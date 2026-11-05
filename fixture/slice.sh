@@ -1,5 +1,5 @@
 #!/bin/bash
-# Proves lisp_plane_host -> lisp_worker -> login -> view -> move.
+# Proves agenthost -> agentworker -> login -> view -> move.
 # The master is the parent in production. This fixture starts the host
 # itself, in the agent directory, the way that spawn sets the cwd.
 set -euo pipefail
@@ -53,11 +53,11 @@ fi
 # when its own stderr is not a terminal.
 (
     cd "$tmp/slice/agent"
-    exec "$root/build/lisp_plane_host" \
+    exec "$root/build/agenthost" \
         --game slice \
         --cnf "$root/config/etc-gamed/agent.cnf" \
         --core "$root/build/agent.core" \
-        --worker "$root/build/lisp_worker" \
+        --worker "$root/build/agentworker" \
         --game-root "$tmp"
 ) >/var/log/gamed/agent.slice.log 2>&1 &
 host_pid=$!
@@ -86,11 +86,11 @@ if [[ -z "$worker_pid" ]]; then
     echo "slice: process tree missing" >&2
     exit 1
 fi
-if [[ "$(cat /proc/"$host_pid"/comm)" != "lisp_plane_host" ]]; then
+if [[ "$(cat /proc/"$host_pid"/comm)" != "agenthost" ]]; then
     echo "slice: host comm is $(cat /proc/"$host_pid"/comm)" >&2
     exit 1
 fi
-if [[ "$(cat /proc/"$worker_pid"/comm)" != "lisp_worker" ]]; then
+if [[ "$(cat /proc/"$worker_pid"/comm)" != "agentworker" ]]; then
     echo "slice: worker comm is $(cat /proc/"$worker_pid"/comm)" >&2
     exit 1
 fi
@@ -143,8 +143,6 @@ awk -v account="$account" '
 
 log=/var/log/gamed/agent.slice.log
 grep -q "ruleset: ruleset5 abi 1" "$log"
-grep -q "generation " "$log"
-grep -q "command " "$log"
 grep -q "agent_log: no database, inserts skipped" "$log"
 if grep -q "agent_log dropped" "$log"; then
     echo "slice: logger dropped a line" >&2

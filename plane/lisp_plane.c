@@ -507,7 +507,7 @@ static int resolve_worker(char *out, size_t outlen) {
         return 0;
     }
     char beside[PATH_MAX];
-    if (beside_exe("/lisp_worker", beside, sizeof beside) == 0 && executable(beside)) {
+    if (beside_exe("/agentworker", beside, sizeof beside) == 0 && executable(beside)) {
         snprintf(out, outlen, "%s", beside);
         return 0;
     }
@@ -515,7 +515,7 @@ static int resolve_worker(char *out, size_t outlen) {
         snprintf(out, outlen, "%s", AGENT_LISP_WORKER_DEFAULT);
         return 0;
     }
-    set_err("Could not find lisp_worker. Build it, or set AGENT_LISP_WORKER.");
+    set_err("Could not find agentworker. Build it, or set AGENT_LISP_WORKER.");
     return -1;
 }
 
@@ -707,7 +707,7 @@ int plane_create(struct plane **out, const char *core_path, const char *worker_p
     }
     if (worker_path && worker_path[0]) {
         if (!executable(worker_path)) {
-            set_err("lisp_worker is not executable: %s", worker_path);
+            set_err("agentworker is not executable: %s", worker_path);
             free(plane);
             return -1;
         }

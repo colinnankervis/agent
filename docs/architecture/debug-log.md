@@ -1,6 +1,6 @@
 # Worker debug log
 
-A one-way debug log from Lisp to MySQL, inside one `lisp_worker`. It matches the map rule: Lisp calls C, a dedicated C thread does the slow work, and a pool thread never waits on the network.
+A one-way debug log from Lisp to MySQL, inside one `agentworker`. It matches the map rule: Lisp calls C, a dedicated C thread does the slow work, and a pool thread never waits on the network.
 
 The log is not a `plane_msg`. It does not cross the ring to the supervisor. Each worker has its own logger thread and its own MySQL connection.
 

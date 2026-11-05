@@ -311,7 +311,7 @@ int main(int argc, char **argv) {
     const char *game = arg_value(argc, argv, "--game");
     const char *database = arg_value(argc, argv, "--database");
     if (!fd_s || !core || !pool_s || !cpu_s || !pool_cpu_s) {
-        worker_note("usage: lisp_worker --index N --fd N --core PATH --pool N --cpu N --pool-cpu N [--cnf PATH --game NAME --database NAME]\n");
+        worker_note("usage: agentworker --index N --fd N --core PATH --pool N --cpu N --pool-cpu N [--cnf PATH --game NAME --database NAME]\n");
         return 2;
     }
     agent_ruleset_announce();

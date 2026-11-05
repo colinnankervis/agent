@@ -1,10 +1,10 @@
 /* Two C processes. The rings stay administrative.
- * The master posix_spawns and reaps lisp_plane_host.
+ * The master posix_spawns and reaps agenthost.
  *
- *   lisp_plane_host                 one per game name
+ *   agenthost                       one per game name
  *     rings, memfds, the only publisher
  *     posix_spawn / reap
- *   lisp_worker                     one SBCL image
+ *   agentworker                     one SBCL image
  *     lisp-main ingress, capped pool
  *     map and decisions stay in this process
  *
