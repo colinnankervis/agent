@@ -79,7 +79,7 @@ __attribute__((format(printf, 1, 2)))
 static void note(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    log_linev(stderr, "host", fmt, ap);
+    log_linev(stderr, "agenthost", fmt, ap);
     va_end(ap);
 }
 
@@ -606,6 +606,7 @@ static void parse_args(int argc, char **argv) {
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--game") == 0 && i + 1 < argc) {
             copy_str(game_name, sizeof game_name, argv[++i]);
+            log_set_game(game_name);
         } else if (strcmp(argv[i], "--cnf") == 0 && i + 1 < argc) {
             copy_str(cnf_path, sizeof cnf_path, argv[++i]);
         } else if (strcmp(argv[i], "--core") == 0 && i + 1 < argc) {
