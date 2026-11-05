@@ -1,10 +1,10 @@
 # Supervisor daemon
 
-Two C programs. `lisp_plane_host` is one administrative supervisor per game. `lisp_worker` is one SBCL image per worker, and the C layer that owns the view lives in that same process. Neither is C++. `lisp_plane_host` does not link SBCL and does not link a ruleset. The parent is the master in the server repository.
+Two C programs. `agenthost` is one administrative supervisor per game. `agentworker` is one SBCL image per worker, and the C layer that owns the view lives in that same process. Neither is C++. `agenthost` does not link SBCL and does not link a ruleset. The parent is `gamed`.
 
 ## Goal
 
-When the master's `agent` role is `yes`, `start-agent` posix_spawns one host for a catalog `config_name` that is a line in `agent.conf`. The host reads that game's worker list, owns the rings, and spawns one `lisp_worker` per entry. The host does not open the view socket, does not hold the map, and does not call the ruleset. The worker logs in, keeps the view, and runs the image. Lisp calls C. Lisp does not touch the socket or MySQL.
+When the master's `agent` role is `yes`, `start-agent` posix_spawns one host for a catalog `config_name` that is a line in `agent.conf`. The host reads that game's worker list, owns the rings, and spawns one `agentworker` per entry. The host does not open the view socket, does not hold the map, and does not call the ruleset. The worker logs in, keeps the view, and runs the image. Lisp calls C. Lisp does not touch the socket or MySQL.
 
 ## Decisions
 
@@ -47,8 +47,8 @@ When the master's `agent` role is `yes`, `start-agent` posix_spawns one host for
 
 ## Interfaces
 
-- Host argv: `lisp_plane_host --game NAME --cnf PATH --core PATH --worker PATH --game-root PATH`. Unknown flag or missing value exits 2. The working directory is set by the parent. `--core` and `--worker` override `AGENT_LISP_CORE` and `AGENT_LISP_WORKER`.
-- Worker argv: `lisp_worker --index N --fd 3 --core PATH --pool N --cpu N --pool-cpu N [--cnf PATH --game NAME --database NAME]`. `--fd` is 3. A missing required flag exits 2.
+- Host argv: `agenthost --game NAME --cnf PATH --core PATH --worker PATH --game-root PATH`. Unknown flag or missing value exits 2. The working directory is set by the parent. `--core` and `--worker` override `AGENT_LISP_CORE` and `AGENT_LISP_WORKER`.
+- Worker argv: `agentworker --index N --fd 3 --core PATH --pool N --cpu N --pool-cpu N [--cnf PATH --game NAME --database NAME]`. `--fd` is 3. A missing required flag exits 2.
 - Rings: `plane_try_send` / `plane_try_recv` only from the host control thread.
 - Samples: `config/etc-gamed/agent.conf`, `config/etc-gamed/agent.cnf`, and `config/game-agent/host.conf`. The master is started from the server repository. The build does not install the samples.
 
@@ -62,7 +62,7 @@ Game-instance rows go to `<database>.agent_log`. Columns are `sim_tick`, `genera
 
 ## Launchers
 
-The master is the service. Its samples live in the server repository, `config/start-up/`. The environment it passes to the host is `PATH`, `SBCL_HOME`, `AGENT_LISP_CORE`, and `AGENT_LISP_WORKER`. The names the master's launcher exports are `PLANE_HOST`, `AGENT_WORKER`, `AGENT_CORE`, `AGENT_CNF`, `AGENT_CONFIG`, and `SBCL_HOME`. The sample account is `sim`. That account has to be able to read the `.key` files.
+`gamed` is the service. Its samples live in the master repository, `config/start-up/`. The environment it passes to the host is `PATH`, `SBCL_HOME`, `AGENT_LISP_CORE`, and `AGENT_LISP_WORKER`. The names the launcher exports are `AGENT_HOST`, `AGENT_WORKER`, `AGENT_CORE`, `AGENT_CNF`, `AGENT_CONFIG`, and `SBCL_HOME`. The sample account is `sim`. That account has to be able to read the `.key` files.
 
 ## Game login
 

@@ -1,19 +1,19 @@
 # Agent ruleset policy
 
-The simulation contract stays in the protocol repository, `rulesets/ruleset_contract.h`. The client presentation contract stays in the client tree, `game/ruleset_contract.h`. This note is the worker contract, `worker/ruleset_contract.h`, `struct agent_ruleset`. The worker does not call `sim_ruleset5_export`, `load`, `apply`, or `legal_actions`. Lisp does not see `struct agent_ruleset`.
+The simulation contract stays in the protocol repository, `rulesets/ruleset_contract.h`. The client presentation contract stays in the client tree, `rulesets/ruleset5/ruleset_contract.h`. This note is the worker contract, `rulesets/ruleset5/ruleset_contract.h`, `struct agent_ruleset`. The worker does not call `sim_ruleset5_export`, `load`, `apply`, or `legal_actions`. Lisp does not see `struct agent_ruleset`.
 
 The UNIX programs are the mechanism: the processes, the rings, the socket, and the view stream. A ruleset file is the policy for one snapshot id: how that image becomes a grid, and how a high-level command becomes one `proto_action`. Static linking is the path today. The export name is also what a later `dlopen` would resolve.
 
 ## Design
 
 - Keep the simulation interface in protocol. A ruleset may include protocol records (`proto_map_cell`, `proto_map_object`, `proto_action`). The worker does not define a second `struct sim_ruleset`.
-- Keep the agent interface in one header. `worker/ruleset_contract.h` is that contract. `agent_observed` and `agent_cursor` live there. The framework does not define a second `struct agent_ruleset`.
+- Keep the agent interface in one header. `rulesets/ruleset5/ruleset_contract.h` is that contract. `agent_observed` and `agent_cursor` live there. The framework does not define a second `struct agent_ruleset`.
 - Registration is an explicit offer. The worker's offer array is `{ agent_ruleset5_export() }`. There is no constructor and no linker-only table. A build that does not link the archive does not call the export.
 - Hide private state. Helpers stay static in the ruleset file. The only global is `agent_ruleset5_export`. The framework calls `fits`, `read_tail`, `project`, `next_step`, `fill_harvest`, and `fill_deposit`. The ruleset does not open the socket and does not call MariaDB.
-- The dependency arrow points from the ruleset to `worker/ruleset_contract.h` and to protocol. A protocol header does not include an agent ruleset.
+- The dependency arrow points from the ruleset to `rulesets/ruleset5/ruleset_contract.h` and to protocol. A protocol header does not include an agent ruleset.
 - Version the contract. `AGENT_RULESET_VERSION` is 1. `agent_ruleset.version` carries that value. The framework refuses a different version. The version is the shape of this struct, not the snapshot's ruleset id.
 - Select by the snapshot's `ruleset_id`. The game.conf `ruleset_name` is not the selector. An id with no linked policy fails the view.
-- Each ruleset lives in its own static library. `build/libruleset5.a` is built from `worker/ruleset5.c` only. `lisp_plane_host` does not link it. The worker prints `ruleset: ruleset5 abi 1` before the image boots.
+- Each ruleset lives in its own static library. `build/libruleset5.a` is built from `rulesets/ruleset5/ruleset5.c` only. `agenthost` does not link it. The worker prints `ruleset: ruleset5 abi 1` before the image boots.
 - `read_tail` returns 0 when the tail was consumed, 1 when the cursor ran short, and -1 when the tail is bad. On 1 the caller does not advance. On 0 the cursor sits on the first byte after the tail. `project` writes the grid the alien copies. `next_step` returns 0 when one step was filled, 1 when the agent is already in range, and 2 when there is no route. `fill_harvest` and `fill_deposit` return 0 when filled and 4 when the target is not in the published set.
 
 ## ruleset5

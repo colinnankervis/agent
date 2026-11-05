@@ -1,4 +1,4 @@
-;;;; Application image for one lisp_worker process.
+;;;; Application image for one agentworker process.
 ;;;;
 ;;;; Lisp stays in this process. lisp-main is ingress: it starts the
 ;;;; capped pool and moves POD messages between the ring and the mailbox.
@@ -459,7 +459,7 @@ so two images compile independently and two callers in one image do not."
         0)))
 
 (defun save-image (path)
-  "Write the core lisp_worker passes to initialize_lisp."
+  "Write the core agentworker passes to initialize_lisp."
   (sb-ext:save-lisp-and-die
    path
    :callable-exports '(agent-lisp-pool-start-impl

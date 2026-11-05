@@ -598,7 +598,7 @@ static void resolve_bin(char *dst, size_t n, int from_flag, const char *env_key,
 }
 
 static void usage(void) {
-    note("usage: lisp_plane_host --game NAME --cnf PATH --core PATH --worker PATH --game-root PATH\n");
+    note("usage: agenthost --game NAME --cnf PATH --core PATH --worker PATH --game-root PATH\n");
 }
 
 static void parse_args(int argc, char **argv) {
@@ -933,7 +933,7 @@ int main(int argc, char **argv) {
     resolve_bin(core_path, sizeof core_path, opt_core, "AGENT_LISP_CORE",
                 "/agent.core", AGENT_LISP_CORE_DEFAULT, 0);
     resolve_bin(worker_path, sizeof worker_path, opt_worker, "AGENT_LISP_WORKER",
-                "/lisp_worker", AGENT_LISP_WORKER_DEFAULT, 1);
+                "/agentworker", AGENT_LISP_WORKER_DEFAULT, 1);
     if (access(core_path, R_OK) != 0 || access(worker_path, X_OK) != 0) {
         note("missing core or worker binary\n");
         return 1;

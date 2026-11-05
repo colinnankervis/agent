@@ -1,8 +1,8 @@
-# Two programs. No C++, no CMake. lisp_plane_host does not
+# Two programs. No C++, no CMake. agenthost does not
 # link a ruleset and does not link SBCL.
 CC := cc
 CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread
-INCLUDES := -Iinclude -Iplane -Iworker -I../protocol
+INCLUDES := -Iinclude -Iplane -Iworker -Irulesets/ruleset5 -I../protocol
 MYSQL_CFLAGS := $(shell pkg-config --cflags libmariadb)
 MYSQL_LIBS := $(shell pkg-config --libs libmariadb)
 
@@ -14,7 +14,7 @@ SBCL_OBJECT := $(SBCL_PREFIX)/lib/sbcl.o
 DEFS := \
 	-DAGENT_SBCL_HOME=\"$(SBCL_HOME_DIR)\" \
 	-DAGENT_LISP_CORE_DEFAULT=\"$(abspath build/agent.core)\" \
-	-DAGENT_LISP_WORKER_DEFAULT=\"$(abspath build/lisp_worker)\"
+	-DAGENT_LISP_WORKER_DEFAULT=\"$(abspath build/agentworker)\"
 
 EXPORTS := \
 	-Wl,--export-dynamic \
@@ -49,7 +49,7 @@ WORKER_OBJS := \
 
 .PHONY: all clean ring-test ruleset-test slice
 
-all: build/lisp_plane_host build/libruleset5.a build/lisp_worker build/agent.core build/view_fixture
+all: build/agenthost build/libruleset5.a build/agentworker build/agent.core build/view_fixture
 
 build:
 	mkdir -p build
@@ -60,11 +60,11 @@ build/lisp_plane.o: plane/lisp_plane.c include/lisp_plane.h plane/lisp_plane_int
 build/host.o: plane/host.c include/lisp_plane.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) $(DEFS) -c -o $@ plane/host.c
 
-build/lisp_plane_host: build/host.o build/lisp_plane.o
+build/agenthost: build/host.o build/lisp_plane.o
 	$(CC) $(CFLAGS) -o $@ build/host.o build/lisp_plane.o $(MYSQL_LIBS)
 
-build/ruleset5.o: worker/ruleset5.c worker/ruleset5.h worker/ruleset_contract.h | build
-	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ worker/ruleset5.c
+build/ruleset5.o: rulesets/ruleset5/ruleset5.c rulesets/ruleset5/ruleset5.h rulesets/ruleset5/ruleset_contract.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ rulesets/ruleset5/ruleset5.c
 
 build/libruleset5.a: build/ruleset5.o
 	ar rcs $@ build/ruleset5.o
@@ -78,10 +78,10 @@ build/lisp_runtime.o: worker/lisp_runtime.c | build
 build/login.o: worker/login.c worker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ worker/login.c
 
-build/map.o: worker/map.c worker/layer.h worker/ruleset5.h | build
+build/map.o: worker/map.c worker/layer.h rulesets/ruleset5/ruleset5.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ worker/map.c
 
-build/command.o: worker/command.c worker/layer.h worker/ruleset_contract.h | build
+build/command.o: worker/command.c worker/layer.h rulesets/ruleset5/ruleset_contract.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ worker/command.c
 
 build/log.o: worker/log.c worker/layer.h | build
@@ -109,7 +109,7 @@ build/agent.core: lisp/image.lisp | build
 		--load lisp/image.lisp \
 		--eval '(agent-lisp:save-image "build/agent.core")'
 
-build/lisp_worker: $(WORKER_OBJS) build/sbcl-nomain.o build/agent.core build/libruleset5.a
+build/agentworker: $(WORKER_OBJS) build/sbcl-nomain.o build/agent.core build/libruleset5.a
 	$(CC) $(CFLAGS) -o $@ $(WORKER_OBJS) build/sbcl-nomain.o build/libruleset5.a \
 		$(MYSQL_LIBS) -ldl -lm $(EXPORTS)
 
@@ -125,7 +125,7 @@ build/ring_test.o: fixture/ring_test.c include/lisp_plane.h | build
 build/ring_test: build/ring_test.o build/lisp_plane.o
 	$(CC) $(CFLAGS) -o $@ build/ring_test.o build/lisp_plane.o
 
-build/ruleset_test.o: fixture/ruleset_test.c worker/ruleset5.h | build
+build/ruleset_test.o: fixture/ruleset_test.c rulesets/ruleset5/ruleset5.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/ruleset_test.c
 
 build/ruleset_test: build/ruleset_test.o build/libruleset5.a
@@ -137,7 +137,7 @@ ring-test: build/ring_test
 ruleset-test: build/ruleset_test
 	./build/ruleset_test
 
-slice: build/lisp_plane_host build/lisp_worker build/view_fixture build/agent.core
+slice: build/agenthost build/agentworker build/view_fixture build/agent.core
 	./fixture/slice.sh
 
 clean:
