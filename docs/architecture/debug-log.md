@@ -26,6 +26,7 @@ A pool thread can record a debug line and return at once. A slow or dead databas
 - With no database the logger prints `agent_log: no database, inserts skipped` once, then pops without inserting. That pop is not a drop. A think line is the MySQL row. stderr carries a drop, a missing database, and a failed insert. Those lines, and the other worker stderr lines, carry the `worker` timestamp prefix. The inserted columns do not.
 - `agent_log` runs when the pool thread holds neither `map_mu` nor `send_mu`. It takes `map_mu` only long enough to copy the two counters and, when the line names an object, that object's designation. It releases that mutex before `log_mu`. The logger never takes `map_mu` or `send_mu`. The log hold stays a copy of 240 bytes plus the counters and the designation.
 - Two workers do not share this ring or this connection.
+- Additional nullable columns for the regression-floor narrating trace (`sketch_id`, `cursor`, `revision`, `resume_token`, `reject_reason`, `affordance_id`, `request_seq`) are specified in `docs/architecture/regression-floor.md` and in the historian `docs/architecture/agent-log-regression.md`. The calling thread copies them; the logger thread still never reads the view or the sketch.
 
 ## Constraints
 
