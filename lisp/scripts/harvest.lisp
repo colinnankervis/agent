@@ -50,26 +50,10 @@
                 (acons name value (getf *sketch* :bindings)))))
     value))
 
-(defvar *agent-version* 0)
 (defvar *last-applied* nil)
-(defvar *pose-sx* nil)
-(defvar *pose-sy* nil)
-(defvar *pose-carrying* nil)
-(defvar *pose-cargo* nil)
 (defvar *outstanding* nil)
 (defvar *request-seq* 0)
 (defvar *narrate-alien* nil)
-
-(defun note-pose (sx sy carrying cargo)
-  (unless (and (eql sx *pose-sx*)
-               (eql sy *pose-sy*)
-               (eql carrying *pose-carrying*)
-               (eql cargo *pose-cargo*))
-    (incf *agent-version*)
-    (setf *pose-sx* sx
-          *pose-sy* sy
-          *pose-carrying* carrying
-          *pose-cargo* cargo)))
 
 (defun apply-view (gen)
   ;; A later snapshot is a newer generation. Equality would skip every
@@ -82,17 +66,6 @@
 
 (defun cursor-name (cursor)
   (string-downcase (if (symbolp cursor) (symbol-name cursor) (string cursor))))
-
-(defun make-request (capability target)
-  (on-heap
-    (list :capability capability
-          :target target
-          :generation *seen*
-          :agent-version *agent-version*
-          :resume-token (getf *sketch* :resume-token)
-          :sketch-id (getf *sketch* :sketch-id)
-          :cursor (cursor-name (sketch-cursor))
-          :request-seq (incf *request-seq*))))
 
 (handler-case
     (progn
@@ -117,15 +90,35 @@
       (sb-alien:define-alien-routine ("agent_command_deposit_token" %deposit-token) sb-alien:int
         (object-id (sb-alien:unsigned 64))
         (token sb-alien:c-string))
+      (sb-alien:define-alien-routine ("agent_view_versions" %view-versions) sb-alien:void
+        (world-version (* (sb-alien:unsigned 64)))
+        (agent-version (* (sb-alien:unsigned 64))))
       (sb-alien:define-alien-routine ("agent_echo_take" %echo-take) sb-alien:int
         (dst (* char))
         (dst-len sb-alien:int)
         (token-len (* sb-alien:int))
         (kind (* sb-alien:int))
-        (code (* sb-alien:int)))
+        (code (* sb-alien:int))
+        (world-version (* (sb-alien:unsigned 64)))
+        (agent-version (* (sb-alien:unsigned 64))))
       (setf *narrate-alien* t))
   (error ()
     (setf *narrate-alien* nil)))
+
+(defun make-request (capability target)
+  (on-heap
+    (sb-alien:with-alien ((world (sb-alien:unsigned 64) 0)
+                          (agent (sb-alien:unsigned 64) 0))
+      (%view-versions (sb-alien:addr world) (sb-alien:addr agent))
+      (list :capability capability
+            :target target
+            :generation *seen*
+            :world-version world
+            :agent-version agent
+            :resume-token (getf *sketch* :resume-token)
+            :sketch-id (getf *sketch* :sketch-id)
+            :cursor (cursor-name (sketch-cursor))
+            :request-seq (incf *request-seq*)))))
 
 (defun narrate-line (text request reject-reason)
   ;; A null c-string faults. An empty string is what the logger stores as NULL.
@@ -152,9 +145,11 @@
 (defun note-request (capability target)
   (setf *outstanding* (make-request capability target))
   (narrate-line
-   (format nil "request ~A ~D gen ~D token ~A"
+   (format nil "request ~A ~D gen ~D world ~D agent ~D token ~A"
            capability target
            (getf *outstanding* :generation)
+           (getf *outstanding* :world-version)
+           (getf *outstanding* :agent-version)
            (getf *outstanding* :resume-token))
    *outstanding* nil)
   *outstanding*)
@@ -179,23 +174,32 @@
   (let ((buf (make-array 65 :element-type '(unsigned-byte 8) :initial-element 0)))
     (sb-alien:with-alien ((token-len sb-alien:int 0)
                           (kind sb-alien:int 0)
-                          (code sb-alien:int 0))
+                          (code sb-alien:int 0)
+                          (world (sb-alien:unsigned 64) 0)
+                          (agent (sb-alien:unsigned 64) 0))
       (loop
-        (setf token-len 0 kind 0 code 0)
+        (setf token-len 0 kind 0 code 0 world 0 agent 0)
         (let ((n (sb-sys:with-pinned-objects (buf)
                    (%echo-take (sb-sys:vector-sap buf) (length buf)
                                (sb-alien:addr token-len)
                                (sb-alien:addr kind)
-                               (sb-alien:addr code)))))
+                               (sb-alien:addr code)
+                               (sb-alien:addr world)
+                               (sb-alien:addr agent)))))
           (unless (= n 1)
             (return))
           (when (and *outstanding*
                      (plusp token-len)
-                     (<= token-len 64))
+                     (<= token-len 64)
+                     (= kind 1))
             (let ((echo (map 'string #'code-char (subseq buf 0 token-len)))
                   (want (getf *outstanding* :resume-token)))
               (when (and (stringp want) (string= echo want))
-                nil))))))))
+                (let ((ow (or (getf *outstanding* :world-version) 0))
+                      (oa (or (getf *outstanding* :agent-version) 0)))
+                  (when (or (< world ow) (< agent oa))
+                    ;; Older than the view this request was issued against.
+                    nil))))))))))
 
 (defun le-bytes (buf index nbytes)
   (let ((n 0))
@@ -253,7 +257,6 @@
       (return-from harvest-think nil))
     (sb-sys:with-pinned-objects (*cargo*)
       (%view-cargo (sb-sys:vector-sap *cargo*) 8 (sb-alien:addr ccount) (sb-alien:addr gen)))
-    (note-pose sx sy carrying (if (plusp ccount) (aref *cargo* 0) nil))
     (let ((deer-id nil)
           (deer-x 0)
           (deer-y 0)
