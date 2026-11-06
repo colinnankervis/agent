@@ -43,6 +43,12 @@ int agent_command_deposit(uint64_t object_id);
 int agent_command_harvest_token(uint64_t object_id, const char *token);
 int agent_command_deposit_token(uint64_t object_id, const char *token);
 
+/* 0 queued. move-to also returns 1 already in range and 2 no route.
+   harvest and deposit return 4 when not afforded. 3 the ring is full.
+   On success the only socket write is PROTO_VIEW_CAPABILITY. */
+int agent_command_capability(const char *text, const char *affordance,
+                             uint64_t target, const char *token);
+
 /* 1 copied an echoed RESULT or REJECT. 0 if none is waiting.
    kind 1 is RESULT and code is result_code.
    kind 2 is REJECT and code is the reject reason.

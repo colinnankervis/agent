@@ -113,41 +113,61 @@ if [[ "$done_line" != "done" ]]; then
     exit 1
 fi
 
-account=$((1 << 31))
-account=$((account + 1))
-awk -v account="$account" -v prefix="haul/gather-and-deliver:1:" '
+log=/var/log/gamed/agent.slice.log
+awk -v prefix="haul/gather-and-deliver:1:" '
     NR == 1 { if ($0 != "hello") { print "trace does not start with hello"; exit 1 } next }
     NR == 2 { if ($0 != "login 2") { print "login line missing"; exit 1 } next }
     {
-        if ($1 != "command" || NF != 7) { print "bad trace line " $0; exit 1 }
-        action = $2 + 0; x = $3 + 0; y = $4 + 0; target = $5 + 0; actor = $6 + 0
-        token = $7
-        if (x != 0 || y != 0 || actor != account) {
-            print "bad command fields " $0
-            exit 1
-        }
+        if ($1 != "capability" || NF != 4) { print "bad trace line " $0; exit 1 }
+        afford = $2
+        target = $3 + 0
+        token = $4
         if (length(token) < 1 || length(token) > 64 ||
             substr(token, 1, length(prefix)) != prefix) {
             print "bad resume token " token
             exit 1
         }
-        lines[++n] = action " " target
-    }
-    END {
-        if (n < 2) { print "too few commands"; exit 1 }
-        split(lines[n], last, " ")
-        if (last[1] != 9 || last[2] != 200) { print "last command is not harvest"; exit 1 }
-        for (i = 1; i < n; i++) {
-            split(lines[i], f, " ")
-            if ((f[1] != 5 && f[1] != 6 && f[1] != 7 && f[1] != 8) || f[2] != 1) {
-                print "move is not a cardinal step " lines[i]
+        if (afford == "move-to") {
+            if (phase == 0 && target != 200) {
+                print "move before harvest is not the deer " $0
                 exit 1
             }
+            if (phase != 0 && target != 300) {
+                print "move after harvest is not the hall " $0
+                exit 1
+            }
+            moves++
+        } else if (afford == "harvest") {
+            if (phase != 0 || target != 200) {
+                print "harvest is not the deer " $0
+                exit 1
+            }
+            phase = 1
+        } else if (afford == "deposit") {
+            if (phase != 1 || target != 400) {
+                print "deposit is not the cargo " $0
+                exit 1
+            }
+            phase = 2
+        } else {
+            print "unknown affordance " afford
+            exit 1
         }
+        n++
+    }
+    END {
+        if (phase != 2) { print "trace did not end at deposit"; exit 1 }
+        if (moves < 1) { print "no move"; exit 1 }
+        if (n < 3) { print "too few capability lines"; exit 1 }
     }
 ' "$tmp/trace"
 
-log=/var/log/gamed/agent.slice.log
+mismatch=$(grep -c "resume echo mismatch" "$log" || true)
+if [[ "$mismatch" != 1 ]]; then
+    echo "slice: resume echo mismatch count $mismatch" >&2
+    exit 1
+fi
+
 grep -q "ruleset: ruleset5 abi 1" "$log"
 grep -q "agent_log: no database, inserts skipped" "$log"
 if grep -q "agent_log dropped" "$log"; then

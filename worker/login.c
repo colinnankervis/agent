@@ -317,22 +317,41 @@ int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code
     return 1;
 }
 
-static int send_command(const struct proto_action *action) {
-    struct proto_frame frame;
-    struct proto_view_command cmd;
-    uint8_t msg[sizeof frame + sizeof cmd];
-    memset(&frame, 0, sizeof frame);
-    memset(&cmd, 0, sizeof cmd);
-    frame.magic = PROTO_VIEW_MAGIC;
-    frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
-    frame.type = PROTO_VIEW_COMMAND;
-    frame.nbytes = (uint32_t)sizeof cmd;
-    cmd.action = *action;
-    cmd.action.seq = 0;
-    remember_sent(&cmd.action);
-    memcpy(msg, &frame, sizeof frame);
-    memcpy(msg + sizeof frame, &cmd, sizeof cmd);
-    return send_all(msg, sizeof msg);
+static int send_command(const struct agent_outbound *item) {
+    if (item->capability) {
+        struct proto_frame frame;
+        uint8_t msg[sizeof frame + PROTO_CAPABILITY_MAX];
+        if (item->text_len == 0 || item->text_len > PROTO_CAPABILITY_MAX ||
+            !proto_capability_bytes_ok(item->text, item->text_len)) {
+            return -1;
+        }
+        memset(&frame, 0, sizeof frame);
+        frame.magic = PROTO_VIEW_MAGIC;
+        frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+        frame.type = (uint16_t)PROTO_VIEW_CAPABILITY;
+        frame.nbytes = item->text_len;
+        remember_sent(&item->action);
+        memcpy(msg, &frame, sizeof frame);
+        memcpy(msg + sizeof frame, item->text, item->text_len);
+        return send_all(msg, sizeof frame + item->text_len);
+    }
+    {
+        struct proto_frame frame;
+        struct proto_view_command cmd;
+        uint8_t msg[sizeof frame + sizeof cmd];
+        memset(&frame, 0, sizeof frame);
+        memset(&cmd, 0, sizeof cmd);
+        frame.magic = PROTO_VIEW_MAGIC;
+        frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+        frame.type = PROTO_VIEW_COMMAND;
+        frame.nbytes = (uint32_t)sizeof cmd;
+        cmd.action = item->action;
+        cmd.action.seq = 0;
+        remember_sent(&cmd.action);
+        memcpy(msg, &frame, sizeof frame);
+        memcpy(msg + sizeof frame, &cmd, sizeof cmd);
+        return send_all(msg, sizeof msg);
+    }
 }
 
 static int drain_commands(void) {
@@ -342,11 +361,11 @@ static int drain_commands(void) {
         (void)rd;
     }
     for (;;) {
-        struct proto_action action;
-        if (!agent_command_pop(&action)) {
+        struct agent_outbound item;
+        if (!agent_command_pop(&item)) {
             return 0;
         }
-        if (send_command(&action) != 0) {
+        if (send_command(&item) != 0) {
             return -1;
         }
     }
@@ -748,8 +767,14 @@ static int drive(void) {
                 return 0;
             }
             push_echo(2, (int)rej.reason, rej.resume_token, rej.token_len, 0, 0);
-            if (rej.reason == PROTO_VIEW_REJECT_NOT_ALLOWED) {
-                worker_note("view: reject not allowed\n");
+            if (rej.reason == PROTO_VIEW_REJECT_NOT_ALLOWED ||
+                rej.reason == PROTO_VIEW_REJECT_STALE ||
+                rej.reason == PROTO_VIEW_REJECT_EXPIRED ||
+                rej.reason == PROTO_VIEW_REJECT_BAD_SCHEMA ||
+                rej.reason == PROTO_VIEW_REJECT_UNKNOWN) {
+                if (rej.reason == PROTO_VIEW_REJECT_NOT_ALLOWED) {
+                    worker_note("view: reject not allowed\n");
+                }
                 rx_state = ST_FRAME;
                 continue;
             }

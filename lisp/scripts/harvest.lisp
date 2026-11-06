@@ -93,6 +93,14 @@
       (sb-alien:define-alien-routine ("agent_view_versions" %view-versions) sb-alien:void
         (world-version (* (sb-alien:unsigned 64)))
         (agent-version (* (sb-alien:unsigned 64))))
+      (sb-alien:define-alien-routine ("agent_view_clock" %view-clock) sb-alien:void
+        (sim-tick (* (sb-alien:unsigned 64)))
+        (generation (* (sb-alien:unsigned 64))))
+      (sb-alien:define-alien-routine ("agent_command_capability" %command-capability) sb-alien:int
+        (text sb-alien:c-string)
+        (affordance sb-alien:c-string)
+        (target (sb-alien:unsigned 64))
+        (token sb-alien:c-string))
       (sb-alien:define-alien-routine ("agent_echo_take" %echo-take) sb-alien:int
         (dst (* char))
         (dst-len sb-alien:int)
@@ -141,6 +149,38 @@
             (%agent-log 1 body))
       (error ()
         (ignore-errors (%agent-log 1 body))))))
+
+(defun format-capability (request account)
+  (sb-alien:with-alien ((tick (sb-alien:unsigned 64) 0)
+                        (generation (sb-alien:unsigned 64) 0)
+                        (world (sb-alien:unsigned 64) 0)
+                        (agent (sb-alien:unsigned 64) 0))
+    (%view-clock (sb-alien:addr tick) (sb-alien:addr generation))
+    (%view-versions (sb-alien:addr world) (sb-alien:addr agent))
+    (let ((tick tick)
+          (world world)
+          (agent agent)
+          (ignored generation))
+      (declare (ignore ignored))
+      (format nil
+            "(:capability-request :schema-version 1 :sim-tick ~D :seq ~D :agent-id ~D :world-version ~D :agent-version ~D :expiry ~D :affordance-id ~A :arguments (:target ~D) :preconditions () :constraints () :resume-token ~S :sketch-id ~S :cursor ~S)"
+            tick
+            (or (getf request :request-seq) 0)
+            account
+            world
+            agent
+            (+ tick 8)
+            (getf request :capability)
+            (getf request :target)
+            (or (getf request :resume-token) "")
+            (or (getf request :sketch-id) "")
+            (or (getf request :cursor) "")))))
+
+(defun send-capability (request account)
+  (%command-capability (format-capability request account)
+                       (getf request :capability)
+                       (getf request :target)
+                       (getf request :resume-token)))
 
 (defun note-request (capability target)
   (setf *outstanding* (make-request capability target))
@@ -191,15 +231,23 @@
           (when (and *outstanding*
                      (plusp token-len)
                      (<= token-len 64)
-                     (= kind 1))
+                     (or (= kind 1) (= kind 2)))
             (let ((echo (map 'string #'code-char (subseq buf 0 token-len)))
                   (want (getf *outstanding* :resume-token)))
               (when (and (stringp want) (string= echo want))
-                (let ((ow (or (getf *outstanding* :world-version) 0))
-                      (oa (or (getf *outstanding* :agent-version) 0)))
-                  (when (or (< world ow) (< agent oa))
-                    ;; Older than the view this request was issued against.
-                    nil))))))))))
+                (cond ((= kind 1)
+                       (let ((ow (or (getf *outstanding* :world-version) 0))
+                             (oa (or (getf *outstanding* :agent-version) 0)))
+                         (when (or (< world ow) (< agent oa))
+                           ;; Older than the view this request was issued against.
+                           nil)))
+                      ((and (= kind 2) (= code 6))
+                       ;; STALE reject. Same empty ignore. The cursor stays.
+                       nil)
+                      (t
+                       ;; Another matched reject does not move the cursor
+                       ;; and does not clear *outstanding*.
+                       nil))))))))))
 
 (defun le-bytes (buf index nbytes)
   (let ((n 0))
@@ -304,7 +352,7 @@
                    (t
                     (setf verb "move-to" id deer-id)
                     (note-request "move-to" deer-id)
-                    (setf rc (%move-to-token deer-id (getf *sketch* :resume-token)))
+                    (setf rc (send-capability *outstanding* self-actor))
                     (when (= rc 2)
                       (note-reject "no-route" deer-id))
                     (return))))
@@ -320,7 +368,7 @@
                    (t
                     (setf verb "harvest" id deer-id)
                     (note-request "harvest" deer-id)
-                    (setf rc (%harvest-token deer-id (getf *sketch* :resume-token)))
+                    (setf rc (send-capability *outstanding* self-actor))
                     (cond ((= rc 0)
                            (note-done)
                            (setf (sketch-cursor) 'request-return))
@@ -340,7 +388,7 @@
                    ((> (chebyshev sx sy hall-x hall-y) 1)
                     (setf verb "move-to" id hall-id)
                     (note-request "move-to" hall-id)
-                    (setf rc (%move-to-token hall-id (getf *sketch* :resume-token)))
+                    (setf rc (send-capability *outstanding* self-actor))
                     (when (= rc 2)
                       (note-reject "no-route" hall-id))
                     (return))
@@ -360,7 +408,7 @@
                    (t
                     (setf verb "deposit" id (aref *cargo* 0))
                     (note-request "deposit" (aref *cargo* 0))
-                    (setf rc (%deposit-token (aref *cargo* 0) (getf *sketch* :resume-token)))
+                    (setf rc (send-capability *outstanding* self-actor))
                     (when (= rc 4)
                       (note-reject "unknown" (or (sketch-binding '?store) 0)))
                     (return))))

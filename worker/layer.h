@@ -49,8 +49,17 @@ void agent_command_init(void);
 /* 0 queued. 3 the ring is full. */
 int agent_command_enqueue(const struct proto_action *action);
 int agent_command_fd(void);
-/* 1 wrote one action and removed it. 0 the queue is empty. */
-int agent_command_pop(struct proto_action *out);
+/* One outbound item. capability 0 is a binary proto_action.
+   capability 1 carries the s-expression in text. The action's
+   resume_token is what remember_sent records. */
+struct agent_outbound {
+    int capability;
+    struct proto_action action;
+    uint32_t text_len;
+    uint8_t text[PROTO_CAPABILITY_MAX];
+};
+/* 1 wrote one item and removed it. 0 the queue is empty. */
+int agent_command_pop(struct agent_outbound *out);
 
 void agent_log_configure(const char *cnf, const char *database);
 void agent_log_start(void);

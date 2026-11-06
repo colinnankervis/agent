@@ -19,6 +19,8 @@ int (*agent_lisp_pool_start_impl)(int, int) = 0;
 
 /* Lisp resolves these with dlsym. A direct reference keeps the aliens
    in the link and puts the symbols in the dynamic table. */
+extern void agent_view_clock(uint64_t *sim_tick, uint64_t *generation);
+
 __attribute__((used))
 static void *agent_c_entries[] = {
     (void *)agent_map_copy,
@@ -33,6 +35,8 @@ static void *agent_c_entries[] = {
     (void *)agent_command_deposit_token,
     (void *)agent_echo_take,
     (void *)agent_view_versions,
+    (void *)agent_view_clock,
+    (void *)agent_command_capability,
     (void *)agent_log,
     (void *)agent_log_narrate,
     (void *)agent_script_path,
