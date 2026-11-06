@@ -35,6 +35,10 @@ static int ax = 1;
 static int ay = 1;
 static uint64_t generation = 1;
 static uint64_t sim_tick = 1;
+static int drop_deer;
+static int have_cargo;
+static int deer_present = 1;
+static int delta_mode;
 static FILE *trace;
 
 static int send_all(int fd, const void *buf, size_t n) {
@@ -119,9 +123,9 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     struct proto_view_afford_action act;
     struct proto_afford_target target;
     struct proto_view_cargo cargo;
+    struct proto_view_cargo_item item;
     struct proto_view_actions actions;
-    uint16_t ids[5];
-    uint8_t pad[2];
+    uint16_t ids[6];
     int y;
     int x;
     int n = 0;
@@ -159,16 +163,20 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     target.y = 1;
     memset(&cargo, 0, sizeof cargo);
     cargo.account_id = account;
-    cargo.count = 0;
+    cargo.count = have_cargo ? 1u : 0u;
     cargo.cap = PROTO_MAP5_CARGO_CAP;
+    memset(&item, 0, sizeof item);
+    item.object_id = 400;
+    item.designation_id = 11;
+    item.quantity = 1;
     memset(&actions, 0, sizeof actions);
-    actions.count = 5;
+    actions.count = 6;
     ids[0] = PROTO_ACTION_W;
     ids[1] = PROTO_ACTION_A;
     ids[2] = PROTO_ACTION_S;
     ids[3] = PROTO_ACTION_D;
     ids[4] = PROTO_ACTION_HARVEST;
-    memset(pad, 0, sizeof pad);
+    ids[5] = PROTO_ACTION_DEPOSIT;
     if (send_frame(fd, PROTO_VIEW_SNAPSHOT, &snap, sizeof snap) != 0 ||
         send_all(fd, cells, sizeof cells) != 0 ||
         send_all(fd, objects, (size_t)snap.object_count * sizeof objects[0]) != 0 ||
@@ -177,10 +185,14 @@ static int send_view(int fd, uint64_t account, int with_deer) {
         send_all(fd, &actor, sizeof actor) != 0 ||
         send_all(fd, &act, sizeof act) != 0 ||
         send_all(fd, &target, sizeof target) != 0 ||
-        send_all(fd, &cargo, sizeof cargo) != 0 ||
-        send_frame(fd, PROTO_VIEW_ACTIONS, &actions, sizeof actions) != 0 ||
-        send_all(fd, ids, sizeof ids) != 0 ||
-        send_all(fd, pad, sizeof pad) != 0) {
+        send_all(fd, &cargo, sizeof cargo) != 0) {
+        return -1;
+    }
+    if (have_cargo && send_all(fd, &item, sizeof item) != 0) {
+        return -1;
+    }
+    if (send_frame(fd, PROTO_VIEW_ACTIONS, &actions, sizeof actions) != 0 ||
+        send_all(fd, ids, sizeof ids) != 0) {
         return -1;
     }
     return 0;
@@ -198,32 +210,6 @@ static int send_hello(int fd, uint64_t account) {
     memcpy(hello.name, name, 4);
     return send_frame(fd, PROTO_VIEW_HELLO, &hello, sizeof hello);
 }
-
-static int legal_step(uint16_t action, int *nx, int *ny) {
-    *nx = ax;
-    *ny = ay;
-    if (action == PROTO_ACTION_W) {
-        (*ny)++;
-    } else if (action == PROTO_ACTION_A) {
-        (*nx)--;
-    } else if (action == PROTO_ACTION_S) {
-        (*ny)--;
-    } else if (action == PROTO_ACTION_D) {
-        (*nx)++;
-    } else {
-        return 0;
-    }
-    if (*nx < 0 || *ny < 0 || *nx >= 10 || *ny >= 10) {
-        return 0;
-    }
-    if (*nx == 2 && *ny != 9) {
-        return 0;
-    }
-    return 1;
-}
-
-static int drop_deer;
-static int delta_mode;
 
 static int64_t mono_ms(void) {
     struct timespec ts;
@@ -322,6 +308,14 @@ static int run_delta(int fd, uint64_t account) {
             }
             continue;
         }
+        if (frame.type == PROTO_VIEW_CAPABILITY && frame.nbytes >= 1 &&
+            frame.nbytes <= PROTO_CAPABILITY_MAX) {
+            uint8_t body[PROTO_CAPABILITY_MAX];
+            if (read_full(fd, body, frame.nbytes) != 0) {
+                return -1;
+            }
+            continue;
+        }
         if (frame.type == PROTO_VIEW_REQUEST_FULL && frame.nbytes == 0) {
             requests++;
             continue;
@@ -336,6 +330,17 @@ static int run_delta(int fd, uint64_t account) {
     printf("delta ok\n");
     fflush(stdout);
     return 0;
+}
+
+/* Communication's connect-time ENTER result carries an empty token.
+   The worker logs one resume echo mismatch and keeps the session. */
+static int send_enter_echo(int fd, uint64_t account) {
+    struct proto_view_result body;
+    memset(&body, 0, sizeof body);
+    body.actor_id = account;
+    body.action_id = (uint16_t)PROTO_ACTION_ENTER;
+    body.result_code = (uint16_t)PROTO_RESULT_OK;
+    return send_frame(fd, PROTO_VIEW_RESULT, &body, sizeof body);
 }
 
 static int send_no_target(int fd, const struct proto_action *action) {
@@ -358,43 +363,283 @@ static int send_no_target(int fd, const struct proto_action *action) {
     return send_frame(fd, PROTO_VIEW_RESULT, &body, sizeof body);
 }
 
-static int handle_command(int fd, const struct proto_action *action, uint64_t account) {
-    int nx;
-    int ny;
-    if (!proto_resume_token_ok(action->token_len)) {
-        fprintf(stderr, "fixture: empty resume token\n");
+static int span_is(const uint8_t *p, uint32_t begin, uint32_t end, const char *lit) {
+    size_t n = strlen(lit);
+    return end - begin == n && memcmp(p + begin, lit, n) == 0;
+}
+
+static int sym_char(uint8_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '-' || c == '_' || c == ':' || c == '/';
+}
+
+static int cap_fields(const uint8_t *p, uint32_t n, char *afford, size_t afford_cap,
+                      uint64_t *target, char *token, size_t token_cap) {
+    uint32_t i = 0;
+    int got_aff = 0;
+    int got_tgt = 0;
+    int got_tok = 0;
+    afford[0] = 0;
+    token[0] = 0;
+    *target = 0;
+    while (i < n) {
+        uint32_t begin;
+        if (p[i] == '"') {
+            i++;
+            while (i < n && p[i] != '"') {
+                if (p[i] == '\\') {
+                    return -1;
+                }
+                i++;
+            }
+            if (i >= n) {
+                return -1;
+            }
+            i++;
+            continue;
+        }
+        if (!sym_char(p[i])) {
+            i++;
+            continue;
+        }
+        begin = i;
+        while (i < n && sym_char(p[i])) {
+            i++;
+        }
+        if (span_is(p, begin, i, ":affordance-id")) {
+            uint32_t start;
+            size_t len;
+            while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\n' || p[i] == '\r')) {
+                i++;
+            }
+            if (i >= n || !sym_char(p[i])) {
+                return -1;
+            }
+            start = i;
+            while (i < n && sym_char(p[i])) {
+                i++;
+            }
+            len = i - start;
+            if (len + 1 > afford_cap) {
+                return -1;
+            }
+            memcpy(afford, p + start, len);
+            afford[len] = 0;
+            got_aff = 1;
+        } else if (!got_tgt && span_is(p, begin, i, ":target")) {
+            uint64_t v = 0;
+            int any = 0;
+            while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\n' || p[i] == '\r')) {
+                i++;
+            }
+            while (i < n && p[i] >= '0' && p[i] <= '9') {
+                v = v * 10u + (uint64_t)(p[i] - '0');
+                any = 1;
+                i++;
+            }
+            if (!any) {
+                return -1;
+            }
+            *target = v;
+            got_tgt = 1;
+        } else if (span_is(p, begin, i, ":resume-token")) {
+            uint32_t start;
+            size_t len;
+            while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\n' || p[i] == '\r')) {
+                i++;
+            }
+            if (i >= n || p[i] != '"') {
+                return -1;
+            }
+            i++;
+            start = i;
+            while (i < n && p[i] != '"') {
+                if (p[i] == '\\') {
+                    return -1;
+                }
+                i++;
+            }
+            if (i >= n) {
+                return -1;
+            }
+            len = i - start;
+            i++;
+            if (len + 1 > token_cap) {
+                return -1;
+            }
+            memcpy(token, p + start, len);
+            token[len] = 0;
+            got_tok = 1;
+        }
+    }
+    return (got_aff && got_tgt && got_tok) ? 0 : -1;
+}
+
+static int cheby(int x0, int y0, int x1, int y1) {
+    int dx = x0 > x1 ? x0 - x1 : x1 - x0;
+    int dy = y0 > y1 ? y0 - y1 : y1 - y0;
+    return dx > dy ? dx : dy;
+}
+
+static int cell_blocked(int x, int y, int tx, int ty) {
+    if (x == ax && y == ay) {
+        return 0;
+    }
+    if (x == tx && y == ty) {
+        return 0;
+    }
+    if (x == 2 && y != 9) {
+        return 1;
+    }
+    if (deer_present && x == 8 && y == 1) {
+        return 1;
+    }
+    if (x == 0 && y == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/* One step toward the target. Neighbor order is north, west, south, east.
+   0 wrote nx, ny. -1 no step. */
+static int fixture_step(uint64_t target, int *nx, int *ny) {
+    int tx;
+    int ty;
+    int parent[100];
+    int queue[100];
+    int qh = 0;
+    int qt = 0;
+    int start;
+    int found = -1;
+    static const int dxs[4] = {0, -1, 0, 1};
+    static const int dys[4] = {1, 0, -1, 0};
+    if (target == 200) {
+        tx = 8;
+        ty = 1;
+    } else if (target == 300) {
+        tx = 0;
+        ty = 0;
+    } else {
         return -1;
     }
-    fprintf(trace, "command %u %d %d %llu %llu %.*s\n", action->action_id, action->x, action->y,
-            (unsigned long long)action->target_id, (unsigned long long)action->actor_id,
-            (int)action->token_len, (const char *)action->resume_token);
-    fflush(trace);
-    if (drop_deer) {
-        drop_deer = 0;
-        generation++;
-        sim_tick++;
-        if (send_no_target(fd, action) != 0 || send_view(fd, account, 0) != 0) {
+    if (ax < 0 || ay < 0 || ax >= 10 || ay >= 10) {
+        return -1;
+    }
+    start = ay * 10 + ax;
+    memset(parent, 0xff, sizeof parent);
+    parent[start] = start;
+    queue[qt++] = start;
+    while (qh < qt) {
+        int cur = queue[qh++];
+        int cx = cur % 10;
+        int cy = cur / 10;
+        int d;
+        if (cur != start && cheby(cx, cy, tx, ty) <= 1 && !(cx == tx && cy == ty)) {
+            found = cur;
+            break;
+        }
+        for (d = 0; d < 4; d++) {
+            int x = cx + dxs[d];
+            int y = cy + dys[d];
+            int ni;
+            if (x < 0 || y < 0 || x >= 10 || y >= 10) {
+                continue;
+            }
+            ni = y * 10 + x;
+            if (parent[ni] != -1) {
+                continue;
+            }
+            if (cell_blocked(x, y, tx, ty)) {
+                continue;
+            }
+            if (x == tx && y == ty) {
+                continue;
+            }
+            parent[ni] = cur;
+            queue[qt++] = ni;
+        }
+    }
+    if (found < 0) {
+        return -1;
+    }
+    {
+        int cur = found;
+        int prev = parent[cur];
+        int guard = 0;
+        while (prev != start && guard++ < 100) {
+            cur = prev;
+            prev = parent[cur];
+        }
+        if (prev != start) {
+            return -1;
+        }
+        *nx = cur % 10;
+        *ny = cur / 10;
+        if (*nx == tx && *ny == ty) {
             return -1;
         }
         return 0;
     }
-    if (action->action_id == PROTO_ACTION_HARVEST) {
+}
+
+static int handle_capability(int fd, const uint8_t *text, uint32_t n, uint64_t account) {
+    char afford[32];
+    char token[65];
+    uint64_t target = 0;
+    struct proto_action note;
+    int nx;
+    int ny;
+    if (cap_fields(text, n, afford, sizeof afford, &target, token, sizeof token) != 0) {
+        fprintf(stderr, "fixture: bad capability\n");
+        return -1;
+    }
+    fprintf(trace, "capability %s %llu %s\n", afford, (unsigned long long)target, token);
+    fflush(trace);
+    if (drop_deer) {
+        size_t len = strlen(token);
+        drop_deer = 0;
+        deer_present = 0;
+        generation++;
+        sim_tick++;
+        memset(&note, 0, sizeof note);
+        note.actor_id = account;
+        note.target_id = target;
+        note.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+        if (len == 0 || len > PROTO_RESUME_TOKEN_MAX) {
+            return -1;
+        }
+        note.token_len = (uint16_t)len;
+        memcpy(note.resume_token, token, len);
+        if (send_no_target(fd, &note) != 0 || send_view(fd, account, 0) != 0) {
+            return -1;
+        }
+        return 0;
+    }
+    if (strcmp(afford, "move-to") == 0) {
+        if (fixture_step(target, &nx, &ny) != 0) {
+            fprintf(stderr, "fixture: no step toward %llu from %d,%d\n",
+                    (unsigned long long)target, ax, ay);
+            return -1;
+        }
+        ax = nx;
+        ay = ny;
+        generation++;
+        sim_tick++;
+        return send_view(fd, account, deer_present);
+    }
+    if (strcmp(afford, "harvest") == 0) {
+        have_cargo = 1;
+        generation++;
+        sim_tick++;
+        return send_view(fd, account, deer_present);
+    }
+    if (strcmp(afford, "deposit") == 0) {
         printf("done\n");
         fflush(stdout);
         return 1;
     }
-    if (action->x != 0 || action->y != 0 || action->target_id != 1 || action->actor_id != account) {
-        fprintf(stderr, "fixture: unexpected move fields\n");
-    }
-    if (!legal_step(action->action_id, &nx, &ny)) {
-        fprintf(stderr, "fixture: illegal step %u from %d,%d\n", action->action_id, ax, ay);
-        return 0;
-    }
-    ax = nx;
-    ay = ny;
-    generation++;
-    sim_tick++;
-    return send_view(fd, account, 1);
+    fprintf(stderr, "fixture: unknown affordance %s\n", afford);
+    return -1;
 }
 
 int main(int argc, char **argv) {
@@ -473,11 +718,10 @@ int main(int argc, char **argv) {
         fclose(trace);
         return 0;
     }
-    if (send_view(fd, account, 1) != 0) {
+    if (send_view(fd, account, 1) != 0 || send_enter_echo(fd, account) != 0) {
         return 1;
     }
     for (;;) {
-        struct proto_view_command cmd;
         int rc;
         memset(&frame, 0, sizeof frame);
         if (read_full(fd, &frame, sizeof frame) != 0) {
@@ -491,15 +735,18 @@ int main(int argc, char **argv) {
         if (frame.type == PROTO_VIEW_HEARTBEAT && frame.nbytes == 0) {
             continue;
         }
-        if (frame.type != PROTO_VIEW_COMMAND || frame.nbytes != sizeof cmd) {
+        if (frame.type != PROTO_VIEW_CAPABILITY || frame.nbytes == 0 ||
+            frame.nbytes > PROTO_CAPABILITY_MAX) {
             fprintf(stderr, "fixture: unexpected type %u\n", frame.type);
             return 1;
         }
-        memset(&cmd, 0, sizeof cmd);
-        if (read_full(fd, &cmd, sizeof cmd) != 0) {
-            return 1;
+        {
+            uint8_t body[PROTO_CAPABILITY_MAX];
+            if (read_full(fd, body, frame.nbytes) != 0) {
+                return 1;
+            }
+            rc = handle_capability(fd, body, frame.nbytes, account);
         }
-        rc = handle_command(fd, &cmd.action, account);
         if (rc < 0) {
             return 1;
         }
