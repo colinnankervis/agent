@@ -95,15 +95,38 @@ static int find_self(const struct agent_observed *view, int32_t *x, int32_t *y) 
     return 0;
 }
 
-static int queue_action(struct proto_action *action) {
+static int fill_token(struct proto_action *action, const char *token) {
+    size_t n;
+    if (token == NULL) {
+        return 0;
+    }
+    n = strlen(token);
+    if (n == 0 || n > PROTO_RESUME_TOKEN_MAX) {
+        return 0;
+    }
+    action->token_len = (uint16_t)n;
+    memcpy(action->resume_token, token, n);
+    return 1;
+}
+
+static int queue_action(struct proto_action *action, const char *token) {
     action->seq = 0;
     action->actor_id = agent_session_account();
-    action->reserved0 = 0;
+    action->token_len = 0;
     action->reserved1 = 0;
+    memset(action->resume_token, 0, sizeof action->resume_token);
+    if (!fill_token(action, token)) {
+        return -1;
+    }
     return agent_command_enqueue(action);
 }
 
 int agent_command_move_to(uint64_t object_id) {
+    (void)object_id;
+    return 2;
+}
+
+int agent_command_move_to_token(uint64_t object_id, const char *token) {
     struct agent_observed view;
     struct proto_action step;
     const struct agent_ruleset *rules;
@@ -130,10 +153,19 @@ int agent_command_move_to(uint64_t object_id) {
     if (rc != 0) {
         return 2;
     }
-    return queue_action(&step);
+    rc = queue_action(&step, token);
+    if (rc < 0) {
+        return 2;
+    }
+    return rc;
 }
 
 int agent_command_harvest(uint64_t object_id) {
+    (void)object_id;
+    return 4;
+}
+
+int agent_command_harvest_token(uint64_t object_id, const char *token) {
     struct agent_observed view;
     struct proto_action step;
     const struct agent_ruleset *rules;
@@ -150,11 +182,19 @@ int agent_command_harvest(uint64_t object_id) {
     if (rc != 0) {
         return 4;
     }
-    rc = queue_action(&step);
+    rc = queue_action(&step, token);
+    if (rc < 0) {
+        return 4;
+    }
     return rc == 0 ? 0 : 3;
 }
 
 int agent_command_deposit(uint64_t object_id) {
+    (void)object_id;
+    return 4;
+}
+
+int agent_command_deposit_token(uint64_t object_id, const char *token) {
     struct agent_observed view;
     struct proto_action step;
     const struct agent_ruleset *rules;
@@ -171,6 +211,9 @@ int agent_command_deposit(uint64_t object_id) {
     if (rc != 0) {
         return 4;
     }
-    rc = queue_action(&step);
+    rc = queue_action(&step, token);
+    if (rc < 0) {
+        return 4;
+    }
     return rc == 0 ? 0 : 3;
 }
