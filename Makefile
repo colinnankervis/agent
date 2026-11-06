@@ -26,6 +26,7 @@ EXPORTS := \
 	-Wl,--export-dynamic-symbol=agent_command_harvest \
 	-Wl,--export-dynamic-symbol=agent_command_deposit \
 	-Wl,--export-dynamic-symbol=agent_log \
+	-Wl,--export-dynamic-symbol=agent_log_narrate \
 	-Wl,--export-dynamic-symbol=agent_script_path \
 	-Wl,--export-dynamic-symbol=agent_pin_self \
 	-Wl,--export-dynamic-symbol=agent_serve_loop \
