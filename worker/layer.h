@@ -33,10 +33,14 @@ void agent_view_clock(uint64_t *sim_tick, uint64_t *generation);
 void agent_view_versions(uint64_t *world_version, uint64_t *agent_version);
 /* Same counters. When seek is non-zero and object_id is in the published
    objects or cargo with a non-zero designation, *kind is that designation
-   and *have_kind is 1. Otherwise *have_kind is 0. */
+   and *have_kind is 1. Otherwise *have_kind is 0. world_version and
+   agent_version are copied when a view is published, including a real 0.
+   *have_versions is 0 when none is published. Any out-param may be NULL. */
 void agent_view_log_stamp(uint64_t *sim_tick, uint64_t *generation,
                           uint64_t object_id, int seek,
-                          uint32_t *kind, int *have_kind);
+                          uint32_t *kind, int *have_kind,
+                          uint64_t *world_version, uint64_t *agent_version,
+                          int *have_versions);
 
 void agent_command_init(void);
 /* 0 queued. 3 the ring is full. */
