@@ -46,8 +46,14 @@ int agent_command_deposit_token(uint64_t object_id, const char *token);
 /* 1 copied an echoed RESULT or REJECT. 0 if none is waiting.
    kind 1 is RESULT and code is result_code.
    kind 2 is REJECT and code is the reject reason.
-   dst is NUL-terminated. token_len is the echoed length. */
-int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code);
+   dst is NUL-terminated. token_len is the echoed length.
+   world_version and agent_version are the RESULT counters.
+   A REJECT stores 0, 0. */
+int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code,
+                    uint64_t *world_version, uint64_t *agent_version);
+
+/* Published snapshot counters. Both are 0 when no view has been published. */
+void agent_view_versions(uint64_t *world_version, uint64_t *agent_version);
 
 /* 0 queued, 1 dropped. The seven narrating columns are NULL. */
 int agent_log(int level, const char *text);

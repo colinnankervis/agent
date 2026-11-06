@@ -184,6 +184,24 @@ void agent_view_clock(uint64_t *sim_tick, uint64_t *generation) {
     agent_view_log_stamp(sim_tick, generation, 0, 0, NULL, NULL);
 }
 
+void agent_view_versions(uint64_t *world_version, uint64_t *agent_version) {
+    uint64_t world = 0;
+    uint64_t agent = 0;
+
+    pthread_mutex_lock(&map_mu);
+    if (have_view) {
+        world = published.world_version;
+        agent = published.agent_version;
+    }
+    pthread_mutex_unlock(&map_mu);
+    if (world_version) {
+        *world_version = world;
+    }
+    if (agent_version) {
+        *agent_version = agent;
+    }
+}
+
 int agent_map_copy(uint8_t *dst, int dst_len, int32_t *width, int32_t *height,
                    uint32_t *generation) {
     int n;

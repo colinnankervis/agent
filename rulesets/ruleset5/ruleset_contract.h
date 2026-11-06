@@ -45,6 +45,8 @@ struct agent_observed {
     uint32_t ruleset_id;
     uint32_t flags;
     uint64_t sim_tick;
+    uint64_t world_version;
+    uint64_t agent_version;
     struct agent_afford affords[PROTO_MAP5_AFFORD_ACTIONS];
     uint32_t afford_count;
     uint64_t cargo_id[PROTO_MAP5_CARGO_CAP];

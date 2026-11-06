@@ -29,6 +29,7 @@ EXPORTS := \
 	-Wl,--export-dynamic-symbol=agent_command_deposit \
 	-Wl,--export-dynamic-symbol=agent_command_deposit_token \
 	-Wl,--export-dynamic-symbol=agent_echo_take \
+	-Wl,--export-dynamic-symbol=agent_view_versions \
 	-Wl,--export-dynamic-symbol=agent_log \
 	-Wl,--export-dynamic-symbol=agent_log_narrate \
 	-Wl,--export-dynamic-symbol=agent_script_path \

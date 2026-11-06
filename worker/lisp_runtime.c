@@ -32,6 +32,7 @@ static void *agent_c_entries[] = {
     (void *)agent_command_deposit,
     (void *)agent_command_deposit_token,
     (void *)agent_echo_take,
+    (void *)agent_view_versions,
     (void *)agent_log,
     (void *)agent_log_narrate,
     (void *)agent_script_path,

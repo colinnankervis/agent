@@ -180,6 +180,8 @@ struct echo_item {
     int code;
     uint16_t len;
     uint8_t bytes[PROTO_RESUME_TOKEN_MAX];
+    uint64_t world_version;
+    uint64_t agent_version;
 };
 
 static pthread_mutex_t echo_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -230,7 +232,8 @@ static int token_was_sent(const uint8_t *bytes, uint16_t len) {
     return found;
 }
 
-static void push_echo(int kind, int code, const uint8_t *bytes, uint16_t len) {
+static void push_echo(int kind, int code, const uint8_t *bytes, uint16_t len,
+                       uint64_t world_version, uint64_t agent_version) {
     struct echo_item *slot;
     uint16_t n = len;
     int match;
@@ -251,6 +254,8 @@ static void push_echo(int kind, int code, const uint8_t *bytes, uint16_t len) {
     slot->kind = kind;
     slot->code = code;
     slot->len = len;
+    slot->world_version = world_version;
+    slot->agent_version = agent_version;
     if (n != 0 && bytes != NULL) {
         memcpy(slot->bytes, bytes, n);
     }
@@ -259,10 +264,12 @@ static void push_echo(int kind, int code, const uint8_t *bytes, uint16_t len) {
     pthread_mutex_unlock(&echo_mu);
 }
 
-int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code) {
+int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code,
+                    uint64_t *world_version, uint64_t *agent_version) {
     struct echo_item item;
     uint16_t n;
-    if (dst == NULL || dst_len < 2 || token_len == NULL || kind == NULL || code == NULL) {
+    if (dst == NULL || dst_len < 2 || token_len == NULL || kind == NULL || code == NULL ||
+        world_version == NULL || agent_version == NULL) {
         return 0;
     }
     pthread_mutex_lock(&echo_mu);
@@ -288,6 +295,8 @@ int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code
     *token_len = (int)item.len;
     *kind = item.kind;
     *code = item.code;
+    *world_version = item.world_version;
+    *agent_version = item.agent_version;
     return 1;
 }
 
@@ -607,6 +616,8 @@ static int finish_snapshot(void) {
         memcpy(rx_hold.actions, done.actions, sizeof done.actions);
         rx_hold.flags = done.flags;
         rx_hold.sim_tick = done.sim_tick;
+        rx_hold.world_version = done.world_version;
+        rx_hold.agent_version = done.agent_version;
         done = rx_hold;
         hold_on = 0;
     }
@@ -709,7 +720,7 @@ static int drive(void) {
             if (!pull(&rej, sizeof rej)) {
                 return 0;
             }
-            push_echo(2, (int)rej.reason, rej.resume_token, rej.token_len);
+            push_echo(2, (int)rej.reason, rej.resume_token, rej.token_len, 0, 0);
             if (rej.reason == PROTO_VIEW_REJECT_NOT_ALLOWED) {
                 worker_note("view: reject not allowed\n");
                 rx_state = ST_FRAME;
@@ -722,7 +733,8 @@ static int drive(void) {
             if (!pull(&result, sizeof result)) {
                 return 0;
             }
-            push_echo(1, (int)result.result_code, result.resume_token, result.token_len);
+            push_echo(1, (int)result.result_code, result.resume_token, result.token_len,
+                      result.world_version, result.agent_version);
             rx_state = ST_FRAME;
             continue;
         }
@@ -742,6 +754,8 @@ static int drive(void) {
             rx_view.ruleset_id = rx_snap.ruleset_id;
             rx_view.flags = rx_snap.flags;
             rx_view.sim_tick = rx_snap.sim_tick;
+            rx_view.world_version = rx_snap.world_version;
+            rx_view.agent_version = rx_snap.agent_version;
             rx_view.cell_count = rx_snap.cell_count;
             rx_view.object_count = rx_snap.object_count;
             rx_state = ST_CELLS;

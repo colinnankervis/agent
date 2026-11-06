@@ -19,7 +19,7 @@
 _Static_assert(sizeof(struct proto_frame) == 16, "frame");
 _Static_assert(sizeof(struct proto_login_key) == 32, "login key");
 _Static_assert(sizeof(struct proto_view_hello) == 104, "hello");
-_Static_assert(sizeof(struct proto_view_snapshot) == 40, "snapshot");
+_Static_assert(sizeof(struct proto_view_snapshot) == 56, "snapshot");
 _Static_assert(sizeof(struct proto_map_cell) == 16, "cell");
 _Static_assert(sizeof(struct proto_map_object) == 40, "object");
 _Static_assert(sizeof(struct proto_view_command) == sizeof(struct proto_action), "command");
