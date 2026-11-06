@@ -27,6 +27,9 @@ uint64_t agent_session_account(void);
 int agent_view_publish(const struct agent_observed *view);
 /* 0 copied the published view. 1 nothing published yet. */
 int agent_view_copy(struct agent_observed *dst);
+/* 0 applied onto the published view. 1 left that view unchanged. */
+int agent_view_apply_delta(const struct proto_view_delta *delta,
+                           const uint8_t *ops, uint32_t op_bytes);
 /* sim_tick and generation from the published view. Both are 0 when none. */
 void agent_view_clock(uint64_t *sim_tick, uint64_t *generation);
 /* world_version and agent_version from the published view. Both are 0 when none. */

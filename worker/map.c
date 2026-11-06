@@ -339,3 +339,401 @@ int agent_view_cargo(uint64_t *object_ids, int cap, int32_t *count, uint32_t *ge
     pthread_mutex_unlock(&map_mu);
     return 0;
 }
+
+static uint32_t delta_name_pad(uint16_t len) {
+    return (4u - ((uint32_t)len % 4u)) % 4u;
+}
+
+static int find_cell(const struct agent_observed *view, int32_t x, int32_t y) {
+    uint32_t i;
+    uint32_t n = view->cell_count;
+
+    if (n > PROTO_VIEW_MAX_CELLS) {
+        n = PROTO_VIEW_MAX_CELLS;
+    }
+    for (i = 0; i < n; i++) {
+        if (view->cells[i].x == x && view->cells[i].y == y) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int find_object(const struct agent_observed *view, uint64_t object_id) {
+    uint32_t i;
+    uint32_t n = view->object_count;
+
+    if (n > PROTO_VIEW_MAX_OBJECTS) {
+        n = PROTO_VIEW_MAX_OBJECTS;
+    }
+    for (i = 0; i < n; i++) {
+        if (view->objects[i].object_id == object_id) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int find_afford(const struct agent_observed *view, uint16_t action_id) {
+    uint32_t i;
+    uint32_t n = view->afford_count;
+
+    if (n > PROTO_MAP5_AFFORD_ACTIONS) {
+        n = PROTO_MAP5_AFFORD_ACTIONS;
+    }
+    for (i = 0; i < n; i++) {
+        if (view->affords[i].action_id == action_id) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int find_cargo(const struct agent_observed *view, uint64_t object_id) {
+    uint32_t i;
+    uint32_t n = view->cargo_count;
+
+    if (n > PROTO_MAP5_CARGO_CAP) {
+        n = PROTO_MAP5_CARGO_CAP;
+    }
+    for (i = 0; i < n; i++) {
+        if (view->cargo_id[i] == object_id) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void drop_slot(void *base, size_t stride, uint32_t index, uint32_t count) {
+    uint8_t *bytes = base;
+
+    if (index + 1u < count) {
+        memmove(bytes + (size_t)index * stride, bytes + ((size_t)index + 1u) * stride,
+                ((size_t)count - (size_t)index - 1u) * stride);
+    }
+    memset(bytes + ((size_t)count - 1u) * stride, 0, stride);
+}
+
+static int take_object_body(const uint8_t *body, uint32_t n, struct proto_map_object *obj) {
+    uint16_t name_len;
+    uint16_t reserved;
+
+    if (n < sizeof *obj + 4u) {
+        return -1;
+    }
+    memcpy(obj, body, sizeof *obj);
+    memcpy(&name_len, body + sizeof *obj, sizeof name_len);
+    memcpy(&reserved, body + sizeof *obj + sizeof name_len, sizeof reserved);
+    if (reserved != 0 || name_len > PROTO_MAP5_NAME_MAX) {
+        return -1;
+    }
+    if (n != (uint32_t)sizeof *obj + 4u + name_len + delta_name_pad(name_len)) {
+        return -1;
+    }
+    return 0;
+}
+
+static int apply_one(struct agent_observed *view, uint64_t account, uint16_t code,
+                     const uint8_t *body, uint32_t n) {
+    if (code == PROTO_DELTA_CELL_REPLACE || code == PROTO_DELTA_CELL_ADD) {
+        struct proto_map_cell cell;
+        int slot;
+
+        if (n != sizeof cell) {
+            return -1;
+        }
+        memcpy(&cell, body, sizeof cell);
+        slot = find_cell(view, cell.x, cell.y);
+        if (code == PROTO_DELTA_CELL_REPLACE) {
+            if (slot < 0) {
+                return -1;
+            }
+            view->cells[slot] = cell;
+            return 0;
+        }
+        if (slot >= 0 || view->cell_count >= PROTO_VIEW_MAX_CELLS) {
+            return -1;
+        }
+        view->cells[view->cell_count++] = cell;
+        return 0;
+    }
+    if (code == PROTO_DELTA_CELL_REMOVE) {
+        int32_t x;
+        int32_t y;
+        int slot;
+
+        if (n != 8u) {
+            return -1;
+        }
+        memcpy(&x, body, sizeof x);
+        memcpy(&y, body + sizeof x, sizeof y);
+        slot = find_cell(view, x, y);
+        if (slot < 0 || view->cell_count == 0) {
+            return -1;
+        }
+        drop_slot(view->cells, sizeof view->cells[0], (uint32_t)slot, view->cell_count);
+        view->cell_count--;
+        return 0;
+    }
+    if (code == PROTO_DELTA_OBJECT_REPLACE || code == PROTO_DELTA_OBJECT_ADD) {
+        struct proto_map_object obj;
+        int slot;
+
+        if (take_object_body(body, n, &obj) != 0) {
+            return -1;
+        }
+        slot = find_object(view, obj.object_id);
+        if (code == PROTO_DELTA_OBJECT_REPLACE) {
+            if (slot < 0) {
+                return -1;
+            }
+            view->objects[slot] = obj;
+            return 0;
+        }
+        if (slot >= 0 || view->object_count >= PROTO_VIEW_MAX_OBJECTS) {
+            return -1;
+        }
+        view->objects[view->object_count++] = obj;
+        return 0;
+    }
+    if (code == PROTO_DELTA_OBJECT_REMOVE) {
+        uint64_t object_id;
+        int slot;
+
+        if (n != sizeof object_id) {
+            return -1;
+        }
+        memcpy(&object_id, body, sizeof object_id);
+        slot = find_object(view, object_id);
+        if (slot < 0 || view->object_count == 0) {
+            return -1;
+        }
+        drop_slot(view->objects, sizeof view->objects[0], (uint32_t)slot, view->object_count);
+        view->object_count--;
+        return 0;
+    }
+    if (code == PROTO_DELTA_AFFORD_REPLACE || code == PROTO_DELTA_AFFORD_ADD ||
+        code == PROTO_DELTA_AFFORD_REMOVE) {
+        uint64_t actor_id;
+        uint16_t action_id;
+        uint16_t target_count = 0;
+        uint16_t reserved0 = 0;
+        uint32_t reserved = 0;
+        int slot;
+
+        if (code == PROTO_DELTA_AFFORD_REMOVE) {
+            if (n != 16u) {
+                return -1;
+            }
+            memcpy(&actor_id, body, sizeof actor_id);
+            memcpy(&action_id, body + 8, sizeof action_id);
+            memcpy(&reserved0, body + 10, sizeof reserved0);
+            memcpy(&reserved, body + 12, sizeof reserved);
+            if (reserved0 != 0 || reserved != 0) {
+                return -1;
+            }
+        } else {
+            if (n < 16u) {
+                return -1;
+            }
+            memcpy(&actor_id, body, sizeof actor_id);
+            memcpy(&action_id, body + 8, sizeof action_id);
+            memcpy(&target_count, body + 10, sizeof target_count);
+            memcpy(&reserved, body + 12, sizeof reserved);
+            if (reserved != 0 || target_count > PROTO_MAP5_AFFORD_TARGETS) {
+                return -1;
+            }
+            if (n != 16u + (uint32_t)target_count * (uint32_t)sizeof(struct proto_afford_target)) {
+                return -1;
+            }
+        }
+        if (actor_id != account) {
+            return 0;
+        }
+        slot = find_afford(view, action_id);
+        if (code == PROTO_DELTA_AFFORD_REMOVE) {
+            if (slot < 0 || view->afford_count == 0) {
+                return -1;
+            }
+            drop_slot(view->affords, sizeof view->affords[0], (uint32_t)slot, view->afford_count);
+            view->afford_count--;
+            return 0;
+        }
+        if (code == PROTO_DELTA_AFFORD_REPLACE) {
+            if (slot < 0) {
+                return -1;
+            }
+        } else if (slot >= 0 || view->afford_count >= PROTO_MAP5_AFFORD_ACTIONS) {
+            return -1;
+        } else {
+            slot = (int)view->afford_count;
+            view->afford_count++;
+        }
+        memset(&view->affords[slot], 0, sizeof view->affords[slot]);
+        view->affords[slot].action_id = action_id;
+        view->affords[slot].target_count = target_count;
+        if (target_count != 0) {
+            memcpy(view->affords[slot].targets, body + 16,
+                   (size_t)target_count * sizeof(struct proto_afford_target));
+        }
+        return 0;
+    }
+    if (code == PROTO_DELTA_CARGO_REPLACE || code == PROTO_DELTA_CARGO_ADD ||
+        code == PROTO_DELTA_CARGO_REMOVE) {
+        uint64_t account_id;
+        uint64_t object_id;
+        uint32_t designation = 0;
+        int32_t quantity = 0;
+        uint16_t name_len = 0;
+        uint16_t reserved = 0;
+        int slot;
+
+        if (code == PROTO_DELTA_CARGO_REMOVE) {
+            if (n != 16u) {
+                return -1;
+            }
+            memcpy(&account_id, body, sizeof account_id);
+            memcpy(&object_id, body + 8, sizeof object_id);
+        } else {
+            if (n < 28u) {
+                return -1;
+            }
+            memcpy(&account_id, body, sizeof account_id);
+            memcpy(&object_id, body + 8, sizeof object_id);
+            memcpy(&designation, body + 16, sizeof designation);
+            memcpy(&quantity, body + 20, sizeof quantity);
+            memcpy(&name_len, body + 24, sizeof name_len);
+            memcpy(&reserved, body + 26, sizeof reserved);
+            if (reserved != 0 || name_len > PROTO_MAP5_NAME_MAX) {
+                return -1;
+            }
+            if (n != 28u + name_len + delta_name_pad(name_len)) {
+                return -1;
+            }
+            (void)quantity;
+        }
+        if (account_id != account) {
+            return 0;
+        }
+        slot = find_cargo(view, object_id);
+        if (code == PROTO_DELTA_CARGO_REMOVE) {
+            uint32_t cargo_n = view->cargo_count;
+
+            if (slot < 0 || cargo_n == 0) {
+                return -1;
+            }
+            drop_slot(view->cargo_id, sizeof view->cargo_id[0], (uint32_t)slot, cargo_n);
+            drop_slot(view->cargo_kind, sizeof view->cargo_kind[0], (uint32_t)slot, cargo_n);
+            view->cargo_count--;
+            return 0;
+        }
+        if (code == PROTO_DELTA_CARGO_REPLACE) {
+            if (slot < 0) {
+                return -1;
+            }
+            view->cargo_kind[slot] = designation;
+            return 0;
+        }
+        if (slot >= 0 || view->cargo_count >= PROTO_MAP5_CARGO_CAP) {
+            return -1;
+        }
+        view->cargo_id[view->cargo_count] = object_id;
+        view->cargo_kind[view->cargo_count] = designation;
+        view->cargo_count++;
+        return 0;
+    }
+    return -1;
+}
+
+/* The ACTIONS frame is sent only with a full snapshot. A delta
+ * leaves that list stale unless it is rebuilt from the affordances
+ * this apply just stored.
+ */
+static void refresh_actions(struct agent_observed *view) {
+    uint16_t ids[PROTO_VIEW_MAX_ACTIONS];
+    uint32_t n = 0;
+    uint32_t i;
+    uint32_t afford_n = view->afford_count;
+
+    if (afford_n > PROTO_MAP5_AFFORD_ACTIONS) {
+        afford_n = PROTO_MAP5_AFFORD_ACTIONS;
+    }
+    for (i = 0; i < afford_n; i++) {
+        uint32_t j;
+        uint16_t id = view->affords[i].action_id;
+        int seen = 0;
+
+        if (view->affords[i].target_count == 0) {
+            continue;
+        }
+        for (j = 0; j < n; j++) {
+            if (ids[j] == id) {
+                seen = 1;
+                break;
+            }
+        }
+        if (seen || n >= PROTO_VIEW_MAX_ACTIONS) {
+            continue;
+        }
+        ids[n++] = id;
+    }
+    memset(view->actions, 0, sizeof view->actions);
+    if (n != 0) {
+        memcpy(view->actions, ids, (size_t)n * sizeof ids[0]);
+    }
+    view->action_count = n;
+}
+
+int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *ops,
+                           uint32_t op_bytes) {
+    struct agent_observed scratch;
+    uint64_t account;
+    uint32_t off = 0;
+    uint32_t i;
+
+    if (!delta || (op_bytes != 0 && !ops)) {
+        return 1;
+    }
+    if (op_bytes > PROTO_DELTA_MAX) {
+        return 1;
+    }
+    account = agent_session_account();
+    pthread_mutex_lock(&map_mu);
+    if (!have_view || delta->base_world_version != published.world_version ||
+        delta->generation <= published_gen || (delta->flags & PROTO_VIEW_MORE) != 0 ||
+        delta->reserved != 0) {
+        pthread_mutex_unlock(&map_mu);
+        return 1;
+    }
+    scratch = published;
+    pthread_mutex_unlock(&map_mu);
+    for (i = 0; i < delta->op_count; i++) {
+        struct proto_delta_op op;
+
+        if (off > op_bytes || sizeof op > op_bytes - off) {
+            return 1;
+        }
+        memcpy(&op, ops + off, sizeof op);
+        off += (uint32_t)sizeof op;
+        if (op.reserved != 0 || op.nbytes > op_bytes - off) {
+            return 1;
+        }
+        if (apply_one(&scratch, account, op.code, ops + off, op.nbytes) != 0) {
+            return 1;
+        }
+        off += op.nbytes;
+    }
+    if (off != op_bytes) {
+        return 1;
+    }
+    refresh_actions(&scratch);
+    scratch.generation = delta->generation;
+    scratch.sim_tick = delta->sim_tick;
+    scratch.flags = delta->flags & ((uint32_t)PROTO_VIEW_PAUSED | (uint32_t)PROTO_VIEW_PAUSE_GM);
+    scratch.world_version = delta->world_version;
+    scratch.agent_version = delta->agent_version;
+    if (agent_view_publish(&scratch) != 0) {
+        return 1;
+    }
+    return 0;
+}
