@@ -32,6 +32,7 @@ enum {
     ST_HELLO,
     ST_SKIP,
     ST_REJECT,
+    ST_RESULT,
     ST_SNAP,
     ST_CELLS,
     ST_OBJECTS,
@@ -166,6 +167,130 @@ static int send_heartbeat(void) {
     return send_all(&frame, sizeof frame);
 }
 
+#define SENT_CAP 32u
+#define ECHO_CAP 8u
+
+struct sent_token {
+    uint16_t len;
+    uint8_t bytes[PROTO_RESUME_TOKEN_MAX];
+};
+
+struct echo_item {
+    int kind;
+    int code;
+    uint16_t len;
+    uint8_t bytes[PROTO_RESUME_TOKEN_MAX];
+};
+
+static pthread_mutex_t echo_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct sent_token sent_tok[SENT_CAP];
+static uint32_t sent_i;
+static uint32_t sent_n;
+static struct echo_item echoes[ECHO_CAP];
+static uint32_t echo_r;
+static uint32_t echo_w;
+static uint32_t echo_n;
+
+static void remember_sent(const struct proto_action *action) {
+    struct sent_token *slot;
+    uint16_t n;
+    pthread_mutex_lock(&echo_mu);
+    slot = &sent_tok[sent_i % SENT_CAP];
+    n = action->token_len;
+    if (n > PROTO_RESUME_TOKEN_MAX) {
+        n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
+    }
+    memset(slot, 0, sizeof *slot);
+    slot->len = n;
+    if (n != 0) {
+        memcpy(slot->bytes, action->resume_token, n);
+    }
+    sent_i++;
+    if (sent_n < SENT_CAP) {
+        sent_n++;
+    }
+    pthread_mutex_unlock(&echo_mu);
+}
+
+static int token_was_sent(const uint8_t *bytes, uint16_t len) {
+    uint32_t i;
+    int found = 0;
+    if (len == 0 || len > PROTO_RESUME_TOKEN_MAX) {
+        return 0;
+    }
+    pthread_mutex_lock(&echo_mu);
+    for (i = 0; i < sent_n; i++) {
+        uint32_t idx = (sent_i - 1u - i) % SENT_CAP;
+        if (sent_tok[idx].len == len && memcmp(sent_tok[idx].bytes, bytes, len) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&echo_mu);
+    return found;
+}
+
+static void push_echo(int kind, int code, const uint8_t *bytes, uint16_t len) {
+    struct echo_item *slot;
+    uint16_t n = len;
+    int match;
+    if (n > PROTO_RESUME_TOKEN_MAX) {
+        n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
+    }
+    match = token_was_sent(bytes, n) && len == n;
+    if (!match) {
+        worker_note("resume echo mismatch\n");
+    }
+    pthread_mutex_lock(&echo_mu);
+    if (echo_n == ECHO_CAP) {
+        echo_r = (echo_r + 1u) % ECHO_CAP;
+        echo_n--;
+    }
+    slot = &echoes[echo_w];
+    memset(slot, 0, sizeof *slot);
+    slot->kind = kind;
+    slot->code = code;
+    slot->len = len;
+    if (n != 0 && bytes != NULL) {
+        memcpy(slot->bytes, bytes, n);
+    }
+    echo_w = (echo_w + 1u) % ECHO_CAP;
+    echo_n++;
+    pthread_mutex_unlock(&echo_mu);
+}
+
+int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code) {
+    struct echo_item item;
+    uint16_t n;
+    if (dst == NULL || dst_len < 2 || token_len == NULL || kind == NULL || code == NULL) {
+        return 0;
+    }
+    pthread_mutex_lock(&echo_mu);
+    if (echo_n == 0) {
+        pthread_mutex_unlock(&echo_mu);
+        return 0;
+    }
+    item = echoes[echo_r];
+    echo_r = (echo_r + 1u) % ECHO_CAP;
+    echo_n--;
+    pthread_mutex_unlock(&echo_mu);
+    n = item.len;
+    if (n > PROTO_RESUME_TOKEN_MAX) {
+        n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
+    }
+    if ((int)n >= dst_len) {
+        n = (uint16_t)(dst_len - 1);
+    }
+    if (n != 0) {
+        memcpy(dst, item.bytes, n);
+    }
+    dst[n] = '\0';
+    *token_len = (int)item.len;
+    *kind = item.kind;
+    *code = item.code;
+    return 1;
+}
+
 static int send_command(const struct proto_action *action) {
     struct proto_frame frame;
     struct proto_view_command cmd;
@@ -178,6 +303,7 @@ static int send_command(const struct proto_action *action) {
     frame.nbytes = (uint32_t)sizeof cmd;
     cmd.action = *action;
     cmd.action.seq = 0;
+    remember_sent(&cmd.action);
     memcpy(msg, &frame, sizeof frame);
     memcpy(msg + sizeof frame, &cmd, sizeof cmd);
     return send_all(msg, sizeof msg);
@@ -533,6 +659,8 @@ static int drive(void) {
                 if (frame.nbytes != sizeof(struct proto_view_result)) {
                     return -1;
                 }
+                rx_state = ST_RESULT;
+                continue;
             } else if (frame.type == PROTO_VIEW_SAY) {
                 if (frame.nbytes != sizeof(struct proto_view_say)) {
                     return -1;
@@ -581,12 +709,22 @@ static int drive(void) {
             if (!pull(&rej, sizeof rej)) {
                 return 0;
             }
+            push_echo(2, (int)rej.reason, rej.resume_token, rej.token_len);
             if (rej.reason == PROTO_VIEW_REJECT_NOT_ALLOWED) {
                 worker_note("view: reject not allowed\n");
                 rx_state = ST_FRAME;
                 continue;
             }
             return -1;
+        }
+        if (rx_state == ST_RESULT) {
+            struct proto_view_result result;
+            if (!pull(&result, sizeof result)) {
+                return 0;
+            }
+            push_echo(1, (int)result.result_code, result.resume_token, result.token_len);
+            rx_state = ST_FRAME;
+            continue;
         }
         if (rx_state == ST_SNAP) {
             if (!pull(&rx_snap, sizeof rx_snap)) {

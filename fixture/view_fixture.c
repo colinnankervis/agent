@@ -107,7 +107,7 @@ static void put_object(struct proto_map_object *obj, uint64_t id, int x, int y,
     obj->actor_id = actor;
 }
 
-static int send_view(int fd, uint64_t account) {
+static int send_view(int fd, uint64_t account, int with_deer) {
     struct proto_view_snapshot snap;
     struct proto_map_cell cells[100];
     struct proto_map_object objects[3];
@@ -127,7 +127,7 @@ static int send_view(int fd, uint64_t account) {
     snap.generation = generation;
     snap.flags = 0;
     snap.cell_count = 100;
-    snap.object_count = 3;
+    snap.object_count = with_deer ? 3u : 2u;
     snap.ruleset_id = 5;
     snap.sim_tick = sim_tick;
     for (y = 0; y < 10; y++) {
@@ -136,8 +136,12 @@ static int send_view(int fd, uint64_t account) {
         }
     }
     put_object(&objects[0], 100, ax, ay, 1, account, 1);
-    put_object(&objects[1], 200, 8, 1, 10, 0, 0);
-    put_object(&objects[2], 300, 0, 0, 20, 0, 0);
+    if (with_deer) {
+        put_object(&objects[1], 200, 8, 1, 10, 0, 0);
+        put_object(&objects[2], 300, 0, 0, 20, 0, 0);
+    } else {
+        put_object(&objects[1], 300, 0, 0, 20, 0, 0);
+    }
     memset(&names, 0, sizeof names);
     memset(&affords, 0, sizeof affords);
     affords.actor_count = 1;
@@ -165,7 +169,7 @@ static int send_view(int fd, uint64_t account) {
     memset(pad, 0, sizeof pad);
     if (send_frame(fd, PROTO_VIEW_SNAPSHOT, &snap, sizeof snap) != 0 ||
         send_all(fd, cells, sizeof cells) != 0 ||
-        send_all(fd, objects, sizeof objects) != 0 ||
+        send_all(fd, objects, (size_t)snap.object_count * sizeof objects[0]) != 0 ||
         send_all(fd, &names, sizeof names) != 0 ||
         send_all(fd, &affords, sizeof affords) != 0 ||
         send_all(fd, &actor, sizeof actor) != 0 ||
@@ -216,12 +220,48 @@ static int legal_step(uint16_t action, int *nx, int *ny) {
     return 1;
 }
 
+static int drop_deer;
+
+static int send_no_target(int fd, const struct proto_action *action) {
+    struct proto_view_result body;
+    uint16_t n;
+    memset(&body, 0, sizeof body);
+    body.seq = 1;
+    body.actor_id = action->actor_id;
+    body.target_id = action->target_id;
+    body.action_id = action->action_id;
+    body.result_code = (uint16_t)PROTO_RESULT_NO_TARGET;
+    body.token_len = action->token_len;
+    n = action->token_len;
+    if (n > PROTO_RESUME_TOKEN_MAX) {
+        n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
+    }
+    if (n != 0) {
+        memcpy(body.resume_token, action->resume_token, n);
+    }
+    return send_frame(fd, PROTO_VIEW_RESULT, &body, sizeof body);
+}
+
 static int handle_command(int fd, const struct proto_action *action, uint64_t account) {
     int nx;
     int ny;
-    fprintf(trace, "command %u %d %d %llu %llu\n", action->action_id, action->x, action->y,
-            (unsigned long long)action->target_id, (unsigned long long)action->actor_id);
+    if (!proto_resume_token_ok(action->token_len)) {
+        fprintf(stderr, "fixture: empty resume token\n");
+        return -1;
+    }
+    fprintf(trace, "command %u %d %d %llu %llu %.*s\n", action->action_id, action->x, action->y,
+            (unsigned long long)action->target_id, (unsigned long long)action->actor_id,
+            (int)action->token_len, (const char *)action->resume_token);
     fflush(trace);
+    if (drop_deer) {
+        drop_deer = 0;
+        generation++;
+        sim_tick++;
+        if (send_no_target(fd, action) != 0 || send_view(fd, account, 0) != 0) {
+            return -1;
+        }
+        return 0;
+    }
     if (action->action_id == PROTO_ACTION_HARVEST) {
         printf("done\n");
         fflush(stdout);
@@ -238,7 +278,7 @@ static int handle_command(int fd, const struct proto_action *action, uint64_t ac
     ay = ny;
     generation++;
     sim_tick++;
-    return send_view(fd, account);
+    return send_view(fd, account, 1);
 }
 
 int main(int argc, char **argv) {
@@ -250,8 +290,10 @@ int main(int argc, char **argv) {
     struct proto_login_key body;
     uint64_t account = PROTO_AGENT_ACTOR_BASE + 1ull;
     char line[16];
-    if (argc != 2) {
-        fprintf(stderr, "usage: view_fixture TRACE\n");
+    if (argc == 3 && strcmp(argv[2], "--drop-deer") == 0) {
+        drop_deer = 1;
+    } else if (argc != 2) {
+        fprintf(stderr, "usage: view_fixture TRACE [--drop-deer]\n");
         return 2;
     }
     trace = fopen(argv[1], "w");
@@ -306,7 +348,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "fixture: expected go\n");
         return 1;
     }
-    if (send_view(fd, account) != 0) {
+    if (send_view(fd, account, 1) != 0) {
         return 1;
     }
     for (;;) {

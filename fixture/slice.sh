@@ -115,14 +115,20 @@ fi
 
 account=$((1 << 31))
 account=$((account + 1))
-awk -v account="$account" '
+awk -v account="$account" -v prefix="haul/gather-and-deliver:1:" '
     NR == 1 { if ($0 != "hello") { print "trace does not start with hello"; exit 1 } next }
     NR == 2 { if ($0 != "login 2") { print "login line missing"; exit 1 } next }
     {
-        if ($1 != "command" || NF != 6) { print "bad trace line " $0; exit 1 }
+        if ($1 != "command" || NF != 7) { print "bad trace line " $0; exit 1 }
         action = $2 + 0; x = $3 + 0; y = $4 + 0; target = $5 + 0; actor = $6 + 0
+        token = $7
         if (x != 0 || y != 0 || actor != account) {
             print "bad command fields " $0
+            exit 1
+        }
+        if (length(token) < 1 || length(token) > 64 ||
+            substr(token, 1, length(prefix)) != prefix) {
+            print "bad resume token " token
             exit 1
         }
         lines[++n] = action " " target

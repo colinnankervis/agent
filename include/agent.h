@@ -32,12 +32,22 @@ int agent_self(int32_t *x, int32_t *y, uint64_t *actor_id,
 int agent_view_cargo(uint64_t *object_ids, int cap, int32_t *count,
                      uint32_t *generation);
 
-/* 0 queued, 1 arrived, 2 no route, 3 full. */
+/* 0 queued, 1 arrived, 2 no route, 3 full.
+   The no-token entry points do not send. token_len 0 is illegal. */
 int agent_command_move_to(uint64_t object_id);
+int agent_command_move_to_token(uint64_t object_id, const char *token);
 
 /* 0 queued, 3 full, 4 unknown id. */
 int agent_command_harvest(uint64_t object_id);
 int agent_command_deposit(uint64_t object_id);
+int agent_command_harvest_token(uint64_t object_id, const char *token);
+int agent_command_deposit_token(uint64_t object_id, const char *token);
+
+/* 1 copied an echoed RESULT or REJECT. 0 if none is waiting.
+   kind 1 is RESULT and code is result_code.
+   kind 2 is REJECT and code is the reject reason.
+   dst is NUL-terminated. token_len is the echoed length. */
+int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code);
 
 /* 0 queued, 1 dropped. The seven narrating columns are NULL. */
 int agent_log(int level, const char *text);

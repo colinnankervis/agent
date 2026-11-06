@@ -108,6 +108,21 @@
         (affordance-id sb-alien:c-string)
         (request-seq (sb-alien:unsigned 64))
         (have-request-seq sb-alien:int))
+      (sb-alien:define-alien-routine ("agent_command_move_to_token" %move-to-token) sb-alien:int
+        (object-id (sb-alien:unsigned 64))
+        (token sb-alien:c-string))
+      (sb-alien:define-alien-routine ("agent_command_harvest_token" %harvest-token) sb-alien:int
+        (object-id (sb-alien:unsigned 64))
+        (token sb-alien:c-string))
+      (sb-alien:define-alien-routine ("agent_command_deposit_token" %deposit-token) sb-alien:int
+        (object-id (sb-alien:unsigned 64))
+        (token sb-alien:c-string))
+      (sb-alien:define-alien-routine ("agent_echo_take" %echo-take) sb-alien:int
+        (dst (* char))
+        (dst-len sb-alien:int)
+        (token-len (* sb-alien:int))
+        (kind (* sb-alien:int))
+        (code (* sb-alien:int)))
       (setf *narrate-alien* t))
   (error ()
     (setf *narrate-alien* nil)))
@@ -158,6 +173,30 @@
 (defun note-done ()
   (setf *outstanding* nil))
 
+(defun drain-echoes ()
+  ;; A matching echo is the in-flight request. The cursor stays put.
+  ;; A different token is ignored. The buffer lives only for this call.
+  (let ((buf (make-array 65 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (sb-alien:with-alien ((token-len sb-alien:int 0)
+                          (kind sb-alien:int 0)
+                          (code sb-alien:int 0))
+      (loop
+        (setf token-len 0 kind 0 code 0)
+        (let ((n (sb-sys:with-pinned-objects (buf)
+                   (%echo-take (sb-sys:vector-sap buf) (length buf)
+                               (sb-alien:addr token-len)
+                               (sb-alien:addr kind)
+                               (sb-alien:addr code)))))
+          (unless (= n 1)
+            (return))
+          (when (and *outstanding*
+                     (plusp token-len)
+                     (<= token-len 64))
+            (let ((echo (map 'string #'code-char (subseq buf 0 token-len)))
+                  (want (getf *outstanding* :resume-token)))
+              (when (and (stringp want) (string= echo want))
+                nil))))))))
+
 (defun le-bytes (buf index nbytes)
   (let ((n 0))
     (dotimes (k nbytes n)
@@ -199,6 +238,7 @@
       (setf *seen* gen))
     (unless (apply-view *seen*)
       (return-from harvest-think nil))
+    (drain-echoes)
     (when (and *outstanding*
                (< *seen* (getf *outstanding* :generation)))
       (return-from harvest-think nil))
@@ -261,7 +301,7 @@
                    (t
                     (setf verb "move-to" id deer-id)
                     (note-request "move-to" deer-id)
-                    (setf rc (%move-to deer-id))
+                    (setf rc (%move-to-token deer-id (getf *sketch* :resume-token)))
                     (when (= rc 2)
                       (note-reject "no-route" deer-id))
                     (return))))
@@ -277,7 +317,7 @@
                    (t
                     (setf verb "harvest" id deer-id)
                     (note-request "harvest" deer-id)
-                    (setf rc (%harvest deer-id))
+                    (setf rc (%harvest-token deer-id (getf *sketch* :resume-token)))
                     (cond ((= rc 0)
                            (note-done)
                            (setf (sketch-cursor) 'request-return))
@@ -297,7 +337,7 @@
                    ((> (chebyshev sx sy hall-x hall-y) 1)
                     (setf verb "move-to" id hall-id)
                     (note-request "move-to" hall-id)
-                    (setf rc (%move-to hall-id))
+                    (setf rc (%move-to-token hall-id (getf *sketch* :resume-token)))
                     (when (= rc 2)
                       (note-reject "no-route" hall-id))
                     (return))
@@ -317,7 +357,7 @@
                    (t
                     (setf verb "deposit" id (aref *cargo* 0))
                     (note-request "deposit" (aref *cargo* 0))
-                    (setf rc (%deposit (aref *cargo* 0)))
+                    (setf rc (%deposit-token (aref *cargo* 0) (getf *sketch* :resume-token)))
                     (when (= rc 4)
                       (note-reject "unknown" (or (sketch-binding '?store) 0)))
                     (return))))
