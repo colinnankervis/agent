@@ -151,16 +151,24 @@ static int designation_of(uint64_t object_id, uint32_t *kind) {
 
 void agent_view_log_stamp(uint64_t *sim_tick, uint64_t *generation,
                           uint64_t object_id, int seek,
-                          uint32_t *kind, int *have_kind) {
+                          uint32_t *kind, int *have_kind,
+                          uint64_t *world_version, uint64_t *agent_version,
+                          int *have_versions) {
     uint64_t tick = 0;
     uint64_t gen = 0;
+    uint64_t world = 0;
+    uint64_t agent = 0;
     uint32_t found = 0;
     int have = 0;
+    int have_ver = 0;
 
     pthread_mutex_lock(&map_mu);
     if (have_view) {
         tick = published.sim_tick;
         gen = published.generation;
+        world = published.world_version;
+        agent = published.agent_version;
+        have_ver = 1;
         if (seek) {
             have = designation_of(object_id, &found);
         }
@@ -178,10 +186,19 @@ void agent_view_log_stamp(uint64_t *sim_tick, uint64_t *generation,
     if (have_kind) {
         *have_kind = have;
     }
+    if (world_version) {
+        *world_version = world;
+    }
+    if (agent_version) {
+        *agent_version = agent;
+    }
+    if (have_versions) {
+        *have_versions = have_ver;
+    }
 }
 
 void agent_view_clock(uint64_t *sim_tick, uint64_t *generation) {
-    agent_view_log_stamp(sim_tick, generation, 0, 0, NULL, NULL);
+    agent_view_log_stamp(sim_tick, generation, 0, 0, NULL, NULL, NULL, NULL, NULL);
 }
 
 void agent_view_versions(uint64_t *world_version, uint64_t *agent_version) {

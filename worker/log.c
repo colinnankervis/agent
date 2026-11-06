@@ -1,10 +1,10 @@
 /* Logger thread. The pool copies a line and returns. This thread is
    the only INSERT into agent_log. A full ring drops the new line.
-   The calling thread copies sim_tick, generation, and the target
-   designation, then releases map_mu, before it takes log_mu. It
-   copies the narrating fields into the slot on that same thread,
-   also before log_mu. This thread does not take map_mu and does
-   not read the view or the sketch. */
+   The calling thread copies sim_tick, generation, world_version,
+   agent_version, and the target designation, then releases map_mu,
+   before it takes log_mu. It copies the narrating fields into the
+   slot on that same thread, also before log_mu. This thread does
+   not take map_mu and does not read the view or the sketch. */
 #include "agent.h"
 #include "layer.h"
 #include "log_line.h"
@@ -40,6 +40,9 @@ struct log_slot {
     int have_affordance_id;
     uint64_t request_seq;
     int have_request_seq;
+    uint64_t world_version;
+    uint64_t agent_version;
+    int have_versions;
 };
 
 struct drop_mark {
@@ -112,14 +115,21 @@ int agent_log_narrate(int level, const char *text,
     int seek = 0;
     uint64_t tick = 0;
     uint64_t generation = 0;
+    uint64_t world = 0;
+    uint64_t agent = 0;
     uint32_t kind = 0;
     int have_kind = 0;
+    int have_versions = 0;
     (void)level;
     seek = target_object(text, &object_id);
-    agent_view_log_stamp(&tick, &generation, object_id, seek, &kind, &have_kind);
+    agent_view_log_stamp(&tick, &generation, object_id, seek, &kind, &have_kind,
+                         &world, &agent, &have_versions);
     memset(&slot, 0, sizeof slot);
     slot.sim_tick = tick;
     slot.generation = generation;
+    slot.world_version = world;
+    slot.agent_version = agent;
+    slot.have_versions = have_versions;
     slot.target_kind = kind;
     slot.have_target_kind = have_kind;
     snprintf(slot.text, sizeof slot.text, "%s", text ? text : "");
@@ -363,10 +373,11 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     static const char sql[] =
         "INSERT INTO agent_log "
         "(sim_tick, generation, event_kind, agent_id, action, command, target, target_kind, comment, outcome, "
-        "sketch_id, `cursor`, revision, resume_token, reject_reason, affordance_id, request_seq) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        "sketch_id, `cursor`, revision, resume_token, reject_reason, affordance_id, request_seq, "
+        "world_version, agent_version) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     MYSQL_STMT *st;
-    MYSQL_BIND b[17];
+    MYSQL_BIND b[19];
     unsigned long lens[10];
     my_bool agent_null;
     my_bool command_null;
@@ -380,12 +391,16 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     my_bool reason_null;
     my_bool affordance_null;
     my_bool seq_null;
+    my_bool world_null;
+    my_bool agent_ver_null;
     uint64_t tick;
     uint64_t gen;
     unsigned short code;
     uint32_t kind;
     uint32_t revision;
     uint64_t request_seq;
+    uint64_t world_version;
+    uint64_t agent_version;
     int have_sketch;
     int have_cursor_col;
     int have_revision;
@@ -393,6 +408,7 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     int have_reason;
     int have_affordance;
     int have_seq;
+    int have_versions;
 
     tick = sim_tick;
     gen = generation;
@@ -405,8 +421,11 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     have_reason = trace && trace->have_reject_reason;
     have_affordance = trace && trace->have_affordance_id;
     have_seq = trace && trace->have_request_seq;
+    have_versions = trace && trace->have_versions;
     revision = have_revision ? trace->revision : 0;
     request_seq = have_seq ? trace->request_seq : 0;
+    world_version = have_versions ? trace->world_version : 0;
+    agent_version = have_versions ? trace->agent_version : 0;
     st = mysql_stmt_init(db);
     if (!st) {
         return -1;
@@ -423,6 +442,8 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     reason_null = have_reason ? 0 : 1;
     affordance_null = have_affordance ? 0 : 1;
     seq_null = have_seq ? 0 : 1;
+    world_null = have_versions ? 0 : 1;
+    agent_ver_null = have_versions ? 0 : 1;
     bind_u64(&b[0], &tick);
     bind_u64(&b[1], &gen);
     bind_str(&b[2], event_kind, &lens[0]);
@@ -459,6 +480,10 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     b[16].buffer = &request_seq;
     b[16].is_unsigned = 1;
     b[16].is_null = &seq_null;
+    bind_u64(&b[17], &world_version);
+    b[17].is_null = &world_null;
+    bind_u64(&b[18], &agent_version);
+    b[18].is_null = &agent_ver_null;
     if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0 ||
         mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
         worker_note("agent_log: %s\n", mysql_stmt_error(st));
