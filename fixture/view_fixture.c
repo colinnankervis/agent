@@ -3,11 +3,13 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "common.h"
@@ -221,6 +223,120 @@ static int legal_step(uint16_t action, int *nx, int *ny) {
 }
 
 static int drop_deer;
+static int delta_mode;
+
+static int64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int send_object_replace(int fd, uint64_t account, uint64_t gen, uint64_t base,
+                               uint64_t world, int x, int y) {
+    struct proto_frame frame;
+    struct proto_view_delta hdr;
+    struct proto_delta_op op;
+    struct proto_map_object obj;
+    uint8_t body[sizeof obj + 4u];
+    uint16_t name_len = 0;
+    uint16_t reserved = 0;
+
+    memset(&hdr, 0, sizeof hdr);
+    hdr.generation = gen;
+    hdr.op_count = 1;
+    hdr.ruleset_id = 5;
+    hdr.sim_tick = gen;
+    hdr.base_world_version = base;
+    hdr.world_version = world;
+    hdr.agent_version = world;
+    memset(&op, 0, sizeof op);
+    op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
+    op.nbytes = (uint32_t)sizeof body;
+    put_object(&obj, 100, x, y, 1, account, 1);
+    memset(body, 0, sizeof body);
+    memcpy(body, &obj, sizeof obj);
+    memcpy(body + sizeof obj, &name_len, sizeof name_len);
+    memcpy(body + sizeof obj + sizeof name_len, &reserved, sizeof reserved);
+    memset(&frame, 0, sizeof frame);
+    frame.magic = PROTO_VIEW_MAGIC;
+    frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+    frame.type = (uint16_t)PROTO_VIEW_DELTA;
+    frame.nbytes = (uint32_t)(sizeof hdr + sizeof op + sizeof body);
+    if (send_all(fd, &frame, sizeof frame) != 0 || send_all(fd, &hdr, sizeof hdr) != 0 ||
+        send_all(fd, &op, sizeof op) != 0 || send_all(fd, body, sizeof body) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+/* One matching delta, then one whose base is stale. The worker asks
+ * for a full snapshot once.
+ */
+static int run_delta(int fd, uint64_t account) {
+    int requests = 0;
+    int64_t deadline = mono_ms() + 5000;
+
+    if (send_view(fd, account, 1) != 0 ||
+        send_object_replace(fd, account, 2, 0, 1, 3, 1) != 0 ||
+        send_object_replace(fd, account, 3, 0, 2, 4, 1) != 0) {
+        return -1;
+    }
+    while (mono_ms() < deadline) {
+        struct pollfd pfd;
+        struct proto_frame frame;
+        int left = (int)(deadline - mono_ms());
+        int pr;
+
+        if (left < 1) {
+            break;
+        }
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        pr = poll(&pfd, 1, left);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (pr == 0) {
+            break;
+        }
+        memset(&frame, 0, sizeof frame);
+        if (read_full(fd, &frame, sizeof frame) != 0) {
+            return -1;
+        }
+        if (frame.magic != PROTO_VIEW_MAGIC || frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+            frame.reserved != 0) {
+            fprintf(stderr, "fixture: bad frame\n");
+            return -1;
+        }
+        if (frame.type == PROTO_VIEW_HEARTBEAT && frame.nbytes == 0) {
+            continue;
+        }
+        if (frame.type == PROTO_VIEW_COMMAND && frame.nbytes == sizeof(struct proto_view_command)) {
+            struct proto_view_command cmd;
+            if (read_full(fd, &cmd, sizeof cmd) != 0) {
+                return -1;
+            }
+            continue;
+        }
+        if (frame.type == PROTO_VIEW_REQUEST_FULL && frame.nbytes == 0) {
+            requests++;
+            continue;
+        }
+        fprintf(stderr, "fixture: unexpected type %u\n", frame.type);
+        return -1;
+    }
+    if (requests != 1) {
+        fprintf(stderr, "fixture: request-full count %d\n", requests);
+        return -1;
+    }
+    printf("delta ok\n");
+    fflush(stdout);
+    return 0;
+}
 
 static int send_no_target(int fd, const struct proto_action *action) {
     struct proto_view_result body;
@@ -292,8 +408,10 @@ int main(int argc, char **argv) {
     char line[16];
     if (argc == 3 && strcmp(argv[2], "--drop-deer") == 0) {
         drop_deer = 1;
+    } else if (argc == 3 && strcmp(argv[2], "--delta") == 0) {
+        delta_mode = 1;
     } else if (argc != 2) {
-        fprintf(stderr, "usage: view_fixture TRACE [--drop-deer]\n");
+        fprintf(stderr, "usage: view_fixture TRACE [--drop-deer|--delta]\n");
         return 2;
     }
     trace = fopen(argv[1], "w");
@@ -347,6 +465,13 @@ int main(int argc, char **argv) {
     if (!fgets(line, sizeof line, stdin) || strncmp(line, "go", 2) != 0) {
         fprintf(stderr, "fixture: expected go\n");
         return 1;
+    }
+    if (delta_mode) {
+        if (run_delta(fd, account) != 0) {
+            return 1;
+        }
+        fclose(trace);
+        return 0;
     }
     if (send_view(fd, account, 1) != 0) {
         return 1;

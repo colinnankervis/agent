@@ -1,6 +1,7 @@
 /* View socket. This thread owns the fd. It logs in with the .key file,
    parses the view stream, and publishes map snapshots. It does not
    enter Lisp, MariaDB, or the ring. */
+#include "agent.h"
 #include "layer.h"
 #include "log_line.h"
 
@@ -38,7 +39,8 @@ enum {
     ST_OBJECTS,
     ST_TAIL,
     ST_AFRAME,
-    ST_AIDS
+    ST_AIDS,
+    ST_DELTA
 };
 
 static pthread_mutex_t hello_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -73,6 +75,9 @@ static struct agent_observed rx_hold;
 static int hold_on;
 static const struct agent_ruleset *active_rules;
 static uint32_t act_count;
+static uint8_t delta_buf[sizeof(struct proto_view_delta) + PROTO_DELTA_MAX];
+static size_t delta_fill;
+static size_t delta_need;
 
 void agent_block_signals(void) {
     sigset_t set;
@@ -155,6 +160,18 @@ static int send_all(const void *buf, size_t n) {
         n -= (size_t)wr;
     }
     return 0;
+}
+
+static int request_full(void) {
+    struct proto_frame frame;
+
+    memset(&frame, 0, sizeof frame);
+    frame.magic = PROTO_VIEW_MAGIC;
+    frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+    frame.type = (uint16_t)PROTO_VIEW_REQUEST_FULL;
+    (void)agent_log(1, "request-full");
+    worker_note("request-full\n");
+    return send_all(&frame, sizeof frame);
 }
 
 static int send_heartbeat(void) {
@@ -659,6 +676,16 @@ static int drive(void) {
                 rx_state = ST_SNAP;
                 continue;
             }
+            if (frame.type == PROTO_VIEW_DELTA) {
+                if (frame.nbytes < sizeof(struct proto_view_delta) ||
+                    frame.nbytes > sizeof(struct proto_view_delta) + PROTO_DELTA_MAX) {
+                    return -1;
+                }
+                delta_need = frame.nbytes;
+                delta_fill = 0;
+                rx_state = ST_DELTA;
+                continue;
+            }
             if (frame.type == PROTO_VIEW_REJECT) {
                 if (frame.nbytes != sizeof(struct proto_view_rejection)) {
                     return -1;
@@ -849,6 +876,32 @@ static int drive(void) {
             rx_view.action_count = act_count;
             if (finish_snapshot() != 0) {
                 return -1;
+            }
+            rx_state = ST_FRAME;
+            continue;
+        }
+        if (rx_state == ST_DELTA) {
+            struct proto_view_delta hdr;
+            size_t avail = rx_len - rx_off;
+            size_t take = delta_need - delta_fill;
+
+            if (take > avail) {
+                take = avail;
+            }
+            if (take != 0) {
+                memcpy(delta_buf + delta_fill, rx_buf + rx_off, take);
+                rx_off += take;
+                delta_fill += take;
+            }
+            if (delta_fill < delta_need) {
+                return 0;
+            }
+            memcpy(&hdr, delta_buf, sizeof hdr);
+            if (agent_view_apply_delta(&hdr, delta_buf + sizeof hdr,
+                                       (uint32_t)(delta_need - sizeof hdr)) != 0) {
+                if (request_full() != 0) {
+                    return -1;
+                }
             }
             rx_state = ST_FRAME;
             continue;

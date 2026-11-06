@@ -34,8 +34,9 @@ struct agent_afford {
 
 /* Cells and objects are protocol records. affords, cargo_id, and
    cargo_kind are this account only. cargo_kind[i] is the designation
-   of cargo_id[i]. actions is the ACTIONS frame, filled by the
-   framework after read_tail returns. */
+   of cargo_id[i]. actions lists the affordance action ids. A full
+   snapshot copies the ACTIONS frame. A delta has no ACTIONS frame,
+   so the apply rebuilds this list from the affordance rows. */
 struct agent_observed {
     struct proto_map_cell cells[PROTO_VIEW_MAX_CELLS];
     struct proto_map_object objects[PROTO_VIEW_MAX_OBJECTS];

@@ -141,6 +141,12 @@ build/ruleset_test.o: fixture/ruleset_test.c rulesets/ruleset5/ruleset5.h | buil
 build/ruleset_test: build/ruleset_test.o build/libruleset5.a
 	$(CC) $(CFLAGS) -o $@ build/ruleset_test.o build/libruleset5.a
 
+build/delta_test.o: fixture/delta_test.c worker/layer.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/delta_test.c
+
+build/delta_test: build/delta_test.o build/map.o build/log_line.o build/libruleset5.a
+	$(CC) $(CFLAGS) -o $@ build/delta_test.o build/map.o build/log_line.o build/libruleset5.a
+
 ring-test: build/ring_test
 	./build/ring_test
 
@@ -149,6 +155,9 @@ ruleset-test: build/ruleset_test
 
 slice: build/agenthost build/agentworker build/view_fixture build/agent.core
 	./fixture/slice.sh
+
+delta-test: build/delta_test
+	./build/delta_test
 
 clean:
 	rm -rf build
