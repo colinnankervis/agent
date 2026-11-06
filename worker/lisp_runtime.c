@@ -29,6 +29,7 @@ static void *agent_c_entries[] = {
     (void *)agent_command_harvest,
     (void *)agent_command_deposit,
     (void *)agent_log,
+    (void *)agent_log_narrate,
     (void *)agent_script_path,
     (void *)agent_pin_self
 };

@@ -1,8 +1,11 @@
 /* Logger thread. The pool copies a line and returns. This thread is
    the only INSERT into agent_log. A full ring drops the new line.
    The calling thread copies sim_tick, generation, and the target
-   designation, then releases map_mu, before it takes log_mu. This
-   thread does not take map_mu. */
+   designation, then releases map_mu, before it takes log_mu. It
+   copies the narrating fields into the slot on that same thread,
+   also before log_mu. This thread does not take map_mu and does
+   not read the view or the sketch. */
+#include "agent.h"
 #include "layer.h"
 #include "log_line.h"
 
@@ -23,6 +26,20 @@ struct log_slot {
     int have_target_kind;
     int len;
     char text[LOG_TEXT];
+    char sketch_id[65];
+    int have_sketch_id;
+    char cursor[33];
+    int have_cursor;
+    uint32_t revision;
+    int have_revision;
+    char resume_token[256];
+    int have_resume_token;
+    char reject_reason[33];
+    int have_reject_reason;
+    char affordance_id[33];
+    int have_affordance_id;
+    uint64_t request_seq;
+    int have_request_seq;
 };
 
 struct drop_mark {
@@ -58,12 +75,38 @@ static int64_t mono_ms(void) {
 
 static int target_object(const char *text, uint64_t *object_id);
 
+/* Null or empty stores SQL NULL. A longer value is cut to the buffer. */
+static void copy_opt(char *dst, size_t dst_n, int *have, const char *src) {
+    if (dst_n == 0) {
+        *have = 0;
+        return;
+    }
+    if (!src || src[0] == '\0') {
+        dst[0] = '\0';
+        *have = 0;
+        return;
+    }
+    snprintf(dst, dst_n, "%s", src);
+    *have = dst[0] != '\0';
+}
+
 void agent_log_configure(const char *cnf, const char *db) {
     snprintf(cnf_path, sizeof cnf_path, "%s", cnf ? cnf : "");
     snprintf(database, sizeof database, "%s", db ? db : "");
 }
 
 int agent_log(int level, const char *text) {
+    return agent_log_narrate(level, text, NULL, NULL, 0, 0, NULL, NULL, NULL, 0, 0);
+}
+
+int agent_log_narrate(int level, const char *text,
+                      const char *sketch_id,
+                      const char *cursor,
+                      unsigned revision, int have_revision,
+                      const char *resume_token,
+                      const char *reject_reason,
+                      const char *affordance_id,
+                      unsigned long long request_seq, int have_request_seq) {
     struct log_slot slot;
     uint64_t object_id = 0;
     int seek = 0;
@@ -81,6 +124,19 @@ int agent_log(int level, const char *text) {
     slot.have_target_kind = have_kind;
     snprintf(slot.text, sizeof slot.text, "%s", text ? text : "");
     slot.len = (int)strlen(slot.text);
+    copy_opt(slot.sketch_id, sizeof slot.sketch_id, &slot.have_sketch_id, sketch_id);
+    copy_opt(slot.cursor, sizeof slot.cursor, &slot.have_cursor, cursor);
+    if (have_revision) {
+        slot.have_revision = 1;
+        slot.revision = revision;
+    }
+    copy_opt(slot.resume_token, sizeof slot.resume_token, &slot.have_resume_token, resume_token);
+    copy_opt(slot.reject_reason, sizeof slot.reject_reason, &slot.have_reject_reason, reject_reason);
+    copy_opt(slot.affordance_id, sizeof slot.affordance_id, &slot.have_affordance_id, affordance_id);
+    if (have_request_seq) {
+        slot.have_request_seq = 1;
+        slot.request_seq = request_seq;
+    }
     pthread_mutex_lock(&log_mu);
     if (log_count >= LOG_CAP) {
         int tell = 0;
@@ -303,28 +359,54 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
                       const char *target, int have_target,
                       int have_kind, uint32_t target_kind,
                       const char *comment, int have_comment,
-                      const char *outcome) {
+                      const char *outcome, const struct log_slot *trace) {
     static const char sql[] =
         "INSERT INTO agent_log "
-        "(sim_tick, generation, event_kind, agent_id, action, command, target, target_kind, comment, outcome) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        "(sim_tick, generation, event_kind, agent_id, action, command, target, target_kind, comment, outcome, "
+        "sketch_id, `cursor`, revision, resume_token, reject_reason, affordance_id, request_seq) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     MYSQL_STMT *st;
-    MYSQL_BIND b[10];
-    unsigned long lens[5];
+    MYSQL_BIND b[17];
+    unsigned long lens[10];
     my_bool agent_null;
     my_bool command_null;
     my_bool target_null;
     my_bool kind_null;
     my_bool comment_null;
+    my_bool sketch_null;
+    my_bool cursor_null;
+    my_bool revision_null;
+    my_bool token_null;
+    my_bool reason_null;
+    my_bool affordance_null;
+    my_bool seq_null;
     uint64_t tick;
     uint64_t gen;
     unsigned short code;
     uint32_t kind;
+    uint32_t revision;
+    uint64_t request_seq;
+    int have_sketch;
+    int have_cursor_col;
+    int have_revision;
+    int have_token;
+    int have_reason;
+    int have_affordance;
+    int have_seq;
 
     tick = sim_tick;
     gen = generation;
     code = (unsigned short)command;
     kind = target_kind;
+    have_sketch = trace && trace->have_sketch_id;
+    have_cursor_col = trace && trace->have_cursor;
+    have_revision = trace && trace->have_revision;
+    have_token = trace && trace->have_resume_token;
+    have_reason = trace && trace->have_reject_reason;
+    have_affordance = trace && trace->have_affordance_id;
+    have_seq = trace && trace->have_request_seq;
+    revision = have_revision ? trace->revision : 0;
+    request_seq = have_seq ? trace->request_seq : 0;
     st = mysql_stmt_init(db);
     if (!st) {
         return -1;
@@ -334,6 +416,13 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     target_null = have_target ? 0 : 1;
     kind_null = have_kind ? 0 : 1;
     comment_null = have_comment ? 0 : 1;
+    sketch_null = have_sketch ? 0 : 1;
+    cursor_null = have_cursor_col ? 0 : 1;
+    revision_null = have_revision ? 0 : 1;
+    token_null = have_token ? 0 : 1;
+    reason_null = have_reason ? 0 : 1;
+    affordance_null = have_affordance ? 0 : 1;
+    seq_null = have_seq ? 0 : 1;
     bind_u64(&b[0], &tick);
     bind_u64(&b[1], &gen);
     bind_str(&b[2], event_kind, &lens[0]);
@@ -354,6 +443,22 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     bind_str(&b[8], have_comment ? comment : "", &lens[3]);
     b[8].is_null = &comment_null;
     bind_str(&b[9], outcome, &lens[4]);
+    bind_str(&b[10], have_sketch ? trace->sketch_id : "", &lens[5]);
+    b[10].is_null = &sketch_null;
+    bind_str(&b[11], have_cursor_col ? trace->cursor : "", &lens[6]);
+    b[11].is_null = &cursor_null;
+    bind_u32(&b[12], &revision, &revision_null);
+    bind_str(&b[13], have_token ? trace->resume_token : "", &lens[7]);
+    b[13].is_null = &token_null;
+    bind_str(&b[14], have_reason ? trace->reject_reason : "", &lens[8]);
+    b[14].is_null = &reason_null;
+    bind_str(&b[15], have_affordance ? trace->affordance_id : "", &lens[9]);
+    b[15].is_null = &affordance_null;
+    memset(&b[16], 0, sizeof b[16]);
+    b[16].buffer_type = MYSQL_TYPE_LONGLONG;
+    b[16].buffer = &request_seq;
+    b[16].is_unsigned = 1;
+    b[16].is_null = &seq_null;
     if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0 ||
         mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
         worker_note("agent_log: %s\n", mysql_stmt_error(st));
@@ -378,13 +483,13 @@ static int insert_log(MYSQL *db, const struct log_slot *slot, long long agent_id
     return insert_row(db, slot->sim_tick, slot->generation, "think",
                       agent_id, known, action, have_command, command,
                       target, have_target, slot->have_target_kind, slot->target_kind,
-                      comment, have_comment, "ok");
+                      comment, have_comment, "ok", slot);
 }
 
 static int insert_drop(MYSQL *db, const struct drop_mark *mark) {
     return insert_row(db, mark->sim_tick, mark->generation, "log_drop",
                       mark->agent_id, mark->known, "drop", 0, 0,
-                      "", 0, 0, 0, "", 0, "dropped");
+                      "", 0, 0, 0, "", 0, "dropped", NULL);
 }
 
 static MYSQL *connect_game(void) {
