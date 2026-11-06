@@ -7,6 +7,157 @@
 (defvar *cargo* (make-array 8 :element-type '(unsigned-byte 64) :initial-element 0))
 (defvar *seen* 0)
 
+;; Persisted across thinks: cursor, revision, bindings, retry-count,
+;; resume-token. No stack is saved. Bindings are freshly consed so a
+;; setf does not mutate a quoted constant.
+(defvar *sketch*
+  (list :sketch-id "haul/gather-and-deliver"
+        :cursor 'locate-source
+        :revision 1
+        :bindings (list (cons '?store nil)
+                        (cons '?source nil)
+                        (cons '?resource 'food))
+        :retry-count 0
+        :resume-token "haul/gather-and-deliver:1:locate-source"))
+
+(defun sketch-cursor ()
+  (getf *sketch* :cursor))
+
+(defmacro on-heap (&body body)
+  ;; The think runs in an arena that is rewound when it returns. A resume
+  ;; token or request consed there is gone on the next think.
+  `(sb-vm::without-arena ,@body))
+
+(defun (setf sketch-cursor) (new)
+  (setf (getf *sketch* :cursor) new)
+  (setf (getf *sketch* :resume-token)
+        (on-heap
+          (format nil "~A:~D:~(~A~)"
+                  (getf *sketch* :sketch-id)
+                  (getf *sketch* :revision)
+                  new)))
+  new)
+
+(defun sketch-binding (name)
+  (cdr (assoc name (getf *sketch* :bindings))))
+
+(defun (setf sketch-binding) (value name)
+  (let ((cell (assoc name (getf *sketch* :bindings))))
+    (if cell
+        (setf (cdr cell) value)
+        (on-heap
+          (setf (getf *sketch* :bindings)
+                (acons name value (getf *sketch* :bindings)))))
+    value))
+
+(defvar *agent-version* 0)
+(defvar *last-applied* nil)
+(defvar *pose-sx* nil)
+(defvar *pose-sy* nil)
+(defvar *pose-carrying* nil)
+(defvar *pose-cargo* nil)
+(defvar *outstanding* nil)
+(defvar *request-seq* 0)
+(defvar *narrate-alien* nil)
+
+(defun note-pose (sx sy carrying cargo)
+  (unless (and (eql sx *pose-sx*)
+               (eql sy *pose-sy*)
+               (eql carrying *pose-carrying*)
+               (eql cargo *pose-cargo*))
+    (incf *agent-version*)
+    (setf *pose-sx* sx
+          *pose-sy* sy
+          *pose-carrying* carrying
+          *pose-cargo* cargo)))
+
+(defun apply-view (gen)
+  ;; A later snapshot is a newer generation. Equality would skip every
+  ;; think after the first and the unit would never harvest.
+  (if (or (null *last-applied*) (>= gen *last-applied*))
+      (progn (setf *last-applied* gen) t)
+      (progn
+        (%agent-log 1 "request-full")
+        nil)))
+
+(defun cursor-name (cursor)
+  (string-downcase (if (symbolp cursor) (symbol-name cursor) (string cursor))))
+
+(defun make-request (capability target)
+  (on-heap
+    (list :capability capability
+          :target target
+          :generation *seen*
+          :agent-version *agent-version*
+          :resume-token (getf *sketch* :resume-token)
+          :sketch-id (getf *sketch* :sketch-id)
+          :cursor (cursor-name (sketch-cursor))
+          :request-seq (incf *request-seq*))))
+
+(handler-case
+    (progn
+      (sb-alien:define-alien-routine ("agent_log_narrate" %agent-log-narrate) sb-alien:int
+        (level sb-alien:int)
+        (text sb-alien:c-string)
+        (sketch-id sb-alien:c-string)
+        (cursor sb-alien:c-string)
+        (revision (sb-alien:unsigned 32))
+        (have-revision sb-alien:int)
+        (resume-token sb-alien:c-string)
+        (reject-reason sb-alien:c-string)
+        (affordance-id sb-alien:c-string)
+        (request-seq (sb-alien:unsigned 64))
+        (have-request-seq sb-alien:int))
+      (setf *narrate-alien* t))
+  (error ()
+    (setf *narrate-alien* nil)))
+
+(defun narrate-line (text request reject-reason)
+  ;; A null c-string faults. An empty string is what the logger stores as NULL.
+  (let ((sketch-id (or (and request (getf request :sketch-id))
+                       (getf *sketch* :sketch-id)
+                       ""))
+        (cursor (cursor-name (or (and request (getf request :cursor))
+                                 (sketch-cursor))))
+        (token (or (and request (getf request :resume-token))
+                   (getf *sketch* :resume-token)
+                   ""))
+        (seq (if request (getf request :request-seq) 0))
+        (body (or text "")))
+    (handler-case
+        (if *narrate-alien*
+            (%agent-log-narrate 1 body sketch-id cursor
+                                (or (getf *sketch* :revision) 0) 1
+                                token (or reject-reason "") ""
+                                (or seq 0) (if request 1 0))
+            (%agent-log 1 body))
+      (error ()
+        (ignore-errors (%agent-log 1 body))))))
+
+(defun note-request (capability target)
+  (setf *outstanding* (make-request capability target))
+  (narrate-line
+   (format nil "request ~A ~D gen ~D token ~A"
+           capability target
+           (getf *outstanding* :generation)
+           (getf *outstanding* :resume-token))
+   *outstanding* nil)
+  *outstanding*)
+
+(defun note-reject (reason new-source)
+  (let ((token (if *outstanding*
+                   (getf *outstanding* :resume-token)
+                   (getf *sketch* :resume-token)))
+        (req *outstanding*))
+    (narrate-line
+     (format nil "reject ~A token ~A rebound-to ~D"
+             reason token (or new-source 0))
+     req reason)
+    (setf *outstanding* nil)))
+
+(defun note-done ()
+  (setf *outstanding* nil))
+
 (defun le-bytes (buf index nbytes)
   (let ((n 0))
     (dotimes (k nbytes n)
@@ -46,6 +197,11 @@
       (when (= rc 1)
         (return-from harvest-think nil))
       (setf *seen* gen))
+    (unless (apply-view *seen*)
+      (return-from harvest-think nil))
+    (when (and *outstanding*
+               (< *seen* (getf *outstanding* :generation)))
+      (return-from harvest-think nil))
     (when (= 1 (sb-sys:with-pinned-objects (*objs*)
                 (%view-objects (sb-sys:vector-sap *objs*) 128
                                (sb-alien:addr count) (sb-alien:addr gen))))
@@ -57,6 +213,7 @@
       (return-from harvest-think nil))
     (sb-sys:with-pinned-objects (*cargo*)
       (%view-cargo (sb-sys:vector-sap *cargo*) 8 (sb-alien:addr ccount) (sb-alien:addr gen)))
+    (note-pose sx sy carrying (if (plusp ccount) (aref *cargo* 0) nil))
     (let ((deer-id nil)
           (deer-x 0)
           (deer-y 0)
@@ -71,27 +228,105 @@
                  (setf deer-id id deer-x x deer-y y))
                 ((= designation 20)
                  (setf hall-id id hall-x x hall-y y)))))
+      (setf (sketch-binding '?source) deer-id)
+      (setf (sketch-binding '?store) hall-id)
       (let ((verb "idle")
-            (id nil))
-        (cond ((and (> carrying 0) hall-id)
-               (if (<= (chebyshev sx sy hall-x hall-y) 1)
-                   (progn
-                     (setf verb "deposit")
-                     (if (> ccount 0)
-                         (let ((carried (aref *cargo* 0)))
-                           (setf id carried
-                                 rc (%deposit carried)))
-                         (setf rc 4)))
-                   (setf verb "move-to"
-                         id hall-id
-                         rc (%move-to hall-id))))
-              (deer-id
-               (setf verb (if (<= (chebyshev sx sy deer-x deer-y) 1) "harvest" "move-to")
-                     id deer-id
-                     rc (if (<= (chebyshev sx sy deer-x deer-y) 1)
-                            (%harvest deer-id)
-                            (%move-to deer-id))))
-              (t (setf verb "idle" rc 2)))
+            (id nil)
+            (guard 0))
+        ;; A pure cursor change falls through. At most one command.
+        (loop
+          (incf guard)
+          (when (> guard 8)
+            (setf verb "idle" rc 2)
+            (return))
+          (case (sketch-cursor)
+            (locate-source
+             (cond ((and (> carrying 0) (sketch-binding '?store))
+                    (setf (sketch-cursor) 'request-return))
+                   ((sketch-binding '?source)
+                    (setf (sketch-cursor) 'request-travel))
+                   (t
+                    (setf verb "idle" rc 2)
+                    (return))))
+            (request-travel
+             (cond ((null (sketch-binding '?source))
+                    (note-reject "target-invalidated" 0)
+                    (incf (getf *sketch* :retry-count))
+                    (setf (sketch-cursor) 'locate-source)
+                    (setf verb "idle" rc 2)
+                    (return))
+                   ((<= (chebyshev sx sy deer-x deer-y) 1)
+                    (note-done)
+                    (setf (sketch-cursor) 'acquire))
+                   (t
+                    (setf verb "move-to" id deer-id)
+                    (note-request "move-to" deer-id)
+                    (setf rc (%move-to deer-id))
+                    (when (= rc 2)
+                      (note-reject "no-route" deer-id))
+                    (return))))
+            (acquire
+             (cond ((null (sketch-binding '?source))
+                    (note-reject "target-invalidated" 0)
+                    (incf (getf *sketch* :retry-count))
+                    (setf (sketch-cursor) 'locate-source)
+                    (setf verb "idle" rc 2)
+                    (return))
+                   ((> (chebyshev sx sy deer-x deer-y) 1)
+                    (setf (sketch-cursor) 'request-travel))
+                   (t
+                    (setf verb "harvest" id deer-id)
+                    (note-request "harvest" deer-id)
+                    (setf rc (%harvest deer-id))
+                    (cond ((= rc 0)
+                           (note-done)
+                           (setf (sketch-cursor) 'request-return))
+                          ((= rc 4)
+                           (note-reject "unknown" (or (sketch-binding '?source) 0))
+                           (incf (getf *sketch* :retry-count))
+                           (setf (sketch-cursor) 'locate-source)))
+                    (return))))
+            (request-return
+             (cond ((null (sketch-binding '?store))
+                    (when *outstanding*
+                      (note-reject "target-invalidated" 0))
+                    (setf verb "idle" rc 2)
+                    (return))
+                   ((zerop carrying)
+                    (setf (sketch-cursor) 'locate-source))
+                   ((> (chebyshev sx sy hall-x hall-y) 1)
+                    (setf verb "move-to" id hall-id)
+                    (note-request "move-to" hall-id)
+                    (setf rc (%move-to hall-id))
+                    (when (= rc 2)
+                      (note-reject "no-route" hall-id))
+                    (return))
+                   (t
+                    (note-done)
+                    (setf (sketch-cursor) 'deposit))))
+            (deposit
+             (cond ((or (zerop carrying) (zerop ccount))
+                    (setf (sketch-cursor) 'evaluate-goal)
+                    (setf verb "idle" rc (if (zerop carrying) 2 4))
+                    (return))
+                   ((null (sketch-binding '?store))
+                    (when *outstanding*
+                      (note-reject "target-invalidated" 0))
+                    (setf verb "idle" rc 2)
+                    (return))
+                   (t
+                    (setf verb "deposit" id (aref *cargo* 0))
+                    (note-request "deposit" (aref *cargo* 0))
+                    (setf rc (%deposit (aref *cargo* 0)))
+                    (when (= rc 4)
+                      (note-reject "unknown" (or (sketch-binding '?store) 0)))
+                    (return))))
+            (evaluate-goal
+             (setf (sketch-cursor)
+                   (if (> carrying 0) 'request-return 'locate-source)))
+            (t
+             (setf verb "idle" rc 2)
+             (return))))
         (if id
             (%agent-log 1 (format nil "~A ~D ~D" verb rc id))
             (%agent-log 1 (format nil "~A ~D" verb rc)))))))
