@@ -2,7 +2,7 @@
 # link a ruleset and does not link SBCL.
 CC := cc
 CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread
-INCLUDES := -Iinclude -Iplane -Iworker -Irulesets/ruleset5 -I../protocol
+INCLUDES := -Iinclude -Iagenthost -Iagentworker -Irulesets/ruleset5 -I../protocol
 MYSQL_CFLAGS := $(shell pkg-config --cflags libmariadb)
 MYSQL_LIBS := $(shell pkg-config --libs libmariadb)
 
@@ -63,17 +63,17 @@ all: build/agenthost build/libruleset5.a build/agentworker build/agent.core buil
 build:
 	mkdir -p build
 
-build/lisp_plane.o: plane/lisp_plane.c include/lisp_plane.h plane/lisp_plane_internal.h | build
-	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ plane/lisp_plane.c
+build/lisp_plane.o: agenthost/lisp_plane.c include/lisp_plane.h agenthost/lisp_plane_internal.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ agenthost/lisp_plane.c
 
-build/host.o: plane/host.c include/lisp_plane.h | build
-	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) $(DEFS) -c -o $@ plane/host.c
+build/agenthost.o: agenthost/agenthost.c include/lisp_plane.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) $(DEFS) -c -o $@ agenthost/agenthost.c
 
 build/log_line.o: log_line.c include/log_line.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ log_line.c
 
-build/agenthost: build/host.o build/lisp_plane.o build/log_line.o
-	$(CC) $(CFLAGS) -o $@ build/host.o build/lisp_plane.o build/log_line.o $(MYSQL_LIBS)
+build/agenthost: build/agenthost.o build/lisp_plane.o build/log_line.o
+	$(CC) $(CFLAGS) -o $@ build/agenthost.o build/lisp_plane.o build/log_line.o $(MYSQL_LIBS)
 
 build/ruleset5.o: rulesets/ruleset5/ruleset5.c rulesets/ruleset5/ruleset5.h rulesets/ruleset5/ruleset_contract.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ rulesets/ruleset5/ruleset5.c
@@ -81,26 +81,26 @@ build/ruleset5.o: rulesets/ruleset5/ruleset5.c rulesets/ruleset5/ruleset5.h rule
 build/libruleset5.a: build/ruleset5.o
 	ar rcs $@ build/ruleset5.o
 
-build/lisp_worker.o: worker/lisp_worker.c | build
-	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ worker/lisp_worker.c
+build/lisp_worker.o: agentworker/lisp_worker.c | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ agentworker/lisp_worker.c
 
-build/lisp_runtime.o: worker/lisp_runtime.c | build
-	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ worker/lisp_runtime.c
+build/lisp_runtime.o: agentworker/lisp_runtime.c | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ agentworker/lisp_runtime.c
 
-build/login.o: worker/login.c worker/layer.h | build
-	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ worker/login.c
+build/login.o: agentworker/login.c agentworker/layer.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/login.c
 
-build/map.o: worker/map.c worker/layer.h rulesets/ruleset5/ruleset5.h | build
-	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ worker/map.c
+build/map.o: agentworker/map.c agentworker/layer.h rulesets/ruleset5/ruleset5.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/map.c
 
-build/command.o: worker/command.c worker/layer.h rulesets/ruleset5/ruleset_contract.h | build
-	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ worker/command.c
+build/command.o: agentworker/command.c agentworker/layer.h rulesets/ruleset5/ruleset_contract.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/command.c
 
-build/log.o: worker/log.c worker/layer.h | build
-	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) -c -o $@ worker/log.c
+build/log.o: agentworker/log.c agentworker/layer.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) -c -o $@ agentworker/log.c
 
-build/script.o: worker/script.c worker/layer.h | build
-	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) -c -o $@ worker/script.c
+build/script.o: agentworker/script.c agentworker/layer.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) -c -o $@ agentworker/script.c
 
 build/sbcl-nomain.o: | build
 	@if [ ! -f "$(SBCL_OBJECT)" ]; then \
@@ -143,7 +143,7 @@ build/ruleset_test.o: fixture/ruleset_test.c rulesets/ruleset5/ruleset5.h | buil
 build/ruleset_test: build/ruleset_test.o build/libruleset5.a
 	$(CC) $(CFLAGS) -o $@ build/ruleset_test.o build/libruleset5.a
 
-build/delta_test.o: fixture/delta_test.c worker/layer.h | build
+build/delta_test.o: fixture/delta_test.c agentworker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/delta_test.c
 
 build/delta_test: build/delta_test.o build/map.o build/log_line.o build/libruleset5.a
