@@ -25,9 +25,12 @@ connection the stream contains only that one actor.
 
 ## 3. Roster mapping
 
-The worker holds a roster: actor_id → script / caste. It is filled from
-the family_actor table at family login, and updated on spawn/death
-notifications from the simulation. One script may own several actor_ids.
+The worker holds a roster: actor_id → entity body, and actor_id → script / caste.
+It is filled from the family_actor table at family login, and updated on
+spawn/death notifications from the simulation.
+
+One Lisp script may own several actor_ids. The worker hands that script
+its roster (the actor_ids it pilots, and the entity each maps to).
 The demux key is actor_id, not connection.
 
 ## 4. Halfway step
@@ -46,7 +49,19 @@ The worker matches the inbound result to the outstanding request of
 that actor_id (resume-token plus actor_id). A result for an actor_id
 the worker does not own is ignored.
 
-## 6. Capability-request agent-id
+## 6. Capability-request identity
 
-The :agent-id field in the capability-request is the actor_id.
-Do not add a second id. It is the routing key and the body key.
+:agent-id is the authenticated identity (the account or the family).
+It is not the body.
+
+In the singleton case the authenticated identity and the body coincide,
+so :agent-id happens to name the actor. In the family case they do not:
+one connection owns many bodies.
+
+The capability-request therefore carries both:
+
+- :agent-id — the authenticated account or family
+- :actor-id — the body this request is for (1:1 with an entity)
+
+Do not overload :agent-id to mean the body. The script selects the
+actor_id from the roster it was given.
