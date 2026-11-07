@@ -1,6 +1,6 @@
 # Evolution service
 
-Companion to `evolution.md`.
+Companion to `evolution.md`. Much later than Phases 1–3.
 
 ## Placement
 
