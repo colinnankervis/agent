@@ -23,7 +23,7 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$tmp/slice/agent/scripts"
-cat >"$tmp/slice/agent/host.conf" <<'EOF'
+cat >"$tmp/slice/agent/agenthost.conf" <<'EOF'
 pool 2
 think-hz 10
 worker agent deer-01

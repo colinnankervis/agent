@@ -827,7 +827,7 @@ static void reload_conf(void) {
     database[0] = '\0';
     pool_size = 2;
     think_hz = 2;
-    if (read_host_conf("host.conf") != 0) {
+    if (read_host_conf("agenthost.conf") != 0) {
         host_log("host", "reload", game_name, "failed");
         nspecs = 0;
         return;
@@ -946,7 +946,7 @@ int main(int argc, char **argv) {
     if (cwd_ok() != 0) {
         return 1;
     }
-    if (read_host_conf("host.conf") != 0) {
+    if (read_host_conf("agenthost.conf") != 0) {
         return 1;
     }
     if (!database[0] && lookup_database() != 0) {
