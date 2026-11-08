@@ -27,6 +27,7 @@ cat >"$tmp/slice/agent/agenthost.conf" <<'EOF'
 pool 2
 think-hz 10
 worker agent deer-01
+control-port 41731
 EOF
 cp lisp/scripts/harvest.lisp "$tmp/slice/agent/scripts/deer-01.lisp"
 : >/var/log/gamed/agent.slice.log || true
