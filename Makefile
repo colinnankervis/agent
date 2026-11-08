@@ -35,6 +35,21 @@ EXPORTS := \
 	-Wl,--export-dynamic-symbol=agent_log \
 	-Wl,--export-dynamic-symbol=agent_log_narrate \
 	-Wl,--export-dynamic-symbol=agent_script_path \
+	-Wl,--export-dynamic-symbol=agent_map_copy_slot \
+	-Wl,--export-dynamic-symbol=agent_view_objects_slot \
+	-Wl,--export-dynamic-symbol=agent_self_slot \
+	-Wl,--export-dynamic-symbol=agent_view_cargo_slot \
+	-Wl,--export-dynamic-symbol=agent_command_move_to_token_slot \
+	-Wl,--export-dynamic-symbol=agent_command_harvest_token_slot \
+	-Wl,--export-dynamic-symbol=agent_command_deposit_token_slot \
+	-Wl,--export-dynamic-symbol=agent_command_capability_slot \
+	-Wl,--export-dynamic-symbol=agent_echo_take_slot \
+	-Wl,--export-dynamic-symbol=agent_view_versions_slot \
+	-Wl,--export-dynamic-symbol=agent_view_clock_slot \
+	-Wl,--export-dynamic-symbol=agent_load_slot \
+	-Wl,--export-dynamic-symbol=agent_load_caste \
+	-Wl,--export-dynamic-symbol=agent_load_identity \
+	-Wl,--export-dynamic-symbol=agent_take_clear \
 	-Wl,--export-dynamic-symbol=agent_pin_self \
 	-Wl,--export-dynamic-symbol=agent_serve_loop \
 	-Wl,--export-dynamic-symbol=agent_lisp_pool_start_impl \
@@ -53,6 +68,7 @@ WORKER_OBJS := \
 	build/command.o \
 	build/log.o \
 	build/script.o \
+	build/slot.o \
 	build/lisp_plane.o \
 	build/log_line.o
 
@@ -102,6 +118,9 @@ build/log.o: agentworker/log.c agentworker/layer.h | build
 build/script.o: agentworker/script.c agentworker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) $(MYSQL_CFLAGS) -c -o $@ agentworker/script.c
 
+build/slot.o: agentworker/slot.c agentworker/layer.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/slot.c
+
 build/sbcl-nomain.o: | build
 	@if [ ! -f "$(SBCL_OBJECT)" ]; then \
 		echo "Linkable SBCL runtime not found under $(SBCL_PREFIX)."; \
@@ -146,8 +165,8 @@ build/ruleset_test: build/ruleset_test.o build/libruleset5.a
 build/delta_test.o: fixture/delta_test.c agentworker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/delta_test.c
 
-build/delta_test: build/delta_test.o build/map.o build/log_line.o build/libruleset5.a
-	$(CC) $(CFLAGS) -o $@ build/delta_test.o build/map.o build/log_line.o build/libruleset5.a
+build/delta_test: build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset5.a
+	$(CC) $(CFLAGS) -o $@ build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset5.a
 
 ring-test: build/ring_test
 	./build/ring_test

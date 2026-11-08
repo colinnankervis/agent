@@ -64,6 +64,7 @@ struct serve_ctx {
     int pool_cpu;
     int failed;
     int start_done;
+    int phase1;
     struct plane_msg hold[32];
     uint32_t hold_n;
 };
@@ -95,6 +96,7 @@ static void handle_start(struct serve_ctx *ctx, struct plane_control *control,
     struct plane_msg reply;
     memcpy(name, msg->name, sizeof name);
     name[31] = '\0';
+    agent_load_set(0, 0, name);
     layer_rc = agent_layer_on_start(msg->a, name);
     if (layer_rc < 0) {
         ctx->failed = 1;
@@ -110,6 +112,54 @@ static void handle_start(struct serve_ctx *ctx, struct plane_control *control,
     reply.a = msg->a;
     reply.status = (layer_rc == 0 && lisp_rc == 0) ? 0 : 1;
     enqueue_reply(ctx, &reply);
+}
+
+static void reply_status(struct serve_ctx *ctx, const struct plane_msg *msg, int status) {
+    struct plane_msg reply;
+    memset(&reply, 0, sizeof reply);
+    reply.id = msg->id;
+    reply.op = msg->op;
+    reply.a = msg->a;
+    reply.status = status;
+    enqueue_reply(ctx, &reply);
+}
+
+static void handle_load(struct serve_ctx *ctx, const struct plane_msg *msg) {
+    char name[32];
+    int rc;
+    int lisp_rc;
+    memcpy(name, msg->name, sizeof name);
+    name[31] = '\0';
+    ctx->phase1 = 1;
+    agent_load_set(msg->a, msg->b, name);
+    rc = agent_layer_on_load(msg->a, msg->b, name);
+    if (rc == 0) {
+        lisp_rc = 1;
+        if (agent_lisp_handle_start_impl) {
+            lisp_rc = agent_lisp_handle_start_impl();
+        }
+        if (lisp_rc == 0) {
+            agent_layer_mark_ready(msg->a);
+        } else {
+            rc = 1;
+        }
+    }
+    reply_status(ctx, msg, rc);
+}
+
+static void handle_clear(struct serve_ctx *ctx, const struct plane_msg *msg) {
+    int unload = 0;
+    int rc = agent_layer_clear_begin(msg->a, &unload);
+    if (rc == 0 && unload) {
+        agent_request_clear(msg->a);
+        if (agent_lisp_handle_start_impl) {
+            (void)agent_lisp_handle_start_impl();
+        }
+    }
+    if (rc == 0) {
+        agent_layer_clear_finish(msg->a);
+    }
+    reply_status(ctx, msg, rc == 0 ? 0 : 3);
 }
 
 static uint32_t pump_inbound(struct serve_ctx *ctx, struct plane_control *control) {
@@ -132,7 +182,17 @@ static uint32_t pump_inbound(struct serve_ctx *ctx, struct plane_control *contro
             }
             continue;
         }
-        if (!ctx->start_done) {
+        if (batch[i].op == PLANE_OP_LOAD) {
+            handle_load(ctx, &batch[i]);
+            accepted = i + 1;
+            continue;
+        }
+        if (batch[i].op == PLANE_OP_CLEAR) {
+            handle_clear(ctx, &batch[i]);
+            accepted = i + 1;
+            continue;
+        }
+        if (!ctx->start_done && !ctx->phase1) {
             break;
         }
         /* 1 means the mailbox is full. Leave the rest in the ring. */
@@ -310,11 +370,24 @@ int main(int argc, char **argv) {
     const char *cnf = arg_value(argc, argv, "--cnf");
     const char *game = arg_value(argc, argv, "--game");
     const char *database = arg_value(argc, argv, "--database");
+    const char *conn_s = arg_value(argc, argv, "--connections");
+    const char *slots_s = arg_value(argc, argv, "--slots");
+    int phase1 = 0;
     if (game && game[0]) {
         log_set_game(game);
     }
+    if (conn_s || slots_s) {
+        int conns = conn_s ? atoi(conn_s) : 1;
+        int slots = slots_s ? atoi(slots_s) : conns;
+        if (conns < 1 || conns > PLANE_POOL_MAX || slots < 1 || slots > conns) {
+            worker_note("agentworker: bad --connections or --slots\n");
+            return 2;
+        }
+        agent_layer_set_limits(conns, slots);
+        phase1 = 1;
+    }
     if (!fd_s || !core || !pool_s || !cpu_s || !pool_cpu_s) {
-        worker_note("usage: agentworker --index N --fd N --core PATH --pool N --cpu N --pool-cpu N [--cnf PATH --game NAME --database NAME]\n");
+        worker_note("usage: agentworker --index N --fd N --core PATH --pool N --cpu N --pool-cpu N [--connections N --slots N] [--cnf PATH --game NAME --database NAME]\n");
         return 2;
     }
     agent_ruleset_announce();
@@ -340,6 +413,7 @@ int main(int argc, char **argv) {
     ctx.pool_size = atoi(pool_s);
     ctx.cpu = atoi(cpu_s);
     ctx.pool_cpu = atoi(pool_cpu_s);
+    ctx.phase1 = phase1;
     int rc = agent_lisp_on_main(enter_serve, &ctx);
     plane_region_close(region);
     if (rc != 0 || ctx.failed) {

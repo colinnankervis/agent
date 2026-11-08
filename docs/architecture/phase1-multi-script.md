@@ -23,7 +23,24 @@ Default assumption: one script equates to one Lisp thread. It is possible later 
 
 ## Opcodes and status
 
-Establish opcodes for “run this script in a Lisp thread”. Each carries an explicit reply/status so the agenthost knows success or failure. The load still occurs on lisp-main via `load-off-tick` and is refused on the tick path.
+`struct plane_msg` stays 64 bytes. `PLANE_OP_START` (2) remains the legacy login-and-load. A phase-1 worker never receives it. A legacy worker never receives LOAD or CLEAR.
+
+`PLANE_OP_LOAD` is opcode 3. `a` is the slot, `b` is the caste_id, and `name` is the selector. The reply is matched by id. `a` on the reply echoes the slot. Status:
+
+| status | meaning |
+| --- | --- |
+| 0 | logged in and the file loaded; the slot is ready |
+| 1 | missing file, or the load signaled an error; the process stays up and the slot is not ready |
+| 2 | login failed or HELLO timed out; the process stays up and the slot is not ready |
+| 3 | bad slot, duplicate slot, or over the limit; the process stays up |
+
+`PLANE_OP_CLEAR` is opcode 4. `a` is the slot. `b` and `name` are unused. Status 0 means the slot was cleared, including an unload when it was ready. Status 3 is a bad slot. The process stays up either way. A configured slot that was never loaded still replies 0. An index outside `0 .. nslots-1` replies 3.
+
+Before CLEAR forgets the slot the worker writes one line, `clear slot <n> <selector> ready` or `not-ready`. An empty selector is `-`. If the slot was loaded, lisp-main funcalls `*slot-clear*` with that slot so the script drops its think-table row. The socket thread was created before the image and is not replaced. It parks and waits for the next LOAD. Echoes, the outbound queue, and the published view for that slot are dropped. Other slots are left alone.
+
+LOAD and CLEAR run on lisp-main through `load-off-tick` and the existing handle-start callable. They are not posted to the pool. If opcode 3 or 4 reaches `call-dispatch`, it returns status -1 and does not load or clear. A load on the tick path, where `*in-tick*` is bound, is refused.
+
+`PLANE_OP_THINK` stays opcode 1. `name` stays all NUL. For a phase-1 worker, `a` is the slot and `b` is the caste_id. A legacy think stays `a` = 0, `b` = 0. One think per ready slot per think-hz tick. The host does not think a slot until its LOAD status is 0 and, when `--prove-clear 0` is set, until the CLEAR and the second LOAD of slot 0 have finished. A LOAD or CLEAR reply does not respawn the process.
 
 ## Think table
 

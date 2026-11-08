@@ -78,6 +78,35 @@ int agent_log_narrate(int level, const char *text,
 /* 0 filled, 1 none. */
 int agent_script_path(char *dst, int dst_len);
 
+/* Slot forms. slot 0 is what the unsuffixed entry points use.
+   The calling thread's alien slot is set for the rest of the call. */
+int agent_map_copy_slot(int slot, uint8_t *dst, int dst_len,
+                        int32_t *width, int32_t *height,
+                        uint32_t *generation);
+int agent_view_objects_slot(int slot, struct agent_object *dst, int cap,
+                            int32_t *count, uint32_t *generation);
+int agent_self_slot(int slot, int32_t *x, int32_t *y, uint64_t *actor_id,
+                    int32_t *carrying, uint32_t *generation);
+int agent_view_cargo_slot(int slot, uint64_t *object_ids, int cap,
+                          int32_t *count, uint32_t *generation);
+int agent_command_move_to_token_slot(int slot, uint64_t object_id, const char *token);
+int agent_command_harvest_token_slot(int slot, uint64_t object_id, const char *token);
+int agent_command_deposit_token_slot(int slot, uint64_t object_id, const char *token);
+int agent_command_capability_slot(int slot, const char *text, const char *affordance,
+                                  uint64_t target, const char *token);
+int agent_echo_take_slot(int slot, char *dst, int dst_len, int *token_len,
+                         int *kind, int *code,
+                         uint64_t *world_version, uint64_t *agent_version);
+void agent_view_versions_slot(int slot, uint64_t *world_version, uint64_t *agent_version);
+void agent_view_clock_slot(int slot, uint64_t *sim_tick, uint64_t *generation);
+
+/* Set on lisp-main before a script load. Not used on the tick path. */
+int agent_load_slot(void);
+int agent_load_caste(void);
+int agent_load_identity(char *dst, int dst_len);
+/* 0 a clear is pending and *slot was filled. 1 nothing is pending. */
+int agent_take_clear(int *slot);
+
 #ifdef __cplusplus
 }
 #endif

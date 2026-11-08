@@ -12,13 +12,48 @@ void agent_ruleset_announce(void);
 void agent_block_signals(void);
 const struct agent_ruleset *agent_ruleset_for(uint32_t id);
 
+#define AGENT_SLOT_MAX 8
+
 void agent_layer_configure(const char *cnf, const char *game,
                            const char *database, const char *core);
+
+/* Called before configure. connections and slots are clamped to 1..AGENT_SLOT_MAX.
+   slots is never larger than connections. */
+void agent_layer_set_limits(int connections, int slots);
+int agent_layer_connections(void);
+int agent_layer_slots(void);
 
 /* 0 script path is ready. 1 no script, process stays up.
    -1 login failed. The caller exits the process. */
 int agent_layer_on_start(int login_type, const char *name);
+
+/* 0 HELLO completed and the script path is stored. 1 the file is missing.
+   2 login failed or HELLO timed out. 3 bad slot, duplicate, or over the limit.
+   The process stays up. The slot is not marked ready here. */
+int agent_layer_on_load(int slot, int caste, const char *selector);
+void agent_layer_mark_ready(int slot);
+
+/* Logs the clear line. 0 and *unload is 1 when the script was loaded.
+   3 the slot index is outside 0..nslots-1. */
+int agent_layer_clear_begin(int slot, int *unload);
+/* Close the connection, wait until the socket thread is parked, drop
+   that slot's echoes, commands, and view, and forget the selector. */
+void agent_layer_clear_finish(int slot);
+
 void agent_layer_shutdown(void);
+
+int agent_current_slot(void);
+void agent_alien_slot_set(int slot);
+void agent_io_slot_set(int slot);
+
+void agent_view_reset_slot(int slot);
+void agent_command_reset_slot(int slot);
+void agent_echo_reset_slot(int slot);
+
+void agent_load_set(int slot, int caste, const char *identity);
+void agent_request_clear(int slot);
+/* 0 the path is stored. 1 the file is missing. Does not open the database. */
+int agent_script_prepare(const char *selector);
 
 void agent_session_set_account(uint64_t account);
 uint64_t agent_session_account(void);
@@ -46,6 +81,7 @@ void agent_view_log_stamp(uint64_t *sim_tick, uint64_t *generation,
                           int *have_versions);
 
 void agent_command_init(void);
+void agent_command_kick(int slot);
 /* 0 queued. 3 the ring is full. */
 int agent_command_enqueue(const struct proto_action *action);
 int agent_command_fd(void);

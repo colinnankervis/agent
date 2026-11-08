@@ -40,6 +40,21 @@ static void *agent_c_entries[] = {
     (void *)agent_log,
     (void *)agent_log_narrate,
     (void *)agent_script_path,
+    (void *)agent_map_copy_slot,
+    (void *)agent_view_objects_slot,
+    (void *)agent_self_slot,
+    (void *)agent_view_cargo_slot,
+    (void *)agent_command_move_to_token_slot,
+    (void *)agent_command_harvest_token_slot,
+    (void *)agent_command_deposit_token_slot,
+    (void *)agent_command_capability_slot,
+    (void *)agent_echo_take_slot,
+    (void *)agent_view_versions_slot,
+    (void *)agent_view_clock_slot,
+    (void *)agent_load_slot,
+    (void *)agent_load_caste,
+    (void *)agent_load_identity,
+    (void *)agent_take_clear,
     (void *)agent_pin_self
 };
 __attribute__((visibility("default"), used))

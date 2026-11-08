@@ -43,41 +43,115 @@ enum {
     ST_DELTA
 };
 
-static pthread_mutex_t hello_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t hello_cv;
-static int hello_ready;
-static int hello_ok;
-static int login_failed;
+#define SENT_CAP 32u
+#define ECHO_CAP 8u
+
+struct sent_token {
+    uint16_t len;
+    uint8_t bytes[PROTO_RESUME_TOKEN_MAX];
+};
+
+struct echo_item {
+    int kind;
+    int code;
+    uint16_t len;
+    uint8_t bytes[PROTO_RESUME_TOKEN_MAX];
+    uint64_t world_version;
+    uint64_t agent_version;
+};
+
+/* One gate per pre-created socket thread. Field names are prefixed so
+   the macros below can keep the names drive() already uses. */
+struct conn_gate {
+    pthread_mutex_t hello_mu;
+    pthread_cond_t hello_cv;
+    int hello_ok;
+    int login_failed;
+    pthread_mutex_t start_mu;
+    pthread_cond_t start_cv;
+    int start_go;
+    int clearing;
+    int parked;
+    int occupied;
+    int ready;
+    int loaded;
+    int caste;
+    int thread_up;
+    pthread_t thread;
+    int fd_pub;
+    char selector[32];
+    int io_login_type;
+    char io_identity[32];
+    int io_sock;
+    int io_hello_flag;
+    int io_close_before_hello;
+    int io_login_said;
+    int64_t io_next_hb;
+    uint8_t io_rx_buf[RX_CAP];
+    size_t io_rx_len;
+    size_t io_rx_off;
+    int io_rx_state;
+    size_t io_skip_left;
+    struct proto_frame io_rx_frame;
+    struct proto_view_snapshot io_rx_snap;
+    struct agent_observed io_rx_view;
+    struct agent_observed io_rx_hold;
+    int io_hold_on;
+    const struct agent_ruleset *io_active_rules;
+    uint32_t io_act_count;
+    uint8_t io_delta_buf[sizeof(struct proto_view_delta) + PROTO_DELTA_MAX];
+    size_t io_delta_fill;
+    size_t io_delta_need;
+    pthread_mutex_t echo_mu;
+    struct sent_token sent_tok[SENT_CAP];
+    uint32_t sent_i;
+    uint32_t sent_n;
+    struct echo_item echoes[ECHO_CAP];
+    uint32_t echo_r;
+    uint32_t echo_w;
+    uint32_t echo_n;
+};
+
+static struct conn_gate gates[AGENT_SLOT_MAX];
+static int gates_inited;
+static int nconns = 1;
+static int nslots = 1;
 static int session_stop;
-static int thread_up;
-static pthread_t socket_thread;
-static pthread_mutex_t start_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t start_cv = PTHREAD_COND_INITIALIZER;
-static int start_go;
 
-static int login_type;
-static char identity[32];
-static int sock = -1;
-static int hello_flag;
-static int close_before_hello;
-static int login_said;
-static int64_t next_hb;
+static struct conn_gate *io_gate(void) {
+    int slot = agent_current_slot();
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        slot = 0;
+    }
+    return &gates[slot];
+}
 
-static uint8_t rx_buf[RX_CAP];
-static size_t rx_len;
-static size_t rx_off;
-static int rx_state;
-static size_t skip_left;
-static struct proto_frame rx_frame;
-static struct proto_view_snapshot rx_snap;
-static struct agent_observed rx_view;
-static struct agent_observed rx_hold;
-static int hold_on;
-static const struct agent_ruleset *active_rules;
-static uint32_t act_count;
-static uint8_t delta_buf[sizeof(struct proto_view_delta) + PROTO_DELTA_MAX];
-static size_t delta_fill;
-static size_t delta_need;
+#define login_type (io_gate()->io_login_type)
+#define identity (io_gate()->io_identity)
+#define sock (io_gate()->io_sock)
+#define hello_flag (io_gate()->io_hello_flag)
+#define close_before_hello (io_gate()->io_close_before_hello)
+#define login_said (io_gate()->io_login_said)
+#define next_hb (io_gate()->io_next_hb)
+#define rx_buf (io_gate()->io_rx_buf)
+#define rx_len (io_gate()->io_rx_len)
+#define rx_off (io_gate()->io_rx_off)
+#define rx_state (io_gate()->io_rx_state)
+#define skip_left (io_gate()->io_skip_left)
+#define rx_frame (io_gate()->io_rx_frame)
+#define rx_snap (io_gate()->io_rx_snap)
+#define rx_view (io_gate()->io_rx_view)
+#define rx_hold (io_gate()->io_rx_hold)
+#define hold_on (io_gate()->io_hold_on)
+#define active_rules (io_gate()->io_active_rules)
+#define act_count (io_gate()->io_act_count)
+#define delta_buf (io_gate()->io_delta_buf)
+#define delta_fill (io_gate()->io_delta_fill)
+#define delta_need (io_gate()->io_delta_need)
+
+static void publish_fd(void) {
+    __atomic_store_n(&io_gate()->fd_pub, sock, __ATOMIC_RELEASE);
+}
 
 void agent_block_signals(void) {
     sigset_t set;
@@ -92,14 +166,15 @@ static int64_t mono_ms(void) {
 }
 
 static void hello_broadcast(int ok) {
-    pthread_mutex_lock(&hello_mu);
+    struct conn_gate *g = io_gate();
+    pthread_mutex_lock(&g->hello_mu);
     if (ok) {
-        hello_ok = 1;
+        g->hello_ok = 1;
     } else {
-        login_failed = 1;
+        g->login_failed = 1;
     }
-    pthread_cond_broadcast(&hello_cv);
-    pthread_mutex_unlock(&hello_mu);
+    pthread_cond_broadcast(&g->hello_cv);
+    pthread_mutex_unlock(&g->hello_mu);
 }
 
 static int have_bytes(size_t n) {
@@ -184,37 +259,16 @@ static int send_heartbeat(void) {
     return send_all(&frame, sizeof frame);
 }
 
-#define SENT_CAP 32u
-#define ECHO_CAP 8u
-
-struct sent_token {
-    uint16_t len;
-    uint8_t bytes[PROTO_RESUME_TOKEN_MAX];
-};
-
-struct echo_item {
-    int kind;
-    int code;
-    uint16_t len;
-    uint8_t bytes[PROTO_RESUME_TOKEN_MAX];
-    uint64_t world_version;
-    uint64_t agent_version;
-};
-
-static pthread_mutex_t echo_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct sent_token sent_tok[SENT_CAP];
-static uint32_t sent_i;
-static uint32_t sent_n;
-static struct echo_item echoes[ECHO_CAP];
-static uint32_t echo_r;
-static uint32_t echo_w;
-static uint32_t echo_n;
+static struct conn_gate *echo_gate(void) {
+    return io_gate();
+}
 
 static void remember_sent(const struct proto_action *action) {
+    struct conn_gate *g = echo_gate();
     struct sent_token *slot;
     uint16_t n;
-    pthread_mutex_lock(&echo_mu);
-    slot = &sent_tok[sent_i % SENT_CAP];
+    pthread_mutex_lock(&g->echo_mu);
+    slot = &g->sent_tok[g->sent_i % SENT_CAP];
     n = action->token_len;
     if (n > PROTO_RESUME_TOKEN_MAX) {
         n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
@@ -224,33 +278,35 @@ static void remember_sent(const struct proto_action *action) {
     if (n != 0) {
         memcpy(slot->bytes, action->resume_token, n);
     }
-    sent_i++;
-    if (sent_n < SENT_CAP) {
-        sent_n++;
+    g->sent_i++;
+    if (g->sent_n < SENT_CAP) {
+        g->sent_n++;
     }
-    pthread_mutex_unlock(&echo_mu);
+    pthread_mutex_unlock(&g->echo_mu);
 }
 
 static int token_was_sent(const uint8_t *bytes, uint16_t len) {
+    struct conn_gate *g = echo_gate();
     uint32_t i;
     int found = 0;
     if (len == 0 || len > PROTO_RESUME_TOKEN_MAX) {
         return 0;
     }
-    pthread_mutex_lock(&echo_mu);
-    for (i = 0; i < sent_n; i++) {
-        uint32_t idx = (sent_i - 1u - i) % SENT_CAP;
-        if (sent_tok[idx].len == len && memcmp(sent_tok[idx].bytes, bytes, len) == 0) {
+    pthread_mutex_lock(&g->echo_mu);
+    for (i = 0; i < g->sent_n; i++) {
+        uint32_t idx = (g->sent_i - 1u - i) % SENT_CAP;
+        if (g->sent_tok[idx].len == len && memcmp(g->sent_tok[idx].bytes, bytes, len) == 0) {
             found = 1;
             break;
         }
     }
-    pthread_mutex_unlock(&echo_mu);
+    pthread_mutex_unlock(&g->echo_mu);
     return found;
 }
 
 static void push_echo(int kind, int code, const uint8_t *bytes, uint16_t len,
                        uint64_t world_version, uint64_t agent_version) {
+    struct conn_gate *g = echo_gate();
     struct echo_item *slot;
     uint16_t n = len;
     int match;
@@ -261,12 +317,12 @@ static void push_echo(int kind, int code, const uint8_t *bytes, uint16_t len,
     if (!match) {
         worker_note("resume echo mismatch\n");
     }
-    pthread_mutex_lock(&echo_mu);
-    if (echo_n == ECHO_CAP) {
-        echo_r = (echo_r + 1u) % ECHO_CAP;
-        echo_n--;
+    pthread_mutex_lock(&g->echo_mu);
+    if (g->echo_n == ECHO_CAP) {
+        g->echo_r = (g->echo_r + 1u) % ECHO_CAP;
+        g->echo_n--;
     }
-    slot = &echoes[echo_w];
+    slot = &g->echoes[g->echo_w];
     memset(slot, 0, sizeof *slot);
     slot->kind = kind;
     slot->code = code;
@@ -276,28 +332,29 @@ static void push_echo(int kind, int code, const uint8_t *bytes, uint16_t len,
     if (n != 0 && bytes != NULL) {
         memcpy(slot->bytes, bytes, n);
     }
-    echo_w = (echo_w + 1u) % ECHO_CAP;
-    echo_n++;
-    pthread_mutex_unlock(&echo_mu);
+    g->echo_w = (g->echo_w + 1u) % ECHO_CAP;
+    g->echo_n++;
+    pthread_mutex_unlock(&g->echo_mu);
 }
 
 int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code,
                     uint64_t *world_version, uint64_t *agent_version) {
+    struct conn_gate *g = echo_gate();
     struct echo_item item;
     uint16_t n;
     if (dst == NULL || dst_len < 2 || token_len == NULL || kind == NULL || code == NULL ||
         world_version == NULL || agent_version == NULL) {
         return 0;
     }
-    pthread_mutex_lock(&echo_mu);
-    if (echo_n == 0) {
-        pthread_mutex_unlock(&echo_mu);
+    pthread_mutex_lock(&g->echo_mu);
+    if (g->echo_n == 0) {
+        pthread_mutex_unlock(&g->echo_mu);
         return 0;
     }
-    item = echoes[echo_r];
-    echo_r = (echo_r + 1u) % ECHO_CAP;
-    echo_n--;
-    pthread_mutex_unlock(&echo_mu);
+    item = g->echoes[g->echo_r];
+    g->echo_r = (g->echo_r + 1u) % ECHO_CAP;
+    g->echo_n--;
+    pthread_mutex_unlock(&g->echo_mu);
     n = item.len;
     if (n > PROTO_RESUME_TOKEN_MAX) {
         n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
@@ -569,6 +626,9 @@ static int hello_name_ok(const struct proto_view_hello *hello) {
 
 static int accept_hello(const struct proto_view_hello *hello) {
     uint64_t account = hello->token.account_id;
+    if (__atomic_load_n(&io_gate()->clearing, __ATOMIC_ACQUIRE)) {
+        return -1;
+    }
     if (!key_zero(hello->token.bytes) || hello->token.reserved0 != 0 ||
         hello->token.reserved1 != 0 || hello->game_id == 0 || hello->token.expires_unix != 0) {
         return -1;
@@ -958,147 +1018,300 @@ static int recv_more(void) {
     return 0;
 }
 
-static void *socket_main(void *unused) {
-    uint8_t key[32];
-    char host[256];
-    uint16_t port = 0;
-    int flags;
-    (void)unused;
+static void reset_io(void) {
+    sock = -1;
+    publish_fd();
+    __atomic_store_n(&hello_flag, 0, __ATOMIC_RELEASE);
+    close_before_hello = 0;
+    login_said = 0;
+    next_hb = 0;
+    rx_len = 0;
+    rx_off = 0;
+    rx_state = ST_FRAME;
+    skip_left = 0;
+    hold_on = 0;
+    active_rules = NULL;
+    act_count = 0;
+    delta_fill = 0;
+    delta_need = 0;
+    memset(&rx_frame, 0, sizeof rx_frame);
+    memset(&rx_snap, 0, sizeof rx_snap);
+}
+
+static void park_gate(struct conn_gate *g) {
+    pthread_mutex_lock(&g->start_mu);
+    g->parked = 1;
+    pthread_cond_broadcast(&g->start_cv);
+    while (!g->start_go && !session_stop) {
+        pthread_cond_wait(&g->start_cv, &g->start_mu);
+    }
+    g->start_go = 0;
+    g->parked = 0;
+    pthread_mutex_unlock(&g->start_mu);
+}
+
+static void *socket_main(void *arg) {
+    int slot = (int)(intptr_t)arg;
+    struct conn_gate *g = &gates[slot];
+    agent_io_slot_set(slot);
     agent_block_signals();
     pthread_setname_np(pthread_self(), "agent-view");
-    pthread_mutex_lock(&start_mu);
-    while (!start_go && !session_stop) {
-        pthread_cond_wait(&start_cv, &start_mu);
-    }
-    pthread_mutex_unlock(&start_mu);
-    if (session_stop) {
-        return NULL;
-    }
-    memset(key, 0, sizeof key);
-    memset(host, 0, sizeof host);
-    if (read_key_file(key, host, sizeof host, &port) != 0) {
+    for (;;) {
+        uint8_t key[32];
+        char host[256];
+        uint16_t port = 0;
+        int flags;
+        int intentional;
+        park_gate(g);
+        if (session_stop) {
+            return NULL;
+        }
+        __atomic_store_n(&g->clearing, 0, __ATOMIC_RELEASE);
+        reset_io();
+        agent_command_reset_slot(slot);
+        agent_echo_reset_slot(slot);
+        agent_view_reset_slot(slot);
+        memset(key, 0, sizeof key);
+        memset(host, 0, sizeof host);
+        if (read_key_file(key, host, sizeof host, &port) != 0) {
+            explicit_bzero(key, sizeof key);
+            hello_broadcast(0);
+            continue;
+        }
+        sock = dial(host, port);
+        publish_fd();
+        if (sock < 0 || send_login(key) != 0 ||
+            __atomic_load_n(&g->clearing, __ATOMIC_ACQUIRE)) {
+            if (sock >= 0) {
+                if (!__atomic_load_n(&g->clearing, __ATOMIC_ACQUIRE)) {
+                    worker_note("login: send failed\n");
+                }
+                close(sock);
+                sock = -1;
+                publish_fd();
+            }
+            explicit_bzero(key, sizeof key);
+            hello_broadcast(0);
+            continue;
+        }
         explicit_bzero(key, sizeof key);
-        hello_broadcast(0);
-        return NULL;
-    }
-    sock = dial(host, port);
-    if (sock < 0 || send_login(key) != 0) {
+        flags = fcntl(sock, F_GETFL, 0);
+        if (flags >= 0) {
+            fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+        }
+        for (;;) {
+            struct pollfd pf[2];
+            int wait_ms = 200;
+            int64_t now;
+            int nfds = 1;
+            if (session_stop || __atomic_load_n(&g->clearing, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+            now = mono_ms();
+            if (hello_flag && next_hb > now && next_hb - now < wait_ms) {
+                wait_ms = (int)(next_hb - now);
+            }
+            if (hello_flag && next_hb <= now) {
+                wait_ms = 0;
+            }
+            pf[0].fd = sock;
+            pf[0].events = POLLIN;
+            pf[0].revents = 0;
+            if (agent_command_fd() >= 0) {
+                pf[1].fd = agent_command_fd();
+                pf[1].events = POLLIN;
+                pf[1].revents = 0;
+                nfds = 2;
+            }
+            if (poll(pf, (nfds_t)nfds, wait_ms) < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (session_stop || __atomic_load_n(&g->clearing, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+            if (hello_flag && mono_ms() >= next_hb) {
+                if (send_heartbeat() != 0) {
+                    break;
+                }
+                next_hb += HEARTBEAT_MS;
+            }
+            if (nfds == 2 && (pf[1].revents & POLLIN)) {
+                if (drain_commands() != 0) {
+                    break;
+                }
+            }
+            if (pf[0].revents & POLLIN) {
+                if (recv_more() != 0 || drive() != 0) {
+                    break;
+                }
+            } else if (pf[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                if (!hello_flag) {
+                    close_before_hello = 1;
+                }
+                break;
+            }
+        }
+        intentional = session_stop || __atomic_load_n(&g->clearing, __ATOMIC_ACQUIRE);
+        if (!__atomic_load_n(&hello_flag, __ATOMIC_ACQUIRE)) {
+            if (!intentional && !login_said) {
+                if (close_before_hello) {
+                    worker_note("login: connection closed before HELLO\n");
+                } else {
+                    worker_note("login: failed before HELLO\n");
+                }
+            }
+            hello_broadcast(0);
+        } else if (!intentional) {
+            worker_note("view: socket closed\n");
+            if (nconns <= 1) {
+                _exit(1);
+            }
+            pthread_mutex_lock(&g->start_mu);
+            g->ready = 0;
+            pthread_mutex_unlock(&g->start_mu);
+        }
         if (sock >= 0) {
-            worker_note("login: send failed\n");
             close(sock);
             sock = -1;
+            publish_fd();
         }
-        explicit_bzero(key, sizeof key);
-        hello_broadcast(0);
-        return NULL;
-    }
-    explicit_bzero(key, sizeof key);
-    flags = fcntl(sock, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(sock, F_SETFL, flags | O_NONBLOCK);
-    }
-    for (;;) {
-        struct pollfd pf[2];
-        int wait_ms = 200;
-        int64_t now;
-        int nfds = 1;
-        if (session_stop) {
-            break;
+        if (!session_stop) {
+            agent_command_reset_slot(slot);
+            agent_echo_reset_slot(slot);
+            agent_view_reset_slot(slot);
         }
-        now = mono_ms();
-        if (hello_flag && next_hb > now && next_hb - now < wait_ms) {
-            wait_ms = (int)(next_hb - now);
-        }
-        if (hello_flag && next_hb <= now) {
-            wait_ms = 0;
-        }
-        pf[0].fd = sock;
-        pf[0].events = POLLIN;
-        pf[0].revents = 0;
-        if (agent_command_fd() >= 0) {
-            pf[1].fd = agent_command_fd();
-            pf[1].events = POLLIN;
-            pf[1].revents = 0;
-            nfds = 2;
-        }
-        if (poll(pf, (nfds_t)nfds, wait_ms) < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        if (session_stop) {
-            break;
-        }
-        if (hello_flag && mono_ms() >= next_hb) {
-            if (send_heartbeat() != 0) {
-                break;
-            }
-            next_hb += HEARTBEAT_MS;
-        }
-        if (nfds == 2 && (pf[1].revents & POLLIN)) {
-            if (drain_commands() != 0) {
-                break;
-            }
-        }
-        if (pf[0].revents & POLLIN) {
-            if (recv_more() != 0 || drive() != 0) {
-                break;
-            }
-        } else if (pf[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            if (!hello_flag) {
-                close_before_hello = 1;
-            }
-            break;
-        }
-    }
-    if (!__atomic_load_n(&hello_flag, __ATOMIC_ACQUIRE)) {
-        if (!session_stop && !login_said) {
-            if (close_before_hello) {
-                worker_note("login: connection closed before HELLO\n");
-            } else {
-                worker_note("login: failed before HELLO\n");
-            }
-        }
-        hello_broadcast(0);
-    } else if (!session_stop) {
-        worker_note("view: socket closed\n");
-        _exit(1);
-    }
-    if (sock >= 0) {
-        close(sock);
-        sock = -1;
     }
     return NULL;
 }
 
-void agent_layer_configure(const char *cnf, const char *game, const char *database,
-                           const char *core) {
+static void init_gates(void) {
     pthread_condattr_t attr;
-    (void)game;
-    agent_log_configure(cnf, database);
-    agent_script_configure(cnf, database, core);
-    agent_command_init();
-    /* Both threads exist before SBCL. pthread_create after the image
-       is up is wrapped by the runtime and re-enters Lisp. */
-    agent_log_start();
-    if (!thread_up && pthread_create(&socket_thread, NULL, socket_main, NULL) == 0) {
-        thread_up = 1;
-    }
-    if (hello_ready) {
+    int i;
+    if (gates_inited) {
         return;
     }
     pthread_condattr_init(&attr);
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-    pthread_cond_init(&hello_cv, &attr);
+    for (i = 0; i < AGENT_SLOT_MAX; i++) {
+        pthread_mutex_init(&gates[i].hello_mu, NULL);
+        pthread_mutex_init(&gates[i].start_mu, NULL);
+        pthread_mutex_init(&gates[i].echo_mu, NULL);
+        pthread_cond_init(&gates[i].hello_cv, &attr);
+        pthread_cond_init(&gates[i].start_cv, &attr);
+        gates[i].fd_pub = -1;
+        gates[i].io_sock = -1;
+    }
     pthread_condattr_destroy(&attr);
-    hello_ready = 1;
+    gates_inited = 1;
+}
+
+void agent_layer_set_limits(int connections, int slots) {
+    if (connections < 1) {
+        connections = 1;
+    }
+    if (connections > AGENT_SLOT_MAX) {
+        connections = AGENT_SLOT_MAX;
+    }
+    if (slots < 1) {
+        slots = connections;
+    }
+    if (slots > AGENT_SLOT_MAX) {
+        slots = AGENT_SLOT_MAX;
+    }
+    if (slots > connections) {
+        slots = connections;
+    }
+    nconns = connections;
+    nslots = slots;
+}
+
+int agent_layer_connections(void) {
+    return nconns;
+}
+
+int agent_layer_slots(void) {
+    return nslots;
+}
+
+void agent_echo_reset_slot(int slot) {
+    struct conn_gate *g;
+    init_gates();
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        return;
+    }
+    g = &gates[slot];
+    pthread_mutex_lock(&g->echo_mu);
+    g->sent_i = 0;
+    g->sent_n = 0;
+    g->echo_r = 0;
+    g->echo_w = 0;
+    g->echo_n = 0;
+    memset(g->sent_tok, 0, sizeof g->sent_tok);
+    memset(g->echoes, 0, sizeof g->echoes);
+    pthread_mutex_unlock(&g->echo_mu);
+}
+
+int agent_echo_take_slot(int slot, char *dst, int dst_len, int *token_len,
+                         int *kind, int *code,
+                         uint64_t *world_version, uint64_t *agent_version) {
+    agent_alien_slot_set(slot);
+    return agent_echo_take(dst, dst_len, token_len, kind, code, world_version, agent_version);
+}
+
+static int wait_hello(struct conn_gate *g) {
+    struct timespec ts;
+    int ok;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += 30;
+    pthread_mutex_lock(&g->hello_mu);
+    while (!g->hello_ok && !g->login_failed) {
+        int rc = pthread_cond_timedwait(&g->hello_cv, &g->hello_mu, &ts);
+        if (rc == ETIMEDOUT) {
+            g->login_failed = 1;
+            worker_note("login: hello timed out\n");
+            break;
+        }
+    }
+    ok = g->hello_ok && !g->login_failed;
+    pthread_mutex_unlock(&g->hello_mu);
+    return ok;
+}
+
+static void wake_slot(struct conn_gate *g) {
+    pthread_mutex_lock(&g->start_mu);
+    g->start_go = 1;
+    pthread_cond_broadcast(&g->start_cv);
+    pthread_mutex_unlock(&g->start_mu);
+}
+
+void agent_layer_configure(const char *cnf, const char *game, const char *database,
+                           const char *core) {
+    int i;
+    (void)game;
+    init_gates();
+    agent_log_configure(cnf, database);
+    agent_script_configure(cnf, database, core);
+    agent_command_init();
+    /* Socket threads exist before SBCL. pthread_create after the image
+       is up is wrapped by the runtime and re-enters Lisp. */
+    agent_log_start();
+    for (i = 0; i < nconns; i++) {
+        if (gates[i].thread_up) {
+            continue;
+        }
+        if (pthread_create(&gates[i].thread, NULL, socket_main, (void *)(intptr_t)i) == 0) {
+            gates[i].thread_up = 1;
+        }
+    }
 }
 
 int agent_layer_on_start(int type, const char *name) {
-    struct timespec ts;
+    struct conn_gate *g = &gates[0];
     size_t n;
-    if (!hello_ready || !name) {
+    if (!gates_inited || !name) {
         return -1;
     }
     n = strlen(name);
@@ -1108,52 +1321,187 @@ int agent_layer_on_start(int type, const char *name) {
     if (type != PROTO_LOGIN_AGENT && type != PROTO_LOGIN_AGENT_FAMILY) {
         return -1;
     }
-    login_type = type;
-    memcpy(identity, name, n);
-    identity[n] = '\0';
-    log_set_who(identity);
-    if (!thread_up) {
+    if (!g->thread_up) {
         return -1;
     }
-    pthread_mutex_lock(&start_mu);
-    start_go = 1;
-    pthread_cond_broadcast(&start_cv);
-    pthread_mutex_unlock(&start_mu);
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    ts.tv_sec += 30;
-    pthread_mutex_lock(&hello_mu);
-    while (!hello_ok && !login_failed) {
-        int rc = pthread_cond_timedwait(&hello_cv, &hello_mu, &ts);
-        if (rc == ETIMEDOUT) {
-            login_failed = 1;
-            worker_note("login: hello timed out\n");
-            break;
-        }
-    }
-    pthread_mutex_unlock(&hello_mu);
-    if (!hello_ok || login_failed) {
+    pthread_mutex_lock(&g->hello_mu);
+    g->hello_ok = 0;
+    g->login_failed = 0;
+    pthread_mutex_unlock(&g->hello_mu);
+    pthread_mutex_lock(&g->start_mu);
+    g->io_login_type = type;
+    memcpy(g->io_identity, name, n);
+    g->io_identity[n] = '\0';
+    __atomic_store_n(&g->clearing, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g->start_mu);
+    log_set_who(g->io_identity);
+    wake_slot(g);
+    if (!wait_hello(g)) {
         agent_layer_shutdown();
         return -1;
     }
-    return agent_script_resolve(identity, agent_session_account(), login_type);
+    return agent_script_resolve(g->io_identity, agent_session_account(), g->io_login_type);
+}
+
+int agent_layer_on_load(int slot, int caste, const char *selector) {
+    struct conn_gate *g;
+    size_t n;
+    if (!gates_inited || !selector) {
+        return 3;
+    }
+    if (slot < 0 || slot >= nslots || slot >= nconns) {
+        return 3;
+    }
+    if (caste < 1) {
+        return 3;
+    }
+    n = strlen(selector);
+    if (n == 0 || n > 31) {
+        return 3;
+    }
+    g = &gates[slot];
+    if (!g->thread_up) {
+        return 3;
+    }
+    pthread_mutex_lock(&g->start_mu);
+    if (g->occupied) {
+        pthread_mutex_unlock(&g->start_mu);
+        return 3;
+    }
+    g->occupied = 1;
+    g->ready = 0;
+    g->loaded = 0;
+    g->caste = caste;
+    memcpy(g->selector, selector, n);
+    g->selector[n] = '\0';
+    g->io_login_type = PROTO_LOGIN_AGENT;
+    memcpy(g->io_identity, selector, n);
+    g->io_identity[n] = '\0';
+    __atomic_store_n(&g->clearing, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g->start_mu);
+    if (agent_script_prepare(selector) != 0) {
+        return 1;
+    }
+    pthread_mutex_lock(&g->hello_mu);
+    g->hello_ok = 0;
+    g->login_failed = 0;
+    pthread_mutex_unlock(&g->hello_mu);
+    log_set_who(g->io_identity);
+    wake_slot(g);
+    if (!wait_hello(g)) {
+        __atomic_store_n(&g->clearing, 1, __ATOMIC_RELEASE);
+        {
+            int fd = __atomic_load_n(&g->fd_pub, __ATOMIC_ACQUIRE);
+            if (fd >= 0) {
+                shutdown(fd, SHUT_RDWR);
+            }
+        }
+        return 2;
+    }
+    return 0;
+}
+
+void agent_layer_mark_ready(int slot) {
+    struct conn_gate *g;
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        return;
+    }
+    g = &gates[slot];
+    pthread_mutex_lock(&g->start_mu);
+    g->ready = 1;
+    g->loaded = 1;
+    pthread_mutex_unlock(&g->start_mu);
+}
+
+int agent_layer_clear_begin(int slot, int *unload) {
+    struct conn_gate *g;
+    char selector[32];
+    int ready;
+    int loaded;
+    if (slot < 0 || slot >= nslots) {
+        return 3;
+    }
+    g = &gates[slot];
+    pthread_mutex_lock(&g->start_mu);
+    ready = g->ready;
+    loaded = g->loaded;
+    if (g->selector[0]) {
+        memcpy(selector, g->selector, sizeof selector);
+        selector[31] = '\0';
+    } else {
+        selector[0] = '\0';
+    }
+    pthread_mutex_unlock(&g->start_mu);
+    worker_note("clear slot %d %s %s\n", slot, selector[0] ? selector : "-",
+                ready ? "ready" : "not-ready");
+    if (unload) {
+        *unload = loaded || ready;
+    }
+    return 0;
+}
+
+static void wait_parked(struct conn_gate *g) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += 5;
+    pthread_mutex_lock(&g->start_mu);
+    while (!g->parked && !session_stop) {
+        int rc = pthread_cond_timedwait(&g->start_cv, &g->start_mu, &ts);
+        if (rc == ETIMEDOUT) {
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g->start_mu);
+}
+
+void agent_layer_clear_finish(int slot) {
+    struct conn_gate *g;
+    int fd;
+    if (slot < 0 || slot >= nslots) {
+        return;
+    }
+    g = &gates[slot];
+    __atomic_store_n(&g->clearing, 1, __ATOMIC_RELEASE);
+    fd = __atomic_load_n(&g->fd_pub, __ATOMIC_ACQUIRE);
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+    }
+    agent_command_kick(slot);
+    wait_parked(g);
+    agent_echo_reset_slot(slot);
+    agent_command_reset_slot(slot);
+    agent_view_reset_slot(slot);
+    pthread_mutex_lock(&g->start_mu);
+    g->ready = 0;
+    g->loaded = 0;
+    g->occupied = 0;
+    g->caste = 0;
+    g->selector[0] = '\0';
+    g->io_identity[0] = '\0';
+    pthread_mutex_unlock(&g->start_mu);
 }
 
 void agent_layer_shutdown(void) {
-    uint64_t one = 1;
+    int i;
     session_stop = 1;
-    pthread_mutex_lock(&start_mu);
-    pthread_cond_broadcast(&start_cv);
-    pthread_mutex_unlock(&start_mu);
-    if (agent_command_fd() >= 0) {
-        ssize_t wr = write(agent_command_fd(), &one, sizeof one);
-        (void)wr;
+    if (gates_inited) {
+        for (i = 0; i < AGENT_SLOT_MAX; i++) {
+            int fd;
+            pthread_mutex_lock(&gates[i].start_mu);
+            pthread_cond_broadcast(&gates[i].start_cv);
+            pthread_mutex_unlock(&gates[i].start_mu);
+            fd = __atomic_load_n(&gates[i].fd_pub, __ATOMIC_ACQUIRE);
+            if (fd >= 0) {
+                shutdown(fd, SHUT_RDWR);
+            }
+            agent_command_kick(i);
+        }
     }
-    if (sock >= 0) {
-        shutdown(sock, SHUT_RDWR);
-    }
-    if (thread_up) {
-        pthread_join(socket_thread, NULL);
-        thread_up = 0;
+    for (i = 0; i < nconns && i < AGENT_SLOT_MAX; i++) {
+        if (gates[i].thread_up) {
+            pthread_join(gates[i].thread, NULL);
+            gates[i].thread_up = 0;
+        }
     }
     agent_log_stop();
 }

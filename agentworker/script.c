@@ -396,6 +396,64 @@ int agent_script_resolve(const char *identity, uint64_t account, int login_type)
     return rc;
 }
 
+static int load_slot;
+static int load_caste;
+static char load_identity[32];
+static int clear_pending;
+static int clear_slot_id;
+
+void agent_load_set(int slot, int caste, const char *identity) {
+    load_slot = slot;
+    load_caste = caste;
+    snprintf(load_identity, sizeof load_identity, "%s", identity ? identity : "");
+}
+
+int agent_load_slot(void) {
+    return load_slot;
+}
+
+int agent_load_caste(void) {
+    return load_caste;
+}
+
+int agent_load_identity(char *dst, int dst_len) {
+    size_t n;
+    if (!dst || dst_len < 2) {
+        return 1;
+    }
+    n = strlen(load_identity);
+    if ((int)n >= dst_len) {
+        return 1;
+    }
+    memcpy(dst, load_identity, n + 1);
+    return load_identity[0] ? 0 : 1;
+}
+
+void agent_request_clear(int slot) {
+    clear_pending = 1;
+    clear_slot_id = slot;
+}
+
+int agent_take_clear(int *slot) {
+    if (!clear_pending) {
+        return 1;
+    }
+    clear_pending = 0;
+    if (slot) {
+        *slot = clear_slot_id;
+    }
+    return 0;
+}
+
+int agent_script_prepare(const char *selector) {
+    script_path[0] = '\0';
+    if (find_script(selector) != 0) {
+        worker_note("script: %s.lisp was not found\n", selector ? selector : "");
+        return 1;
+    }
+    return 0;
+}
+
 int agent_script_path(char *dst, int dst_len) {
     size_t n;
     if (!dst || dst_len < 2 || !script_path[0]) {

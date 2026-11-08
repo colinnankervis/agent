@@ -35,6 +35,16 @@ struct hlog_slot {
     char outcome[33];
 };
 
+struct slot_spec {
+    int slot;
+    int caste_id;
+    char selector[32];
+    uint64_t op_id;
+    int op;
+    int ready;
+    int answered;
+};
+
 struct worker_spec {
     char name[32];
     int kind;
@@ -43,6 +53,19 @@ struct worker_spec {
     int expect_exit;
     int backoff_ms;
     int64_t next_spawn_ms;
+    int phase1;
+    int threads;
+    int connections;
+    int nslots;
+    int boot;
+    struct slot_spec slots[PLANE_POOL_MAX];
+};
+
+struct limit_spec {
+    char name[32];
+    int threads;
+    int connections;
+    int used;
 };
 
 static char game_name[64];
@@ -57,6 +80,9 @@ static int pool_size = 2;
 static int think_hz = 2;
 static struct worker_spec specs[PLANE_WORKERS_MAX];
 static int nspecs;
+static struct limit_spec limits[PLANE_WORKERS_MAX];
+static int nlimits;
+static int prove_clear = -1;
 static struct plane *plane;
 static int signal_fd = -1;
 static int shutting_down;
@@ -448,10 +474,12 @@ static int read_host_conf(const char *path) {
         return -1;
     }
     nspecs = 0;
+    nlimits = 0;
     while (fgets(line, sizeof line, fp)) {
         char *hash;
-        char *tok[4];
+        char *tok[40];
         int nt = 0;
+        int overflow = 0;
         char *p;
         lineno++;
         hash = strchr(line, '#');
@@ -459,11 +487,15 @@ static int read_host_conf(const char *path) {
             *hash = '\0';
         }
         p = line;
-        while (*p && nt < 4) {
+        while (*p) {
             while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
                 p++;
             }
             if (!*p) {
+                break;
+            }
+            if (nt >= 40) {
+                overflow = 1;
                 break;
             }
             tok[nt++] = p;
@@ -473,6 +505,11 @@ static int read_host_conf(const char *path) {
             if (*p) {
                 *p++ = '\0';
             }
+        }
+        if (overflow) {
+            note("bad line in %s:%d\n", path, lineno);
+            fclose(fp);
+            return -1;
         }
         if (nt == 0) {
             continue;
@@ -547,9 +584,169 @@ static int read_host_conf(const char *path) {
             nspecs++;
             continue;
         }
+        if (strcmp(tok[0], "worker") == 0) {
+            int groups;
+            int g;
+            int i;
+            if (nt < 6 || ((nt - 2) % 4) != 0) {
+                note("bad worker in %s:%d\n", path, lineno);
+                fclose(fp);
+                return -1;
+            }
+            groups = (nt - 2) / 4;
+            if (groups < 1 || groups > PLANE_POOL_MAX || !name_ok(tok[1]) ||
+                strcmp(tok[1], "agent") == 0 || strcmp(tok[1], "family") == 0) {
+                note("bad worker in %s:%d\n", path, lineno);
+                fclose(fp);
+                return -1;
+            }
+            if (nspecs >= PLANE_WORKERS_MAX) {
+                note("too many workers in %s\n", path);
+                fclose(fp);
+                return -1;
+            }
+            for (i = 0; i < nspecs; i++) {
+                if (strcmp(specs[i].name, tok[1]) == 0) {
+                    note("repeated worker %s in %s\n", tok[1], path);
+                    fclose(fp);
+                    return -1;
+                }
+            }
+            memset(&specs[nspecs], 0, sizeof specs[nspecs]);
+            copy_str(specs[nspecs].name, sizeof specs[nspecs].name, tok[1]);
+            specs[nspecs].phase1 = 1;
+            specs[nspecs].nslots = groups;
+            specs[nspecs].backoff_ms = 1000;
+            for (g = 0; g < groups; g++) {
+                int caste = 0;
+                int base = 2 + 4 * g;
+                char *end = NULL;
+                long slot_n;
+                if (strncmp(tok[base], "slot", 4) != 0 || !isdigit((unsigned char)tok[base][4])) {
+                    note("bad worker in %s:%d\n", path, lineno);
+                    fclose(fp);
+                    return -1;
+                }
+                errno = 0;
+                slot_n = strtol(tok[base] + 4, &end, 10);
+                if (errno != 0 || !end || *end != '\0' || slot_n != g) {
+                    note("bad worker in %s:%d\n", path, lineno);
+                    fclose(fp);
+                    return -1;
+                }
+                if (strcmp(tok[base + 1], "caste_id") != 0) {
+                    note("bad worker in %s:%d\n", path, lineno);
+                    fclose(fp);
+                    return -1;
+                }
+                errno = 0;
+                caste = 0;
+                {
+                    long caste_n = strtol(tok[base + 2], &end, 10);
+                    if (errno != 0 || !end || *end != '\0' || caste_n < 1 || caste_n > 2147483647L) {
+                        note("bad worker in %s:%d\n", path, lineno);
+                        fclose(fp);
+                        return -1;
+                    }
+                    caste = (int)caste_n;
+                }
+                if (!name_ok(tok[base + 3])) {
+                    note("bad worker in %s:%d\n", path, lineno);
+                    fclose(fp);
+                    return -1;
+                }
+                specs[nspecs].slots[g].slot = g;
+                specs[nspecs].slots[g].caste_id = caste;
+                copy_str(specs[nspecs].slots[g].selector, sizeof specs[nspecs].slots[g].selector,
+                         tok[base + 3]);
+            }
+            nspecs++;
+            continue;
+        }
+        if (strcmp(tok[0], "limits") == 0 && nt == 6) {
+            int threads = 0;
+            int connections = 0;
+            int i;
+            if (!name_ok(tok[1]) || strcmp(tok[2], "threads") != 0 ||
+                strcmp(tok[4], "connections") != 0 || parse_i(tok[3], &threads) != 0 ||
+                parse_i(tok[5], &connections) != 0 || threads < 1 || threads > PLANE_POOL_MAX ||
+                connections < 1 || connections > PLANE_POOL_MAX) {
+                note("bad limits in %s:%d\n", path, lineno);
+                fclose(fp);
+                return -1;
+            }
+            for (i = 0; i < nlimits; i++) {
+                if (strcmp(limits[i].name, tok[1]) == 0) {
+                    note("repeated limits %s in %s\n", tok[1], path);
+                    fclose(fp);
+                    return -1;
+                }
+            }
+            if (nlimits >= PLANE_WORKERS_MAX) {
+                note("too many limits in %s\n", path);
+                fclose(fp);
+                return -1;
+            }
+            memset(&limits[nlimits], 0, sizeof limits[nlimits]);
+            copy_str(limits[nlimits].name, sizeof limits[nlimits].name, tok[1]);
+            limits[nlimits].threads = threads;
+            limits[nlimits].connections = connections;
+            nlimits++;
+            continue;
+        }
         note("unknown key in %s:%d\n", path, lineno);
         fclose(fp);
         return -1;
+    }
+    {
+        int i;
+        int j;
+        for (i = 0; i < nspecs; i++) {
+            int found = 0;
+            if (!specs[i].phase1) {
+                for (j = 0; j < nlimits; j++) {
+                    if (strcmp(limits[j].name, specs[i].name) == 0) {
+                        note("limits on legacy worker %s in %s\n", specs[i].name, path);
+                        fclose(fp);
+                        return -1;
+                    }
+                }
+                continue;
+            }
+            for (j = 0; j < nlimits; j++) {
+                if (strcmp(limits[j].name, specs[i].name) != 0) {
+                    continue;
+                }
+                if (limits[j].used) {
+                    note("repeated limits %s in %s\n", limits[j].name, path);
+                    fclose(fp);
+                    return -1;
+                }
+                if (specs[i].nslots < 1 || specs[i].nslots > limits[j].threads ||
+                    specs[i].nslots > limits[j].connections) {
+                    note("bad limits in %s\n", path);
+                    fclose(fp);
+                    return -1;
+                }
+                specs[i].threads = limits[j].threads;
+                specs[i].connections = limits[j].connections;
+                limits[j].used = 1;
+                found = 1;
+                break;
+            }
+            if (!found) {
+                note("missing limits for %s in %s\n", specs[i].name, path);
+                fclose(fp);
+                return -1;
+            }
+        }
+        for (j = 0; j < nlimits; j++) {
+            if (!limits[j].used) {
+                note("limits without worker %s in %s\n", limits[j].name, path);
+                fclose(fp);
+                return -1;
+            }
+        }
     }
     fclose(fp);
     return 0;
@@ -598,7 +795,7 @@ static void resolve_bin(char *dst, size_t n, int from_flag, const char *env_key,
 }
 
 static void usage(void) {
-    note("usage: agenthost --game NAME --cnf PATH --core PATH --worker PATH --game-root PATH\n");
+    note("usage: agenthost --game NAME --cnf PATH --core PATH --worker PATH --game-root PATH [--prove-clear N]\n");
 }
 
 static void parse_args(int argc, char **argv) {
@@ -617,6 +814,13 @@ static void parse_args(int argc, char **argv) {
             opt_worker = 1;
         } else if (strcmp(argv[i], "--game-root") == 0 && i + 1 < argc) {
             copy_str(game_root, sizeof game_root, argv[++i]);
+        } else if (strcmp(argv[i], "--prove-clear") == 0 && i + 1 < argc) {
+            int n = 0;
+            if (parse_i(argv[++i], &n) != 0) {
+                usage();
+                exit(2);
+            }
+            prove_clear = n;
         } else {
             usage();
             exit(2);
@@ -688,26 +892,136 @@ static void send_start(int index) {
     }
 }
 
+static int send_slot_op(int index, int si, int op) {
+    struct plane_msg msg;
+    struct slot_spec *sl = &specs[index].slots[si];
+    uint32_t accepted = 0;
+    int rc;
+    memset(&msg, 0, sizeof msg);
+    msg.id = next_id++;
+    msg.op = op;
+    msg.a = sl->slot;
+    if (op == PLANE_OP_LOAD) {
+        msg.b = sl->caste_id;
+        copy_str(msg.name, sizeof msg.name, sl->selector);
+    }
+    rc = plane_try_send(plane, index, &msg, 1, &accepted);
+    if (rc == 0 && accepted == 1) {
+        sl->op_id = msg.id;
+        sl->op = op;
+        return 0;
+    }
+    return -1;
+}
+
+static int loads_settled(int index) {
+    int s;
+    for (s = 0; s < specs[index].nslots; s++) {
+        if (specs[index].slots[s].op_id != 0 || !specs[index].slots[s].answered) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void advance_phase1(int index) {
+    struct worker_spec *w = &specs[index];
+    int s;
+    if (w->boot == 0) {
+        int pending = 0;
+        for (s = 0; s < w->nslots; s++) {
+            if (w->slots[s].answered || w->slots[s].op_id != 0) {
+                continue;
+            }
+            if (send_slot_op(index, s, PLANE_OP_LOAD) != 0) {
+                pending = 1;
+            }
+        }
+        if (!pending) {
+            w->boot = 1;
+        }
+        return;
+    }
+    if (w->boot == 1) {
+        if (!loads_settled(index)) {
+            return;
+        }
+        if (prove_clear == 0 && w->nslots > 0 && w->slots[0].slot == 0 && w->slots[0].ready) {
+            w->boot = 2;
+        } else {
+            w->boot = 6;
+            return;
+        }
+    }
+    if (w->boot == 2) {
+        if (send_slot_op(index, 0, PLANE_OP_CLEAR) != 0) {
+            return;
+        }
+        w->slots[0].ready = 0;
+        w->boot = 3;
+        return;
+    }
+    if (w->boot == 3) {
+        if (w->slots[0].op_id != 0) {
+            return;
+        }
+        w->slots[0].answered = 0;
+        w->boot = 4;
+    }
+    if (w->boot == 4) {
+        if (send_slot_op(index, 0, PLANE_OP_LOAD) != 0) {
+            return;
+        }
+        w->boot = 5;
+        return;
+    }
+    if (w->boot == 5) {
+        if (w->slots[0].op_id != 0) {
+            return;
+        }
+        w->boot = 6;
+    }
+}
+
+static void send_one_think(int index, int32_t slot, int32_t caste) {
+    struct plane_msg msg;
+    uint32_t accepted = 0;
+    memset(&msg, 0, sizeof msg);
+    msg.id = next_id++;
+    msg.op = PLANE_OP_THINK;
+    msg.a = slot;
+    msg.b = caste;
+    if (!think_name_empty(&msg)) {
+        note("THINK slot name is not empty\n");
+        exit(1);
+    }
+    plane_try_send(plane, index, &msg, 1, &accepted);
+}
+
 static void send_thinks(void) {
     int i;
     for (i = 0; i < nspecs; i++) {
-        struct plane_msg msg;
-        uint32_t accepted = 0;
         uint32_t state = 0;
-        if (!specs[i].start_sent) {
-            continue;
-        }
+        int s;
         if (plane_worker_state(plane, i, &state) != 0 || state != PLANE_STATE_READY) {
             continue;
         }
-        memset(&msg, 0, sizeof msg);
-        msg.id = next_id++;
-        msg.op = PLANE_OP_THINK;
-        if (!think_name_empty(&msg)) {
-            note("THINK slot name is not empty\n");
-            exit(1);
+        if (specs[i].phase1) {
+            if (specs[i].boot != 6) {
+                continue;
+            }
+            for (s = 0; s < specs[i].nslots; s++) {
+                if (!specs[i].slots[s].ready) {
+                    continue;
+                }
+                send_one_think(i, specs[i].slots[s].slot, specs[i].slots[s].caste_id);
+            }
+            continue;
         }
-        plane_try_send(plane, i, &msg, 1, &accepted);
+        if (!specs[i].start_sent) {
+            continue;
+        }
+        send_one_think(i, 0, 0);
     }
 }
 
@@ -721,6 +1035,7 @@ static void drain_replies(void) {
             continue;
         }
         for (n = 0; n < got; n++) {
+            int s;
             if (specs[i].start_id != 0 && msgs[n].id == specs[i].start_id) {
                 if (msgs[n].status == 0) {
                     specs[i].backoff_ms = 1000;
@@ -730,6 +1045,28 @@ static void drain_replies(void) {
                     host_log("worker", "fail", specs[i].name, outcome);
                 }
                 specs[i].start_id = 0;
+            }
+            for (s = 0; s < specs[i].nslots; s++) {
+                struct slot_spec *sl = &specs[i].slots[s];
+                char outcome[16];
+                if (sl->op_id == 0 || msgs[n].id != sl->op_id) {
+                    continue;
+                }
+                if (sl->op == PLANE_OP_LOAD) {
+                    sl->ready = msgs[n].status == 0;
+                    if (msgs[n].status != 0) {
+                        snprintf(outcome, sizeof outcome, "%d", msgs[n].status);
+                        host_log("worker", "fail", sl->selector, outcome);
+                    }
+                } else if (sl->op == PLANE_OP_CLEAR) {
+                    sl->ready = 0;
+                    if (msgs[n].status != 0) {
+                        snprintf(outcome, sizeof outcome, "%d", msgs[n].status);
+                        host_log("worker", "fail", sl->selector, outcome);
+                    }
+                }
+                sl->op_id = 0;
+                sl->answered = 1;
             }
         }
     }
@@ -748,7 +1085,21 @@ static void spawn_one(int index) {
     host_log("worker", "spawn", specs[index].name, "ok");
     specs[index].start_sent = 0;
     specs[index].start_id = 0;
-    if (plane_spawn(plane, index, pool_size, ingress, pool_cpu) != 0) {
+    specs[index].boot = 0;
+    {
+        int s;
+        for (s = 0; s < specs[index].nslots; s++) {
+            specs[index].slots[s].op_id = 0;
+            specs[index].slots[s].op = 0;
+            specs[index].slots[s].ready = 0;
+            specs[index].slots[s].answered = 0;
+        }
+    }
+    if (plane_spawn(plane, index,
+                    specs[index].phase1 ? specs[index].threads : pool_size,
+                    ingress, pool_cpu,
+                    specs[index].phase1 ? specs[index].connections : 0,
+                    specs[index].phase1 ? specs[index].nslots : 0) != 0) {
         const char *err = plane_last_error();
         host_log("worker", "fail", specs[index].name, (err && err[0]) ? err : "failed");
         specs[index].next_spawn_ms = mono_ms() + specs[index].backoff_ms;
@@ -902,9 +1253,13 @@ static void control_loop(void) {
         for (i = 0; i < nspecs; i++) {
             uint32_t state = 0;
             pid_t pid = plane_worker_pid(plane, i);
-            if (pid > 0 && !specs[i].start_sent &&
-                plane_worker_state(plane, i, &state) == 0 && state == PLANE_STATE_READY) {
-                send_start(i);
+            if (pid > 0 && plane_worker_state(plane, i, &state) == 0 &&
+                state == PLANE_STATE_READY) {
+                if (specs[i].phase1) {
+                    advance_phase1(i);
+                } else if (!specs[i].start_sent) {
+                    send_start(i);
+                }
             }
             if (pid <= 0 && specs[i].next_spawn_ms <= now && !specs[i].expect_exit) {
                 spawn_one(i);
