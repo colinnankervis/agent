@@ -12,11 +12,39 @@
 
 #define CMD_CAP 32
 
-static pthread_mutex_t send_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct agent_outbound queue[CMD_CAP];
-static uint32_t q_head;
-static uint32_t q_count;
-static int cmd_fd = -1;
+struct cmd_slot {
+    pthread_mutex_t mu;
+    struct agent_outbound items[CMD_CAP];
+    uint32_t head;
+    uint32_t count;
+};
+
+static struct cmd_slot cmds[AGENT_SLOT_MAX];
+static pthread_once_t cmds_once = PTHREAD_ONCE_INIT;
+static int cmd_fd[AGENT_SLOT_MAX];
+static int cmd_ready;
+
+static void init_cmds(void) {
+    int i;
+    for (i = 0; i < AGENT_SLOT_MAX; i++) {
+        pthread_mutex_init(&cmds[i].mu, NULL);
+        cmd_fd[i] = -1;
+    }
+}
+
+static struct cmd_slot *cmd_now(void) {
+    int slot = agent_current_slot();
+    pthread_once(&cmds_once, init_cmds);
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        slot = 0;
+    }
+    return &cmds[slot];
+}
+
+#define send_mu (cmd_now()->mu)
+#define queue (cmd_now()->items)
+#define q_head (cmd_now()->head)
+#define q_count (cmd_now()->count)
 
 static int enqueue_outbound(const struct agent_outbound *item) {
     uint64_t one = 1;
@@ -31,8 +59,8 @@ static int enqueue_outbound(const struct agent_outbound *item) {
     queue[(q_head + q_count) % CMD_CAP] = *item;
     q_count++;
     pthread_mutex_unlock(&send_mu);
-    if (cmd_fd >= 0) {
-        ssize_t wr = write(cmd_fd, &one, sizeof one);
+    if (agent_command_fd() >= 0) {
+        ssize_t wr = write(agent_command_fd(), &one, sizeof one);
         if (wr < 0 && errno != EAGAIN) {
             return 0;
         }
@@ -41,14 +69,62 @@ static int enqueue_outbound(const struct agent_outbound *item) {
 }
 
 void agent_command_init(void) {
-    if (cmd_fd >= 0) {
+    int i;
+    int n;
+    pthread_once(&cmds_once, init_cmds);
+    if (cmd_ready) {
         return;
     }
-    cmd_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    n = agent_layer_connections();
+    if (n < 1) {
+        n = 1;
+    }
+    if (n > AGENT_SLOT_MAX) {
+        n = AGENT_SLOT_MAX;
+    }
+    for (i = 0; i < n; i++) {
+        if (cmd_fd[i] < 0) {
+            cmd_fd[i] = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        }
+    }
+    cmd_ready = 1;
 }
 
 int agent_command_fd(void) {
-    return cmd_fd;
+    int slot = agent_current_slot();
+    pthread_once(&cmds_once, init_cmds);
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        slot = 0;
+    }
+    return cmd_fd[slot];
+}
+
+void agent_command_kick(int slot) {
+    uint64_t one = 1;
+    int fd;
+    pthread_once(&cmds_once, init_cmds);
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        return;
+    }
+    fd = cmd_fd[slot];
+    if (fd >= 0) {
+        ssize_t wr = write(fd, &one, sizeof one);
+        (void)wr;
+    }
+}
+
+void agent_command_reset_slot(int slot) {
+    struct cmd_slot *cmd;
+    pthread_once(&cmds_once, init_cmds);
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        return;
+    }
+    cmd = &cmds[slot];
+    pthread_mutex_lock(&cmd->mu);
+    cmd->head = 0;
+    cmd->count = 0;
+    memset(cmd->items, 0, sizeof cmd->items);
+    pthread_mutex_unlock(&cmd->mu);
 }
 
 int agent_command_enqueue(const struct proto_action *action) {
@@ -313,4 +389,25 @@ int agent_command_capability(const char *text, const char *affordance,
         return 3;
     }
     return rc == 0 ? 0 : bad;
+}
+
+int agent_command_move_to_token_slot(int slot, uint64_t object_id, const char *token) {
+    agent_alien_slot_set(slot);
+    return agent_command_move_to_token(object_id, token);
+}
+
+int agent_command_harvest_token_slot(int slot, uint64_t object_id, const char *token) {
+    agent_alien_slot_set(slot);
+    return agent_command_harvest_token(object_id, token);
+}
+
+int agent_command_deposit_token_slot(int slot, uint64_t object_id, const char *token) {
+    agent_alien_slot_set(slot);
+    return agent_command_deposit_token(object_id, token);
+}
+
+int agent_command_capability_slot(int slot, const char *text, const char *affordance,
+                                  uint64_t target, const char *token) {
+    agent_alien_slot_set(slot);
+    return agent_command_capability(text, affordance, target, token);
 }

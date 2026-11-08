@@ -1,10 +1,12 @@
 ;;;; Application image for one agentworker process.
 ;;;;
 ;;;; Lisp stays in this process. lisp-main is ingress: it starts the
-;;;; capped pool and moves POD messages between the ring and the mailbox.
-;;;; Pool threads call C (the view aliens, agent_pin_self).
-;;;; START is not a pool task. lisp-main calls
-;;;; agent_lisp_handle_start_impl, which loads one script.
+;;;; capped pool and moves a POD THINK onto the mailbox for that slot.
+;;;; Pool thread i reads only mailbox i. Pool threads call C (the view
+;;;; aliens, agent_pin_self).
+;;;; START, LOAD, and CLEAR are not pool tasks. lisp-main calls
+;;;; agent_lisp_handle_start_impl, which loads one script or runs
+;;;; *slot-clear*. Opcodes 3 and 4 are refused if they reach the pool.
 ;;;; C does not call an arbitrary Lisp function. The supervisor never
 ;;;; links this image; it exchanges rings with the worker process.
 ;;;;
@@ -30,8 +32,11 @@
 
 (defconstant +pool-max+ 8
   "Keep this equal to PLANE_POOL_MAX. One image does not get a large pool.")
-(defconstant +mailbox-cap+ 1024)
-(defconstant +mailbox-mask+ (1- +mailbox-cap+))
+(defconstant +slot-mail-cap+ 64
+  "Tasks for one slot. The reply ring stays larger.")
+(defconstant +slot-mail-mask+ (1- +slot-mail-cap+))
+(defconstant +reply-cap+ 1024)
+(defconstant +reply-mask+ (1- +reply-cap+))
 
 (defvar *task-lock* nil)
 (defvar *task-cv* nil)
@@ -39,12 +44,11 @@
 (defvar *reply-space* nil)
 (defvar *compile-gate* nil)
 (defvar *gc-lock* nil)
-(defvar *task-cells* nil)
 (defvar *reply-cells* nil)
-(defvar *task-head* 0)
-(defvar *task-tail* 0)
 (defvar *reply-head* 0)
 (defvar *reply-tail* 0)
+(defvar *mails* nil)
+(defvar *pool-n* 0)
 (defvar *stop* nil)
 (defvar *threads* nil)
 (defvar *workers-ready* 0)
@@ -55,6 +59,9 @@
 (defvar *gc-count* 0)
 (defvar *bytes-base* nil)
 (defvar *agent-think* nil)
+(defvar *think-slot* 0)
+(defvar *think-caste* 0)
+(defvar *slot-clear* nil)
 
 (defstruct (agent-cell (:constructor make-agent-cell))
   (id 0 :type (unsigned-byte 64))
@@ -63,6 +70,14 @@
   (b 0 :type fixnum)
   (status 0 :type fixnum)
   (result 0 :type fixnum))
+
+;; One mailbox per pool thread. Thread i reads only mailbox i.
+(defstruct (agent-mail (:constructor make-agent-mail))
+  lock
+  cv
+  cells
+  (head 0 :type fixnum)
+  (tail 0 :type fixnum))
 
 ;; atomic-incf accepts structure slots, not specials. Word-sized so the
 ;; workers can bump the counters without taking the mailbox lock.
@@ -103,12 +118,20 @@
           *reply-space* (sb-thread:make-waitqueue :name "agent-reply-space")
           *compile-gate* (sb-thread:make-mutex :name "agent-compile")
           *gc-lock* (sb-thread:make-mutex :name "agent-gc")))
-  (unless *task-cells*
-    (setf *task-cells* (make-array +mailbox-cap+)
-          *reply-cells* (make-array +mailbox-cap+))
-    (dotimes (i +mailbox-cap+)
-      (setf (svref *task-cells* i) (make-agent-cell)
-            (svref *reply-cells* i) (make-agent-cell)))))
+  (unless *reply-cells*
+    (setf *reply-cells* (make-array +reply-cap+))
+    (dotimes (i +reply-cap+)
+      (setf (svref *reply-cells* i) (make-agent-cell))))
+  (unless *mails*
+    (setf *mails* (make-array +pool-max+))
+    (dotimes (i +pool-max+)
+      (let ((mail (make-agent-mail
+                   :lock (sb-thread:make-mutex :name (format nil "agent-mail-~D" i))
+                   :cv (sb-thread:make-waitqueue :name (format nil "agent-mail-~D" i))
+                   :cells (make-array +slot-mail-cap+))))
+        (dotimes (k +slot-mail-cap+)
+          (setf (svref (agent-mail-cells mail) k) (make-agent-cell)))
+        (setf (svref *mails* i) mail)))))
 
 (defun clamp-pool (n)
   (min +pool-max+ (max 1 (if (numberp n) (floor n) 1))))
@@ -133,42 +156,50 @@ so two images compile independently and two callers in one image do not."
     (load path)))
 
 (defun mailbox-post (id op a b)
+  ;; Slot a is the mailbox index. Out of range drops the task so the
+  ;; ring advances. A full mailbox returns 1 and the ring keeps it.
   (ensure-runtime)
-  (sb-thread:with-mutex (*task-lock*)
-    (when *stop*
-      (return-from mailbox-post -1))
-    (when (>= (- *task-tail* *task-head*) +mailbox-cap+)
-      (sb-ext:atomic-incf (agent-counters-mailbox-full *counters*))
-      (return-from mailbox-post 1))
-    (let ((cell (svref *task-cells* (logand *task-tail* +mailbox-mask+))))
-      (setf (agent-cell-id cell) id
-            (agent-cell-op cell) op
-            (agent-cell-a cell) a
-            (agent-cell-b cell) b)
-      (incf *task-tail*))
-    (sb-thread:condition-broadcast *task-cv*))
+  (let ((slot a))
+    (unless (and (>= slot 0) (< slot *pool-n*))
+      (return-from mailbox-post 0))
+    (let ((mail (svref *mails* slot)))
+      (sb-thread:with-mutex ((agent-mail-lock mail))
+        (when *stop*
+          (return-from mailbox-post -1))
+        (when (>= (- (agent-mail-tail mail) (agent-mail-head mail)) +slot-mail-cap+)
+          (sb-ext:atomic-incf (agent-counters-mailbox-full *counters*))
+          (return-from mailbox-post 1))
+        (let ((cell (svref (agent-mail-cells mail)
+                           (logand (agent-mail-tail mail) +slot-mail-mask+))))
+          (setf (agent-cell-id cell) id
+                (agent-cell-op cell) op
+                (agent-cell-a cell) a
+                (agent-cell-b cell) b)
+          (incf (agent-mail-tail mail)))
+        (sb-thread:condition-broadcast (agent-mail-cv mail)))))
   0)
 
-(defun take-task ()
-  (sb-thread:with-mutex (*task-lock*)
+(defun take-task (mail)
+  (sb-thread:with-mutex ((agent-mail-lock mail))
     (loop
-      (when (> *task-tail* *task-head*)
-        (let* ((cell (svref *task-cells* (logand *task-head* +mailbox-mask+)))
+      (when (> (agent-mail-tail mail) (agent-mail-head mail))
+        (let* ((cell (svref (agent-mail-cells mail)
+                            (logand (agent-mail-head mail) +slot-mail-mask+)))
                (id (agent-cell-id cell))
                (op (agent-cell-op cell))
                (a (agent-cell-a cell))
                (b (agent-cell-b cell)))
-          (incf *task-head*)
+          (incf (agent-mail-head mail))
           (return (values id op a b t))))
       (when *stop*
         (return (values 0 0 0 0 nil)))
-      (sb-thread:condition-wait *task-cv* *task-lock*))))
+      (sb-thread:condition-wait (agent-mail-cv mail) (agent-mail-lock mail)))))
 
 (defun push-reply (id status result)
   (sb-thread:with-mutex (*reply-lock*)
     (loop
-      (when (< (- *reply-tail* *reply-head*) +mailbox-cap+)
-        (let ((cell (svref *reply-cells* (logand *reply-tail* +mailbox-mask+))))
+      (when (< (- *reply-tail* *reply-head*) +reply-cap+)
+        (let ((cell (svref *reply-cells* (logand *reply-tail* +reply-mask+))))
           (setf (agent-cell-id cell) id
                 (agent-cell-status cell) status
                 (agent-cell-result cell) result)
@@ -181,7 +212,7 @@ so two images compile independently and two callers in one image do not."
 (defun poll-reply ()
   (sb-thread:with-mutex (*reply-lock*)
     (if (> *reply-tail* *reply-head*)
-        (let* ((cell (svref *reply-cells* (logand *reply-head* +mailbox-mask+)))
+        (let* ((cell (svref *reply-cells* (logand *reply-head* +reply-mask+)))
                (id (agent-cell-id cell))
                (status (agent-cell-status cell))
                (result (agent-cell-result cell)))
@@ -233,20 +264,28 @@ so two images compile independently and two callers in one image do not."
   (dst (* char))
   (dst-len sb-alien:int))
 
+(sb-alien:define-alien-routine ("agent_take_clear" %take-clear) sb-alien:int
+  (slot (* sb-alien:int)))
+
 ;; initialize_lisp returns only after it unregisters the calling
 ;; pthread. C enters this once and stays inside it for the ingress
 ;; loop, so later alien calls run on a live Lisp thread.
 (sb-alien:define-alien-routine ("agent_serve_loop" %serve-loop) sb-alien:void)
 
 (defun call-dispatch (op a b)
-  ;; THINK is opcode 1. The script registers *agent-think*.
-  (declare (fixnum op a b)
-           (ignore a b))
+  ;; THINK is opcode 1. The script registers a zero-argument *agent-think*.
+  ;; LOAD (3) and CLEAR (4) stay on lisp-main. If one reaches the pool,
+  ;; refuse it and do not load or clear.
+  (declare (fixnum op a b))
   (cond ((= op 1)
-         (let ((fn *agent-think*))
+         (let ((*think-slot* a)
+               (*think-caste* b)
+               (fn *agent-think*))
            (when fn
              (funcall fn)))
          (values 0 0))
+        ((or (= op 3) (= op 4))
+         (values 0 -1))
         (t (values 0 -1))))
 
 (defun fit-i32 (value status)
@@ -287,10 +326,11 @@ so two images compile independently and two callers in one image do not."
         (setf result 0 status -1)))
     (values result status)))
 
-(defun worker-loop (cpu)
+(defun worker-loop (ordinal cpu)
   (when (>= cpu 0)
     (%pin-self cpu))
-  (let ((arena (make-tick-arena)))
+  (let ((arena (make-tick-arena))
+        (mail (svref *mails* ordinal)))
     (when arena
       (sb-ext:atomic-incf (agent-counters-arenas *counters*))
       ;; First touch charges the thread-local arena buffer. Do it before
@@ -307,7 +347,7 @@ so two images compile independently and two callers in one image do not."
       (sb-thread:condition-broadcast *task-cv*))
     (unwind-protect
          (loop
-           (multiple-value-bind (id op a b ok) (take-task)
+           (multiple-value-bind (id op a b ok) (take-task mail)
              (unless ok
                (return))
              (multiple-value-bind (result status) (run-task arena op a b)
@@ -323,11 +363,14 @@ so two images compile independently and two callers in one image do not."
   (ensure-runtime)
   (let ((n (clamp-pool pool-size)))
     (setf *stop* nil
-          *task-head* 0
-          *task-tail* 0
+          *pool-n* n
           *reply-head* 0
-          *reply-tail* 0
-          (agent-counters-tasks *counters*) 0
+          *reply-tail* 0)
+    (dotimes (i +pool-max+)
+      (let ((mail (svref *mails* i)))
+        (setf (agent-mail-head mail) 0
+              (agent-mail-tail mail) 0)))
+    (setf (agent-counters-tasks *counters*) 0
           (agent-counters-mailbox-full *counters*) 0
           (agent-counters-arenas *counters*) 0
           *workers-ready* 0
@@ -350,7 +393,7 @@ so two images compile independently and two callers in one image do not."
       (let ((cpu (if (minusp cpu-base) -1 (+ cpu-base i)))
             (ordinal i))
         (push (sb-thread:make-thread
-               (lambda () (worker-loop cpu))
+               (lambda () (worker-loop ordinal cpu))
                :name (format nil "agent-pool-~D" ordinal))
               *threads*)))
     (sb-thread:with-mutex (*task-lock*)
@@ -365,6 +408,11 @@ so two images compile independently and two callers in one image do not."
   (setf *stop* t)
   (sb-thread:with-mutex (*task-lock*)
     (sb-thread:condition-broadcast *task-cv*))
+  (when *mails*
+    (dotimes (i +pool-max+)
+      (let ((mail (svref *mails* i)))
+        (sb-thread:with-mutex ((agent-mail-lock mail))
+          (sb-thread:condition-broadcast (agent-mail-cv mail))))))
   (sb-thread:with-mutex (*reply-lock*)
     (sb-thread:condition-broadcast *reply-space*))
   (dolist (thread *threads*)
@@ -418,14 +466,25 @@ so two images compile independently and two callers in one image do not."
 
 (sb-alien:define-alien-callable agent-lisp-handle-start-impl sb-alien:int
     ()
+  ;; A pending clear reuses this callable. Lisp unloads that slot and
+  ;; does not load. *in-tick* is unbound on lisp-main, so load-off-tick
+  ;; is allowed on the load path and refused on the tick path.
   (handler-case
-      (sb-alien:with-alien ((buf (array char 4096)))
-        (setf (sb-alien:deref buf 0) 0)
-        (let ((rc (%script-path (sb-alien:cast buf (* char)) 4096)))
-          (cond ((/= rc 0) 1)
-                (t
-                 (load-off-tick (copy-seq (sb-alien:cast buf sb-alien:c-string)))
-                 0))))
+      (sb-alien:with-alien ((slot sb-alien:int)
+                            (buf (array char 4096)))
+        (setf slot -1)
+        (cond ((zerop (%take-clear (sb-alien:addr slot)))
+               (let ((fn *slot-clear*))
+                 (when fn
+                   (funcall fn slot)))
+               0)
+              (t
+               (setf (sb-alien:deref buf 0) 0)
+               (let ((rc (%script-path (sb-alien:cast buf (* char)) 4096)))
+                 (cond ((/= rc 0) 1)
+                       (t
+                        (load-off-tick (copy-seq (sb-alien:cast buf sb-alien:c-string)))
+                        0))))))
     (error (condition)
       (format *error-output* "[lisp worker] script load failed: ~A~%" condition)
       (finish-output *error-output*)

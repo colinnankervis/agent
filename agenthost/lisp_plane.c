@@ -746,7 +746,8 @@ void plane_set_worker_args(struct plane *plane, const char *cnf, const char *gam
     }
 }
 
-int plane_spawn(struct plane *plane, int index, int pool_size, int cpu, int pool_cpu) {
+int plane_spawn(struct plane *plane, int index, int pool_size, int cpu, int pool_cpu,
+                int connections, int slots) {
     if (!plane || plane->reaped || index < 0 || index >= PLANE_WORKERS_MAX) {
         set_err("plane_spawn index is out of range");
         return -1;
@@ -779,11 +780,14 @@ int plane_spawn(struct plane *plane, int index, int pool_size, int cpu, int pool
     slot->region = region;
 
     char index_s[16], pool_s[16], cpu_s[16], pool_cpu_s[16], fd_s[16];
+    char conn_s[16], slots_s[16];
     snprintf(index_s, sizeof index_s, "%d", index);
     snprintf(pool_s, sizeof pool_s, "%d", pool_size);
     snprintf(cpu_s, sizeof cpu_s, "%d", cpu);
     snprintf(pool_cpu_s, sizeof pool_cpu_s, "%d", pool_cpu);
     snprintf(fd_s, sizeof fd_s, "%d", PLANE_FD);
+    snprintf(conn_s, sizeof conn_s, "%d", connections);
+    snprintf(slots_s, sizeof slots_s, "%d", slots);
 
     char cwd[PATH_MAX];
     if (!getcwd(cwd, sizeof cwd)) {
@@ -793,7 +797,7 @@ int plane_spawn(struct plane *plane, int index, int pool_size, int cpu, int pool
         return -1;
     }
 
-    char *argv[24];
+    char *argv[32];
     int argc = 0;
     argv[argc++] = plane->worker_path;
     argv[argc++] = "--index";
@@ -808,6 +812,14 @@ int plane_spawn(struct plane *plane, int index, int pool_size, int cpu, int pool
     argv[argc++] = cpu_s;
     argv[argc++] = "--pool-cpu";
     argv[argc++] = pool_cpu_s;
+    if (connections > 0) {
+        argv[argc++] = "--connections";
+        argv[argc++] = conn_s;
+    }
+    if (slots > 0) {
+        argv[argc++] = "--slots";
+        argv[argc++] = slots_s;
+    }
     if (plane->cnf_path[0]) {
         argv[argc++] = "--cnf";
         argv[argc++] = plane->cnf_path;

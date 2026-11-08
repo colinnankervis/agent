@@ -50,8 +50,10 @@ extern "C" {
 #define PLANE_POOL_MAX 8
 #define PLANE_RING_CAP 1024
 
-#define PLANE_OP_THINK 1 /* a, b, name unused */
+#define PLANE_OP_THINK 1 /* a = slot, b = caste_id; name empty. Legacy a and b are 0. */
 #define PLANE_OP_START 2 /* a = login type 2 or 3; name = identity */
+#define PLANE_OP_LOAD 3  /* a = slot, b = caste_id, name = selector */
+#define PLANE_OP_CLEAR 4 /* a = slot; b and name unused */
 
 #define PLANE_STATE_INIT 0u
 #define PLANE_STATE_READY 1u
@@ -60,8 +62,8 @@ extern "C" {
 
 /* 64-byte slot so adjacent messages do not share a cache line.
    name is a NUL-terminated identity of at most 31 bytes. It is not
-   a path and it is not a script body. START is the only opcode that
-   fills it. THINK leaves it empty. */
+   a path and it is not a script body. START and LOAD fill it.
+   THINK and CLEAR leave it empty. */
 struct plane_msg {
     uint64_t id;
     int32_t op;
@@ -101,7 +103,11 @@ void plane_set_worker_args(struct plane *plane, const char *cnf, const char *gam
 
 /* One memfd and one posix_spawn. Blocks until READY or 30 seconds.
    index is the slot. A dead slot may be reused. */
-int plane_spawn(struct plane *plane, int index, int pool_size, int cpu, int pool_cpu);
+/* connections and slots are 0 on the legacy path, which omits those flags.
+   A positive connections value is passed as --connections. A positive
+   slots value is passed as --slots. */
+int plane_spawn(struct plane *plane, int index, int pool_size, int cpu, int pool_cpu,
+                int connections, int slots);
 
 pid_t plane_worker_pid(const struct plane *plane, int index);
 

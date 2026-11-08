@@ -43,6 +43,8 @@ struct log_slot {
     uint64_t world_version;
     uint64_t agent_version;
     int have_versions;
+    long long agent_id;
+    int known;
 };
 
 struct drop_mark {
@@ -120,11 +122,30 @@ int agent_log_narrate(int level, const char *text,
     uint32_t kind = 0;
     int have_kind = 0;
     int have_versions = 0;
+    long long stamped_id = 0;
+    int stamped_known = 0;
     (void)level;
     seek = target_object(text, &object_id);
     agent_view_log_stamp(&tick, &generation, object_id, seek, &kind, &have_kind,
                          &world, &agent, &have_versions);
+    pthread_mutex_lock(&log_mu);
+    if (agent_current_slot() == 0 && log_agent_known) {
+        stamped_id = log_agent_id;
+        stamped_known = 1;
+    }
+    pthread_mutex_unlock(&log_mu);
+    if (!stamped_known) {
+        /* HELLO account_id is PROTO_AGENT_ACTOR_BASE + agent.id.
+           The account is not a row in agent, and the foreign key rejects it. */
+        uint64_t account = agent_session_account();
+        if (account >= PROTO_AGENT_ACTOR_BASE && account < PROTO_PLAYER_OBJECT_BASE) {
+            stamped_id = (long long)(account - PROTO_AGENT_ACTOR_BASE);
+            stamped_known = stamped_id > 0;
+        }
+    }
     memset(&slot, 0, sizeof slot);
+    slot.agent_id = stamped_id;
+    slot.known = stamped_known;
     slot.sim_tick = tick;
     slot.generation = generation;
     slot.world_version = world;
@@ -158,8 +179,8 @@ int agent_log_narrate(int level, const char *text,
             struct drop_mark *mark = &drop_q[(drop_head + drop_count) % LOG_CAP];
             mark->sim_tick = tick;
             mark->generation = generation;
-            mark->agent_id = log_agent_id;
-            mark->known = log_agent_known;
+            mark->agent_id = stamped_id;
+            mark->known = stamped_known;
             drop_count++;
             pthread_cond_signal(&log_cv);
         }
@@ -573,8 +594,8 @@ static void *logger_main(void *unused) {
             mode = 2;
         } else if (log_count > 0) {
             slot = log_q[log_head];
-            agent_id = log_agent_id;
-            known = log_agent_known;
+            agent_id = slot.agent_id;
+            known = slot.known;
             mode = 1;
         }
         pthread_mutex_unlock(&log_mu);

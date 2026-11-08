@@ -17,15 +17,47 @@ _Static_assert(offsetof(struct agent_object, actor_id) == 24, "actor_id at 24");
 
 static const struct agent_ruleset *offer[1];
 
-static pthread_mutex_t map_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t account_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct agent_observed published;
-static uint8_t grid[4096];
-static int32_t grid_w;
-static int32_t grid_h;
-static uint64_t published_gen;
-static int have_view;
-static uint64_t session_account;
+struct view_slot {
+    pthread_mutex_t mu;
+    pthread_mutex_t acc_mu;
+    struct agent_observed pub;
+    uint8_t cells[4096];
+    int32_t w;
+    int32_t h;
+    uint64_t gen;
+    int have;
+    uint64_t account;
+};
+
+static struct view_slot views[AGENT_SLOT_MAX];
+static pthread_once_t views_once = PTHREAD_ONCE_INIT;
+
+static void init_views(void) {
+    int i;
+    for (i = 0; i < AGENT_SLOT_MAX; i++) {
+        pthread_mutex_init(&views[i].mu, NULL);
+        pthread_mutex_init(&views[i].acc_mu, NULL);
+    }
+}
+
+static struct view_slot *view_now(void) {
+    int slot = agent_current_slot();
+    pthread_once(&views_once, init_views);
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        slot = 0;
+    }
+    return &views[slot];
+}
+
+#define map_mu (view_now()->mu)
+#define account_mu (view_now()->acc_mu)
+#define published (view_now()->pub)
+#define grid (view_now()->cells)
+#define grid_w (view_now()->w)
+#define grid_h (view_now()->h)
+#define published_gen (view_now()->gen)
+#define have_view (view_now()->have)
+#define session_account (view_now()->account)
 
 void agent_ruleset_announce(void) {
     const struct agent_ruleset *rules = agent_ruleset5_export();
@@ -736,4 +768,59 @@ int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *
         return 1;
     }
     return 0;
+}
+
+void agent_view_reset_slot(int slot) {
+    struct view_slot *view;
+    pthread_once(&views_once, init_views);
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        return;
+    }
+    view = &views[slot];
+    pthread_mutex_lock(&view->mu);
+    memset(&view->pub, 0, sizeof view->pub);
+    memset(view->cells, 0, sizeof view->cells);
+    view->w = 0;
+    view->h = 0;
+    view->gen = 0;
+    view->have = 0;
+    pthread_mutex_unlock(&view->mu);
+    pthread_mutex_lock(&view->acc_mu);
+    view->account = 0;
+    pthread_mutex_unlock(&view->acc_mu);
+}
+
+int agent_map_copy_slot(int slot, uint8_t *dst, int dst_len,
+                        int32_t *width, int32_t *height,
+                        uint32_t *generation) {
+    agent_alien_slot_set(slot);
+    return agent_map_copy(dst, dst_len, width, height, generation);
+}
+
+int agent_view_objects_slot(int slot, struct agent_object *dst, int cap,
+                            int32_t *count, uint32_t *generation) {
+    agent_alien_slot_set(slot);
+    return agent_view_objects(dst, cap, count, generation);
+}
+
+int agent_self_slot(int slot, int32_t *x, int32_t *y, uint64_t *actor_id,
+                    int32_t *carrying, uint32_t *generation) {
+    agent_alien_slot_set(slot);
+    return agent_self(x, y, actor_id, carrying, generation);
+}
+
+int agent_view_cargo_slot(int slot, uint64_t *object_ids, int cap,
+                          int32_t *count, uint32_t *generation) {
+    agent_alien_slot_set(slot);
+    return agent_view_cargo(object_ids, cap, count, generation);
+}
+
+void agent_view_versions_slot(int slot, uint64_t *world_version, uint64_t *agent_version) {
+    agent_alien_slot_set(slot);
+    agent_view_versions(world_version, agent_version);
+}
+
+void agent_view_clock_slot(int slot, uint64_t *sim_tick, uint64_t *generation) {
+    agent_alien_slot_set(slot);
+    agent_view_clock(sim_tick, generation);
 }

@@ -30,6 +30,10 @@ static const uint8_t TEST_KEY[32] = {
     1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
     17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
 };
+static const uint8_t TEST_KEY2[32] = {
+    33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+    49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
+};
 
 static int ax = 1;
 static int ay = 1;
@@ -39,7 +43,47 @@ static int drop_deer;
 static int have_cargo;
 static int deer_present = 1;
 static int delta_mode;
+static int two_mode;
 static FILE *trace;
+
+/* Per connection. The file-scope names above stay the ones send_view
+   and handle_capability already read. Do not macro them: a macro named
+   generation would rewrite hdr.generation. */
+struct scene {
+    int ax;
+    int ay;
+    uint64_t generation;
+    uint64_t sim_tick;
+    int have_cargo;
+    int deer_present;
+};
+
+static void scene_reset(struct scene *s) {
+    s->ax = 1;
+    s->ay = 1;
+    s->generation = 1;
+    s->sim_tick = 1;
+    s->have_cargo = 0;
+    s->deer_present = 1;
+}
+
+static void scene_load(const struct scene *s) {
+    ax = s->ax;
+    ay = s->ay;
+    generation = s->generation;
+    sim_tick = s->sim_tick;
+    have_cargo = s->have_cargo;
+    deer_present = s->deer_present;
+}
+
+static void scene_save(struct scene *s) {
+    s->ax = ax;
+    s->ay = ay;
+    s->generation = generation;
+    s->sim_tick = sim_tick;
+    s->have_cargo = have_cargo;
+    s->deer_present = deer_present;
+}
 
 static int send_all(int fd, const void *buf, size_t n) {
     const uint8_t *p = buf;
@@ -642,6 +686,214 @@ static int handle_capability(int fd, const uint8_t *text, uint32_t n, uint64_t a
     return -1;
 }
 
+struct peer {
+    int fd;
+    uint64_t account;
+    int key_id;
+    int done;
+    struct scene scene;
+};
+
+static int accept_agent(int lfd, struct peer *peer) {
+    struct proto_frame frame;
+    struct proto_login_key body;
+    int fd;
+    int key_id = 0;
+    uint64_t account = 0;
+    fd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
+    if (fd < 0) {
+        perror("accept");
+        return -1;
+    }
+    memset(&frame, 0, sizeof frame);
+    memset(&body, 0, sizeof body);
+    if (read_full(fd, &frame, sizeof frame) != 0 || read_full(fd, &body, sizeof body) != 0) {
+        fprintf(stderr, "fixture: short login\n");
+        close(fd);
+        return -1;
+    }
+    if (frame.magic != PROTO_LOGIN_MAGIC || frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+        frame.type != PROTO_LOGIN_AGENT || frame.nbytes != sizeof body || frame.reserved != 0) {
+        fprintf(stderr, "fixture: bad login type %u nbytes %u\n", frame.type, frame.nbytes);
+        close(fd);
+        return -1;
+    }
+    if (memcmp(body.key, TEST_KEY, sizeof TEST_KEY) == 0) {
+        key_id = 1;
+        account = PROTO_AGENT_ACTOR_BASE + 1ull;
+    } else if (memcmp(body.key, TEST_KEY2, sizeof TEST_KEY2) == 0) {
+        key_id = 2;
+        account = PROTO_AGENT_ACTOR_BASE + 2ull;
+    } else {
+        fprintf(stderr, "fixture: unknown key\n");
+        close(fd);
+        return -1;
+    }
+    if (send_hello(fd, account) != 0) {
+        close(fd);
+        return -1;
+    }
+    fprintf(trace, "login 2\n");
+    fflush(trace);
+    peer->fd = fd;
+    peer->account = account;
+    peer->key_id = key_id;
+    peer->done = 0;
+    scene_reset(&peer->scene);
+    return 0;
+}
+
+static int wait_closed(int fd, int timeout_ms) {
+    int64_t deadline = mono_ms() + timeout_ms;
+    while (mono_ms() < deadline) {
+        struct pollfd pfd;
+        char buf[64];
+        int left = (int)(deadline - mono_ms());
+        int pr;
+        ssize_t n;
+        if (left < 0) {
+            left = 0;
+        }
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        pr = poll(&pfd, 1, left);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (pr == 0) {
+            continue;
+        }
+        n = recv(fd, buf, sizeof buf, 0);
+        if (n == 0) {
+            return 0;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return 0;
+        }
+    }
+    fprintf(stderr, "fixture: slot 0 did not drop\n");
+    return -1;
+}
+
+/* Two logins, then the first key drops and is replaced, then both harvest. */
+static int run_two(int lfd) {
+    struct peer peers[2];
+    int key1 = -1;
+    int i;
+    char line[16];
+    int finished = 0;
+    memset(peers, 0, sizeof peers);
+    if (accept_agent(lfd, &peers[0]) != 0 || accept_agent(lfd, &peers[1]) != 0) {
+        return 1;
+    }
+    if (peers[0].key_id == peers[1].key_id) {
+        fprintf(stderr, "fixture: both logins used one key\n");
+        return 1;
+    }
+    key1 = peers[0].key_id == 1 ? 0 : 1;
+    if (wait_closed(peers[key1].fd, 30000) != 0) {
+        return 1;
+    }
+    close(peers[key1].fd);
+    if (accept_agent(lfd, &peers[key1]) != 0) {
+        return 1;
+    }
+    if (peers[key1].key_id != 1) {
+        fprintf(stderr, "fixture: replacement was not the first key\n");
+        return 1;
+    }
+    fprintf(trace, "hello\n");
+    fflush(trace);
+    printf("hello\n");
+    fflush(stdout);
+    if (!fgets(line, sizeof line, stdin) || strncmp(line, "go", 2) != 0) {
+        fprintf(stderr, "fixture: expected go\n");
+        return 1;
+    }
+    for (i = 0; i < 2; i++) {
+        scene_load(&peers[i].scene);
+        if (send_view(peers[i].fd, peers[i].account, 1) != 0 ||
+            send_enter_echo(peers[i].fd, peers[i].account) != 0) {
+            return 1;
+        }
+        scene_save(&peers[i].scene);
+    }
+    while (finished < 2) {
+        struct pollfd pfds[2];
+        int pr;
+        for (i = 0; i < 2; i++) {
+            pfds[i].fd = peers[i].fd;
+            pfds[i].events = POLLIN;
+            pfds[i].revents = 0;
+        }
+        pr = poll(pfds, 2, 60000);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("poll");
+            return 1;
+        }
+        if (pr == 0) {
+            fprintf(stderr, "fixture: harvest timed out\n");
+            return 1;
+        }
+        for (i = 0; i < 2; i++) {
+            struct proto_frame frame;
+            int rc = 0;
+            if ((pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                continue;
+            }
+            memset(&frame, 0, sizeof frame);
+            if (read_full(peers[i].fd, &frame, sizeof frame) != 0) {
+                fprintf(stderr, "fixture: peer %d closed early\n", i);
+                return 1;
+            }
+            if (frame.magic != PROTO_VIEW_MAGIC || frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+                frame.reserved != 0) {
+                fprintf(stderr, "fixture: bad frame\n");
+                return 1;
+            }
+            if (frame.type == PROTO_VIEW_HEARTBEAT && frame.nbytes == 0) {
+                continue;
+            }
+            if (frame.type != PROTO_VIEW_CAPABILITY || frame.nbytes == 0 ||
+                frame.nbytes > PROTO_CAPABILITY_MAX) {
+                fprintf(stderr, "fixture: unexpected type %u\n", frame.type);
+                return 1;
+            }
+            {
+                uint8_t body[PROTO_CAPABILITY_MAX];
+                if (read_full(peers[i].fd, body, frame.nbytes) != 0) {
+                    return 1;
+                }
+                if (peers[i].done) {
+                    continue;
+                }
+                scene_load(&peers[i].scene);
+                rc = handle_capability(peers[i].fd, body, frame.nbytes, peers[i].account);
+                scene_save(&peers[i].scene);
+            }
+            if (rc < 0) {
+                return 1;
+            }
+            if (rc > 0) {
+                peers[i].done = 1;
+                finished++;
+            }
+        }
+    }
+    fclose(trace);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int lfd;
     int fd;
@@ -655,8 +907,10 @@ int main(int argc, char **argv) {
         drop_deer = 1;
     } else if (argc == 3 && strcmp(argv[2], "--delta") == 0) {
         delta_mode = 1;
+    } else if (argc == 3 && strcmp(argv[2], "--two") == 0) {
+        two_mode = 1;
     } else if (argc != 2) {
-        fprintf(stderr, "usage: view_fixture TRACE [--drop-deer|--delta]\n");
+        fprintf(stderr, "usage: view_fixture TRACE [--drop-deer|--delta|--two]\n");
         return 2;
     }
     trace = fopen(argv[1], "w");
@@ -674,13 +928,18 @@ int main(int argc, char **argv) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
     if (bind(lfd, (struct sockaddr *)&addr, sizeof addr) != 0 ||
-        listen(lfd, 1) != 0 ||
+        listen(lfd, two_mode ? 2 : 1) != 0 ||
         getsockname(lfd, (struct sockaddr *)&addr, &len) != 0) {
         perror("listen");
         return 1;
     }
     printf("port %u\n", (unsigned)ntohs(addr.sin_port));
     fflush(stdout);
+    if (two_mode) {
+        int rc = run_two(lfd);
+        close(lfd);
+        return rc;
+    }
     fd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
     if (fd < 0) {
         perror("accept");
