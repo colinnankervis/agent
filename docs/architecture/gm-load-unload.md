@@ -1,6 +1,19 @@
-# GM load / unload (post-Phase 1)
+# GM load / unload / slots (post-Phase 1)
 
-Manual GM commands to load or unload a singleton Lisp script in a slot. Available after Phase 1’s `PLANE_OP_LOAD` and `PLANE_OP_CLEAR` exist. No family demux, no spawn frames, and no message service are required.
+Manual GM commands to inspect, load, or unload a singleton Lisp script in a slot. Available after Phase 1’s `PLANE_OP_LOAD` and `PLANE_OP_CLEAR` exist. No family demux, no spawn frames, and no message service are required.
+
+## Slots report
+
+```
+slots <worker>
+```
+
+Example: `slots worker1`
+
+- Agenthost queries the named worker and returns one line per slot: slot number, selector (script name), `caste_id`, and ready/not-ready.
+- Empty or never-loaded slots are shown as empty.
+- Status/reply is plain text the client can print.
+- No opcodes beyond a simple query (or reuse of an existing admin reply path). The worker process is not modified.
 
 ## Unload
 
@@ -30,9 +43,9 @@ Example: `load worker1 0 testagent1 1`
 
 ## Path
 
-Both commands are GM-only and travel the normal client command path (or a small admin channel). They do not require the message service.
+All three commands are GM-only and travel the normal client command path (or a small admin channel). They do not require the message service.
 
-Repos involved: client (command entry), protocol (admin command shape), communication (routing to agenthost), agent (agenthost sends LOAD/CLEAR). Simulation is not involved; the only world effect is the existing LEAVE on connection drop.
+Repos involved: client (command entry), protocol (admin command shape), communication (routing to agenthost), agent (agenthost sends the query, LOAD, or CLEAR). Simulation is not involved; the only world effect is the existing LEAVE on connection drop.
 
 ## Out of scope
 
