@@ -1,6 +1,7 @@
 #!/bin/bash
 # Two scripts in one worker. Each has its own key and TCP connection.
-# Slot 0 is cleared and loaded again before either script is told to go.
+# The worker starts with empty slots. GM load installs both scripts,
+# then unloads slot 0 and loads it again before either script is told to go.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -25,8 +26,9 @@ mkdir -p "$tmp/slice/agent/scripts"
 cat >"$tmp/slice/agent/agenthost.conf" <<'EOF'
 pool 1
 think-hz 10
-worker worker1 slot0 caste_id 1 harvester-01 slot1 caste_id 2 harvester-02
-limits worker1 threads 2 connections 2
+workers 1
+slots 2
+control-port 41733
 EOF
 cp lisp/scripts/harvest.lisp "$tmp/slice/agent/scripts/harvester-01.lisp"
 cp lisp/scripts/harvest.lisp "$tmp/slice/agent/scripts/harvester-02.lisp"
@@ -64,12 +66,79 @@ fi
         --cnf "$root/config/etc-gamed/agent.cnf" \
         --core "$root/build/agent.core" \
         --worker "$root/build/agentworker" \
-        --game-root "$tmp" \
-        --prove-clear 0
+        --game-root "$tmp"
 ) >/var/log/gamed/agent.slice-two.log 2>&1 &
 host_pid=$!
 
-if ! read -r -t 45 hello_line <&"${FIX[0]}"; then
+python3 - 127.0.0.1 41733 <<'PY'
+import socket, struct, sys, time
+
+host = sys.argv[1]
+port = int(sys.argv[2])
+deadline = time.time() + 60
+magic = struct.unpack("<I", b"VEW1")[0]
+
+def gm(op, slot, caste, worker, selector):
+    last = "no reply"
+    frame = struct.pack("<IHHII", magic, 1, 13, 76, 0)
+    body = struct.pack(
+        "<HHiBBH32s32s",
+        op,
+        slot,
+        caste,
+        len(worker),
+        len(selector),
+        0,
+        worker.encode(),
+        selector.encode(),
+    )
+    while time.time() < deadline:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(remaining)
+            sock.connect((host, port))
+            sock.sendall(frame + body)
+            buf = b""
+            while len(buf) < 536:
+                chunk = sock.recv(536 - len(buf))
+                if not chunk:
+                    break
+                buf += chunk
+            sock.close()
+        except (FileNotFoundError, ConnectionRefusedError, socket.timeout, OSError) as exc:
+            last = str(exc)
+            time.sleep(0.2)
+            continue
+        if len(buf) < 24:
+            last = "short reply"
+            time.sleep(0.2)
+            continue
+        status = struct.unpack_from("<H", buf, 18)[0]
+        text_len = struct.unpack_from("<H", buf, 20)[0]
+        if text_len > 512:
+            text_len = 512
+        text = buf[24:24 + text_len].decode("utf-8", "replace")
+        if status == 4 and "busy" in text:
+            last = text
+            time.sleep(0.2)
+            continue
+        if status != 0:
+            sys.stderr.write("slice-two gm: status %s %s\n" % (status, text))
+            sys.exit(1)
+        return
+    sys.stderr.write("slice-two gm: gave up (%s)\n" % last)
+    sys.exit(1)
+
+gm(3, 0, 1, "worker1", "harvester-01")
+gm(3, 1, 2, "worker1", "harvester-02")
+gm(2, 0, 0, "worker1", "")
+gm(3, 0, 1, "worker1", "harvester-01")
+PY
+
+if ! read -r -t 15 hello_line <&"${FIX[0]}"; then
     echo "slice-two: no hello" >&2
     echo "--- agent log ---" >&2
     cat /var/log/gamed/agent.slice-two.log >&2 || true

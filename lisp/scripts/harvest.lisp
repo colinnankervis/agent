@@ -523,12 +523,18 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                       (note-reject "target-invalidated" 0))
                     (setf verb "idle" rc 2)
                     (return))
+                   ((> (chebyshev sx sy hall-x hall-y) 1)
+                    ;; No return: this think must issue the walk. The next
+                    ;; think does not run until the view generation changes.
+                    (setf (sketch-cursor) 'request-return))
                    (t
                     (setf verb "deposit" id (aref *cargo* 0))
                     (note-request "deposit" (aref *cargo* 0))
                     (setf rc (send-capability *outstanding* self-actor))
                     (when (= rc 4)
-                      (note-reject "unknown" (or (sketch-binding '?store) 0)))
+                      (note-reject "unknown" (or (sketch-binding '?store) 0))
+                      (incf (getf *sketch* :retry-count))
+                      (setf (sketch-cursor) 'locate-source))
                     (return))))
             (evaluate-goal
              (setf (sketch-cursor)

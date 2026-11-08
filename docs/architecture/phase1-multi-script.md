@@ -4,18 +4,20 @@ Bootstrap / half-step. One `lisp_worker` process (C-layer + one SBCL image) host
 
 ## Configuration
 
-`/home/gamed/<gamename>/agent/agenthost.conf`: one line per worker is sufficient. Each line describes all properties needed for that worker. Each script occupies a numbered slot and carries a `caste_id` so the same script file can be loaded more than once.
+`/home/gamed/<gamename>/agent/agenthost.conf` sets how many phase-1 workers to start and how many slots each one has. Both keys are required together. The host names those processes `worker1` through `workerN`. Each starts with that many empty slots. A script is loaded later by the GM `load` command. `threads` and `connections` both equal the slot count. `caste_id` is an argument of that command, so the same script file can be loaded more than once.
 
 Scripts themselves live in `/home/gamed/<gamename>/agent/scripts/`.
 
-Example shape (illustrative):
+Example shape:
 
 ```
-worker worker1 slot0 caste_id 1 testagent1 slot1 caste_id 2 testagent1
-limits worker1 threads 4 connections 4
+workers 1
+slots 2
 ```
 
-Keys live at `/home/gamed/<gamename>/agent/<name>.key` (e.g. `testagent1.key`).
+That starts `worker1` with slots 0 and 1 empty. `load worker1 0 testagent1 1` loads the script. Keys live at `/home/gamed/<gamename>/agent/<name>.key` (e.g. `testagent1.key`).
+
+`workers` is 1..16. `slots` is 1..8. A value outside that range is rejected. One key without the other is rejected. A repeated key is rejected. A legacy `worker agent <name>` or `worker family <name>` may share the file. `pool` sizes only those legacy workers. A `limits` line, or a `worker <name> slot0 ...` line, is rejected.
 
 ## Scripts and threads
 
@@ -55,5 +57,5 @@ The regression floor already supports multi-agent ENTER. Phase 0 runs each agent
 - Two or more singleton scripts (possibly the same file under different `caste_id`s) share one worker process and heap.
 - Each has its own TCP connection and `.key`.
 - Agenthost receives clear success/failure status for each load.
-- Limits in `agenthost.conf` are enforced.
+- `workers` and `slots` are enforced by the compile-time caps.
 - Harvest loop still completes for each.

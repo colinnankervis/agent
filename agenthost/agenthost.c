@@ -2,6 +2,7 @@
    The control thread is the only publisher and the only consumer
    of every ring. The logger thread inserts and does not touch them. */
 #include "lisp_plane.h"
+#include "view/view.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -17,6 +18,9 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -43,6 +47,8 @@ struct slot_spec {
     int op;
     int ready;
     int answered;
+    int held;
+    int inflight;
 };
 
 struct worker_spec {
@@ -61,13 +67,6 @@ struct worker_spec {
     struct slot_spec slots[PLANE_POOL_MAX];
 };
 
-struct limit_spec {
-    char name[32];
-    int threads;
-    int connections;
-    int used;
-};
-
 static char game_name[64];
 static char cnf_path[PATH_MAX];
 static char core_path[PATH_MAX];
@@ -80,9 +79,28 @@ static int pool_size = 2;
 static int think_hz = 2;
 static struct worker_spec specs[PLANE_WORKERS_MAX];
 static int nspecs;
-static struct limit_spec limits[PLANE_WORKERS_MAX];
-static int nlimits;
+static int conf_workers = -1;
+static int conf_slots = -1;
 static int prove_clear = -1;
+#define CONTROL_PEERS_MAX 8
+static struct in_addr control_bind_addr;
+static char control_bind_text[INET_ADDRSTRLEN];
+static int control_port;
+static struct in_addr control_peer[CONTROL_PEERS_MAX];
+static int npeers;
+static int gm_listen_fd = -1;
+static int gm_park_fd = -1;
+static int gm_park_index = -1;
+static uint64_t gm_park_id;
+static uint16_t gm_park_op;
+static int gm_park_slot;
+static int gm_park_caste;
+static char gm_park_worker[32];
+static char gm_park_selector[32];
+static char gm_restore_selector[32];
+static int gm_restore_caste;
+static int gm_restore_valid;
+static int64_t gm_park_deadline;
 static struct plane *plane;
 static int signal_fd = -1;
 static int shutting_down;
@@ -468,13 +486,28 @@ static int read_host_conf(const char *path) {
     FILE *fp;
     char line[512];
     int lineno = 0;
+    struct in_addr bind_addr;
+    struct in_addr peers[CONTROL_PEERS_MAX];
+    char bind_text[INET_ADDRSTRLEN];
+    int bind_set = 0;
+    int port = 0;
+    int npeer = 0;
     fp = fopen(path, "r");
     if (!fp) {
         note("cannot read %s: %s\n", path, strerror(errno));
         return -1;
     }
     nspecs = 0;
-    nlimits = 0;
+    conf_workers = -1;
+    conf_slots = -1;
+    memset(&bind_addr, 0, sizeof bind_addr);
+    memset(peers, 0, sizeof peers);
+    if (inet_pton(AF_INET, "127.0.0.1", &bind_addr) != 1) {
+        note("control bind failed\n");
+        fclose(fp);
+        return -1;
+    }
+    copy_str(bind_text, sizeof bind_text, "127.0.0.1");
     while (fgets(line, sizeof line, fp)) {
         char *hash;
         char *tok[40];
@@ -584,170 +617,129 @@ static int read_host_conf(const char *path) {
             nspecs++;
             continue;
         }
-        if (strcmp(tok[0], "worker") == 0) {
-            int groups;
-            int g;
-            int i;
-            if (nt < 6 || ((nt - 2) % 4) != 0) {
-                note("bad worker in %s:%d\n", path, lineno);
+        if (strcmp(tok[0], "workers") == 0 && nt == 2) {
+            int n = 0;
+            if (conf_workers >= 0) {
+                note("repeated workers in %s:%d\n", path, lineno);
                 fclose(fp);
                 return -1;
             }
-            groups = (nt - 2) / 4;
-            if (groups < 1 || groups > PLANE_POOL_MAX || !name_ok(tok[1]) ||
-                strcmp(tok[1], "agent") == 0 || strcmp(tok[1], "family") == 0) {
-                note("bad worker in %s:%d\n", path, lineno);
+            if (parse_i(tok[1], &n) != 0 || n < 1 || n > PLANE_WORKERS_MAX) {
+                note("bad workers in %s:%d\n", path, lineno);
                 fclose(fp);
                 return -1;
             }
-            if (nspecs >= PLANE_WORKERS_MAX) {
-                note("too many workers in %s\n", path);
-                fclose(fp);
-                return -1;
-            }
-            for (i = 0; i < nspecs; i++) {
-                if (strcmp(specs[i].name, tok[1]) == 0) {
-                    note("repeated worker %s in %s\n", tok[1], path);
-                    fclose(fp);
-                    return -1;
-                }
-            }
-            memset(&specs[nspecs], 0, sizeof specs[nspecs]);
-            copy_str(specs[nspecs].name, sizeof specs[nspecs].name, tok[1]);
-            specs[nspecs].phase1 = 1;
-            specs[nspecs].nslots = groups;
-            specs[nspecs].backoff_ms = 1000;
-            for (g = 0; g < groups; g++) {
-                int caste = 0;
-                int base = 2 + 4 * g;
-                char *end = NULL;
-                long slot_n;
-                if (strncmp(tok[base], "slot", 4) != 0 || !isdigit((unsigned char)tok[base][4])) {
-                    note("bad worker in %s:%d\n", path, lineno);
-                    fclose(fp);
-                    return -1;
-                }
-                errno = 0;
-                slot_n = strtol(tok[base] + 4, &end, 10);
-                if (errno != 0 || !end || *end != '\0' || slot_n != g) {
-                    note("bad worker in %s:%d\n", path, lineno);
-                    fclose(fp);
-                    return -1;
-                }
-                if (strcmp(tok[base + 1], "caste_id") != 0) {
-                    note("bad worker in %s:%d\n", path, lineno);
-                    fclose(fp);
-                    return -1;
-                }
-                errno = 0;
-                caste = 0;
-                {
-                    long caste_n = strtol(tok[base + 2], &end, 10);
-                    if (errno != 0 || !end || *end != '\0' || caste_n < 1 || caste_n > 2147483647L) {
-                        note("bad worker in %s:%d\n", path, lineno);
-                        fclose(fp);
-                        return -1;
-                    }
-                    caste = (int)caste_n;
-                }
-                if (!name_ok(tok[base + 3])) {
-                    note("bad worker in %s:%d\n", path, lineno);
-                    fclose(fp);
-                    return -1;
-                }
-                specs[nspecs].slots[g].slot = g;
-                specs[nspecs].slots[g].caste_id = caste;
-                copy_str(specs[nspecs].slots[g].selector, sizeof specs[nspecs].slots[g].selector,
-                         tok[base + 3]);
-            }
-            nspecs++;
+            conf_workers = n;
             continue;
         }
-        if (strcmp(tok[0], "limits") == 0 && nt == 6) {
-            int threads = 0;
-            int connections = 0;
-            int i;
-            if (!name_ok(tok[1]) || strcmp(tok[2], "threads") != 0 ||
-                strcmp(tok[4], "connections") != 0 || parse_i(tok[3], &threads) != 0 ||
-                parse_i(tok[5], &connections) != 0 || threads < 1 || threads > PLANE_POOL_MAX ||
-                connections < 1 || connections > PLANE_POOL_MAX) {
-                note("bad limits in %s:%d\n", path, lineno);
+        if (strcmp(tok[0], "slots") == 0 && nt == 2) {
+            int n = 0;
+            if (conf_slots >= 0) {
+                note("repeated slots in %s:%d\n", path, lineno);
                 fclose(fp);
                 return -1;
             }
-            for (i = 0; i < nlimits; i++) {
-                if (strcmp(limits[i].name, tok[1]) == 0) {
-                    note("repeated limits %s in %s\n", tok[1], path);
-                    fclose(fp);
-                    return -1;
-                }
-            }
-            if (nlimits >= PLANE_WORKERS_MAX) {
-                note("too many limits in %s\n", path);
+            if (parse_i(tok[1], &n) != 0 || n < 1 || n > PLANE_POOL_MAX) {
+                note("bad slots in %s:%d\n", path, lineno);
                 fclose(fp);
                 return -1;
             }
-            memset(&limits[nlimits], 0, sizeof limits[nlimits]);
-            copy_str(limits[nlimits].name, sizeof limits[nlimits].name, tok[1]);
-            limits[nlimits].threads = threads;
-            limits[nlimits].connections = connections;
-            nlimits++;
+            conf_slots = n;
+            continue;
+        }
+        if (strcmp(tok[0], "control-bind") == 0 && nt == 2) {
+            struct in_addr addr;
+            if (bind_set || inet_pton(AF_INET, tok[1], &addr) != 1) {
+                note("bad control-bind in %s:%d\n", path, lineno);
+                fclose(fp);
+                return -1;
+            }
+            bind_addr = addr;
+            copy_str(bind_text, sizeof bind_text, tok[1]);
+            bind_set = 1;
+            continue;
+        }
+        if (strcmp(tok[0], "control-port") == 0 && nt == 2) {
+            int n = 0;
+            if (port != 0 || parse_i(tok[1], &n) != 0 || n < 1 || n > 65535) {
+                note("bad control-port in %s:%d\n", path, lineno);
+                fclose(fp);
+                return -1;
+            }
+            port = n;
+            continue;
+        }
+        if (strcmp(tok[0], "control-peer") == 0 && nt == 2) {
+            struct in_addr addr;
+            if (npeer >= CONTROL_PEERS_MAX || inet_pton(AF_INET, tok[1], &addr) != 1) {
+                note("bad control-peer in %s:%d\n", path, lineno);
+                fclose(fp);
+                return -1;
+            }
+            peers[npeer++] = addr;
             continue;
         }
         note("unknown key in %s:%d\n", path, lineno);
         fclose(fp);
         return -1;
     }
-    {
-        int i;
-        int j;
-        for (i = 0; i < nspecs; i++) {
-            int found = 0;
-            if (!specs[i].phase1) {
-                for (j = 0; j < nlimits; j++) {
-                    if (strcmp(limits[j].name, specs[i].name) == 0) {
-                        note("limits on legacy worker %s in %s\n", specs[i].name, path);
-                        fclose(fp);
-                        return -1;
-                    }
-                }
-                continue;
-            }
-            for (j = 0; j < nlimits; j++) {
-                if (strcmp(limits[j].name, specs[i].name) != 0) {
-                    continue;
-                }
-                if (limits[j].used) {
-                    note("repeated limits %s in %s\n", limits[j].name, path);
-                    fclose(fp);
-                    return -1;
-                }
-                if (specs[i].nslots < 1 || specs[i].nslots > limits[j].threads ||
-                    specs[i].nslots > limits[j].connections) {
-                    note("bad limits in %s\n", path);
-                    fclose(fp);
-                    return -1;
-                }
-                specs[i].threads = limits[j].threads;
-                specs[i].connections = limits[j].connections;
-                limits[j].used = 1;
-                found = 1;
-                break;
-            }
-            if (!found) {
-                note("missing limits for %s in %s\n", specs[i].name, path);
-                fclose(fp);
-                return -1;
-            }
+    if ((conf_workers < 0) != (conf_slots < 0)) {
+        note("workers and slots must both be set in %s\n", path);
+        fclose(fp);
+        return -1;
+    }
+    if (conf_workers >= 0) {
+        int w;
+        if (nspecs + conf_workers > PLANE_WORKERS_MAX) {
+            note("too many workers in %s\n", path);
+            fclose(fp);
+            return -1;
         }
-        for (j = 0; j < nlimits; j++) {
-            if (!limits[j].used) {
-                note("limits without worker %s in %s\n", limits[j].name, path);
-                fclose(fp);
-                return -1;
+        for (w = 1; w <= conf_workers; w++) {
+            char name[32];
+            int i;
+            int g;
+            snprintf(name, sizeof name, "worker%d", w);
+            for (i = 0; i < nspecs; i++) {
+                if (strcmp(specs[i].name, name) == 0) {
+                    note("repeated worker %s in %s\n", name, path);
+                    fclose(fp);
+                    return -1;
+                }
             }
+            memset(&specs[nspecs], 0, sizeof specs[nspecs]);
+            copy_str(specs[nspecs].name, sizeof specs[nspecs].name, name);
+            specs[nspecs].phase1 = 1;
+            specs[nspecs].threads = conf_slots;
+            specs[nspecs].connections = conf_slots;
+            specs[nspecs].nslots = conf_slots;
+            specs[nspecs].backoff_ms = 1000;
+            for (g = 0; g < conf_slots; g++) {
+                specs[nspecs].slots[g].slot = g;
+            }
+            nspecs++;
         }
     }
+    if (port < 1) {
+        note("missing control-port in %s\n", path);
+        fclose(fp);
+        return -1;
+    }
+    if (bind_addr.s_addr != htonl(INADDR_LOOPBACK) && npeer < 1) {
+        note("control-peer required in %s\n", path);
+        fclose(fp);
+        return -1;
+    }
+    if (gm_listen_fd >= 0 &&
+        (port != control_port || bind_addr.s_addr != control_bind_addr.s_addr)) {
+        note("control listener stays on %s:%d\n", control_bind_text, control_port);
+    } else {
+        control_bind_addr = bind_addr;
+        copy_str(control_bind_text, sizeof control_bind_text, bind_text);
+        control_port = port;
+    }
+    memcpy(control_peer, peers, sizeof control_peer);
+    npeers = npeer;
     fclose(fp);
     return 0;
 }
@@ -909,6 +901,7 @@ static int send_slot_op(int index, int si, int op) {
     if (rc == 0 && accepted == 1) {
         sl->op_id = msg.id;
         sl->op = op;
+        sl->inflight = 1;
         return 0;
     }
     return -1;
@@ -931,6 +924,11 @@ static void advance_phase1(int index) {
         int pending = 0;
         for (s = 0; s < w->nslots; s++) {
             if (w->slots[s].answered || w->slots[s].op_id != 0) {
+                continue;
+            }
+            /* Empty at boot. GM load fills the selector. Do not log in. */
+            if (w->slots[s].selector[0] == '\0') {
+                w->slots[s].answered = 1;
                 continue;
             }
             if (send_slot_op(index, s, PLANE_OP_LOAD) != 0) {
@@ -1025,6 +1023,388 @@ static void send_thinks(void) {
     }
 }
 
+static int write_full(int fd, const void *buf, size_t n) {
+    const char *p = buf;
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (w == 0) {
+            return -1;
+        }
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int read_full_ms(int fd, void *buf, size_t n, int ms) {
+    char *p = buf;
+    int64_t deadline = mono_ms() + ms;
+    while (n > 0) {
+        struct pollfd pfd;
+        int wait;
+        ssize_t r;
+        int64_t now = mono_ms();
+        if (now >= deadline) {
+            return -1;
+        }
+        wait = (int)(deadline - now);
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        if (poll(&pfd, 1, wait) <= 0) {
+            return -1;
+        }
+        r = read(fd, p, n);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (r == 0) {
+            return -1;
+        }
+        p += r;
+        n -= (size_t)r;
+    }
+    return 0;
+}
+
+static int gm_send(int fd, uint16_t op, uint16_t status, const char *text) {
+    struct proto_frame frame;
+    struct proto_gm_reply body;
+    size_t len;
+    memset(&frame, 0, sizeof frame);
+    memset(&body, 0, sizeof body);
+    frame.magic = PROTO_VIEW_MAGIC;
+    frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+    frame.type = (uint16_t)PROTO_VIEW_GM_REPLY;
+    frame.nbytes = (uint32_t)sizeof body;
+    body.op = op;
+    body.status = status;
+    len = text ? strlen(text) : 0;
+    if (len > PROTO_GM_TEXT_MAX) {
+        len = PROTO_GM_TEXT_MAX;
+    }
+    if (len > 0) {
+        memcpy(body.text, text, len);
+    }
+    body.text_len = (uint16_t)len;
+    if (write_full(fd, &frame, sizeof frame) != 0) {
+        return -1;
+    }
+    return write_full(fd, &body, sizeof body);
+}
+
+static void gm_status_line(char *dst, size_t cap, uint16_t op, unsigned status, const char *why) {
+    if (op == (uint16_t)PROTO_GM_SLOTS) {
+        snprintf(dst, cap, "slots %s status %u%s%s", gm_park_worker, status,
+                 (why && why[0]) ? " " : "", (why && why[0]) ? why : "");
+        return;
+    }
+    if (op == (uint16_t)PROTO_GM_UNLOAD) {
+        snprintf(dst, cap, "unload %s %d status %u%s%s", gm_park_worker, gm_park_slot, status,
+                 (why && why[0]) ? " " : "", (why && why[0]) ? why : "");
+        return;
+    }
+    snprintf(dst, cap, "load %s %d %s %d status %u%s%s", gm_park_worker, gm_park_slot,
+             gm_park_selector, gm_park_caste, status, (why && why[0]) ? " " : "",
+             (why && why[0]) ? why : "");
+}
+
+static void gm_close_park(void) {
+    if (gm_park_fd >= 0) {
+        close(gm_park_fd);
+        gm_park_fd = -1;
+    }
+}
+
+static void gm_fail_park(const char *why) {
+    char text[160];
+    if (gm_park_fd < 0) {
+        return;
+    }
+    gm_status_line(text, sizeof text, gm_park_op, 4, why);
+    (void)gm_send(gm_park_fd, gm_park_op, 4, text);
+    gm_close_park();
+    gm_park_id = 0;
+    gm_restore_valid = 0;
+    gm_park_index = -1;
+}
+
+static void gm_finish_park(unsigned status) {
+    char text[160];
+    if (gm_park_fd < 0) {
+        gm_park_id = 0;
+        gm_restore_valid = 0;
+        gm_park_index = -1;
+        return;
+    }
+    gm_status_line(text, sizeof text, gm_park_op, status, NULL);
+    (void)gm_send(gm_park_fd, gm_park_op, (uint16_t)status, text);
+    gm_close_park();
+    gm_park_id = 0;
+    gm_restore_valid = 0;
+    gm_park_index = -1;
+}
+
+static void format_slots(const struct worker_spec *w, char *dst, size_t cap) {
+    int s;
+    size_t used = 0;
+    dst[0] = '\0';
+    for (s = 0; s < w->nslots; s++) {
+        const struct slot_spec *sl = &w->slots[s];
+        char line[96];
+        int n;
+        if (sl->inflight) {
+            n = snprintf(line, sizeof line, "%d %s %d not-ready\n", sl->slot, sl->selector,
+                         sl->caste_id);
+        } else if (!sl->held) {
+            n = snprintf(line, sizeof line, "%d empty\n", sl->slot);
+        } else {
+            n = snprintf(line, sizeof line, "%d %s %d %s\n", sl->slot, sl->selector, sl->caste_id,
+                         sl->ready ? "ready" : "not-ready");
+        }
+        if (n < 0 || (size_t)n >= sizeof line || used + (size_t)n >= cap) {
+            break;
+        }
+        memcpy(dst + used, line, (size_t)n);
+        used += (size_t)n;
+        dst[used] = '\0';
+    }
+}
+
+static int find_worker(const char *name) {
+    int i;
+    for (i = 0; i < nspecs; i++) {
+        if (strcmp(specs[i].name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void gm_refuse(int fd, const struct proto_gm_admin *body, const char *worker,
+                      const char *selector, const char *why) {
+    char text[160];
+    if (body->op == (uint16_t)PROTO_GM_SLOTS) {
+        snprintf(text, sizeof text, "slots %s status 4 %s", worker, why);
+    } else if (body->op == (uint16_t)PROTO_GM_UNLOAD) {
+        snprintf(text, sizeof text, "unload %s %u status 4 %s", worker, body->slot, why);
+    } else {
+        snprintf(text, sizeof text, "load %s %u %s %d status 4 %s", worker, body->slot, selector,
+                 body->caste_id, why);
+    }
+    (void)gm_send(fd, body->op, 4, text);
+}
+
+static void gm_handle(int fd) {
+    struct proto_frame frame;
+    struct proto_gm_admin body;
+    char worker[32];
+    char selector[32];
+    int index;
+    int si;
+    memset(&frame, 0, sizeof frame);
+    memset(&body, 0, sizeof body);
+    if (read_full_ms(fd, &frame, sizeof frame, 1000) != 0 ||
+        frame.nbytes != sizeof body ||
+        read_full_ms(fd, &body, sizeof body, 1000) != 0) {
+        close(fd);
+        return;
+    }
+    if (frame.magic != PROTO_VIEW_MAGIC || frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+        frame.reserved != 0 || frame.type != (uint16_t)PROTO_VIEW_GM ||
+        !proto_gm_admin_ok(&body)) {
+        close(fd);
+        return;
+    }
+    memcpy(worker, body.worker, body.worker_len);
+    worker[body.worker_len] = '\0';
+    selector[0] = '\0';
+    if (body.selector_len > 0) {
+        memcpy(selector, body.selector, body.selector_len);
+        selector[body.selector_len] = '\0';
+    }
+    index = find_worker(worker);
+    if (index < 0) {
+        gm_refuse(fd, &body, worker, selector, "unknown-worker");
+        close(fd);
+        return;
+    }
+    if (!specs[index].phase1) {
+        gm_refuse(fd, &body, worker, selector, "not-phase1");
+        close(fd);
+        return;
+    }
+    if (body.op == (uint16_t)PROTO_GM_SLOTS) {
+        char text[PROTO_GM_TEXT_MAX];
+        format_slots(&specs[index], text, sizeof text);
+        (void)gm_send(fd, body.op, 0, text);
+        close(fd);
+        return;
+    }
+    if (gm_park_fd >= 0) {
+        gm_refuse(fd, &body, worker, selector, "busy");
+        close(fd);
+        return;
+    }
+    if ((int)body.slot >= specs[index].nslots) {
+        char text[160];
+        if (body.op == (uint16_t)PROTO_GM_UNLOAD) {
+            snprintf(text, sizeof text, "unload %s %u status 3", worker, body.slot);
+        } else {
+            snprintf(text, sizeof text, "load %s %u %s %d status 3", worker, body.slot, selector,
+                     body.caste_id);
+        }
+        (void)gm_send(fd, body.op, 3, text);
+        close(fd);
+        return;
+    }
+    si = (int)body.slot;
+    {
+        uint32_t state = 0;
+        if (plane == NULL || plane_worker_state(plane, index, &state) != 0 ||
+            state != PLANE_STATE_READY || specs[index].boot != 6 ||
+            specs[index].slots[si].op_id != 0) {
+            gm_refuse(fd, &body, worker, selector, "busy");
+            close(fd);
+            return;
+        }
+    }
+    gm_restore_valid = 0;
+    if (body.op == (uint16_t)PROTO_GM_LOAD) {
+        copy_str(gm_restore_selector, sizeof gm_restore_selector, specs[index].slots[si].selector);
+        gm_restore_caste = specs[index].slots[si].caste_id;
+        gm_restore_valid = 1;
+        specs[index].slots[si].caste_id = body.caste_id;
+        copy_str(specs[index].slots[si].selector, sizeof specs[index].slots[si].selector, selector);
+        if (send_slot_op(index, si, PLANE_OP_LOAD) != 0) {
+            copy_str(specs[index].slots[si].selector, sizeof specs[index].slots[si].selector,
+                     gm_restore_selector);
+            specs[index].slots[si].caste_id = gm_restore_caste;
+            gm_restore_valid = 0;
+            gm_refuse(fd, &body, worker, selector, "ring-full");
+            close(fd);
+            return;
+        }
+    } else if (send_slot_op(index, si, PLANE_OP_CLEAR) != 0) {
+        gm_refuse(fd, &body, worker, selector, "ring-full");
+        close(fd);
+        return;
+    }
+    copy_str(gm_park_worker, sizeof gm_park_worker, worker);
+    copy_str(gm_park_selector, sizeof gm_park_selector, selector);
+    gm_park_op = body.op;
+    gm_park_slot = (int)body.slot;
+    gm_park_caste = body.caste_id;
+    gm_park_index = index;
+    gm_park_id = specs[index].slots[si].op_id;
+    gm_park_deadline = mono_ms() + 35000;
+    gm_park_fd = fd;
+}
+
+static int peer_allowed(int fd) {
+    struct sockaddr_in peer;
+    socklen_t len = sizeof peer;
+    int i;
+    memset(&peer, 0, sizeof peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &len) != 0 || peer.sin_family != AF_INET) {
+        return 0;
+    }
+    if (peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+        return 1;
+    }
+    for (i = 0; i < npeers; i++) {
+        if (peer.sin_addr.s_addr == control_peer[i].s_addr) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void gm_accept(void) {
+    int fd;
+    if (gm_listen_fd < 0) {
+        return;
+    }
+    fd = accept4(gm_listen_fd, NULL, NULL, SOCK_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    if (!peer_allowed(fd)) {
+        struct sockaddr_in peer;
+        socklen_t len = sizeof peer;
+        char shown[INET_ADDRSTRLEN];
+        memset(&peer, 0, sizeof peer);
+        if (getpeername(fd, (struct sockaddr *)&peer, &len) == 0 &&
+            inet_ntop(AF_INET, &peer.sin_addr, shown, sizeof shown) != NULL) {
+            note("control peer refused %s\n", shown);
+        } else {
+            note("control peer refused\n");
+        }
+        close(fd);
+        return;
+    }
+    gm_handle(fd);
+}
+
+static void gm_check_timeout(void) {
+    char text[160];
+    if (gm_park_fd < 0) {
+        return;
+    }
+    if (mono_ms() < gm_park_deadline) {
+        return;
+    }
+    gm_status_line(text, sizeof text, gm_park_op, 4, "timeout");
+    (void)gm_send(gm_park_fd, gm_park_op, 4, text);
+    gm_close_park();
+}
+
+static int gm_bind(void) {
+    struct sockaddr_in addr;
+    int fd;
+    int on = 1;
+    /* Drop a socket left by the UNIX listener. The name is not the control channel. */
+    unlink("gm.sock");
+    fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        note("control socket: %s\n", strerror(errno));
+        return -1;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) != 0) {
+        note("control socket: %s\n", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr = control_bind_addr;
+    addr.sin_port = htons((uint16_t)control_port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(fd, 2) != 0) {
+        note("control socket: %s\n", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    note("control %s:%d\n", control_bind_text, control_port);
+    gm_listen_fd = fd;
+    return 0;
+}
+
+static void gm_unbind(void) {
+    gm_close_park();
+    if (gm_listen_fd >= 0) {
+        close(gm_listen_fd);
+        gm_listen_fd = -1;
+    }
+}
+
 static void drain_replies(void) {
     int i;
     for (i = 0; i < nspecs; i++) {
@@ -1053,19 +1433,46 @@ static void drain_replies(void) {
                     continue;
                 }
                 if (sl->op == PLANE_OP_LOAD) {
-                    sl->ready = msgs[n].status == 0;
+                    if (msgs[n].status == 0) {
+                        sl->ready = 1;
+                        sl->held = 1;
+                    } else if (msgs[n].status == 1 || msgs[n].status == 2) {
+                        sl->ready = 0;
+                        sl->held = 1;
+                    } else if (gm_restore_valid && msgs[n].id == gm_park_id) {
+                        copy_str(sl->selector, sizeof sl->selector, gm_restore_selector);
+                        sl->caste_id = gm_restore_caste;
+                    }
                     if (msgs[n].status != 0) {
                         snprintf(outcome, sizeof outcome, "%d", msgs[n].status);
                         host_log("worker", "fail", sl->selector, outcome);
                     }
                 } else if (sl->op == PLANE_OP_CLEAR) {
-                    sl->ready = 0;
-                    if (msgs[n].status != 0) {
+                    if (msgs[n].status == 0) {
+                        char kept[32];
+                        int kept_caste = sl->caste_id;
+                        /* prove-clear reloads this selector. A GM unload must not. */
+                        int reload = (prove_clear == 0 && specs[i].boot == 3 && s == 0);
+                        copy_str(kept, sizeof kept, sl->selector);
+                        sl->ready = 0;
+                        sl->held = 0;
+                        sl->selector[0] = '\0';
+                        sl->caste_id = 0;
+                        if (reload) {
+                            copy_str(sl->selector, sizeof sl->selector, kept);
+                            sl->caste_id = kept_caste;
+                        }
+                    } else {
                         snprintf(outcome, sizeof outcome, "%d", msgs[n].status);
                         host_log("worker", "fail", sl->selector, outcome);
                     }
                 }
+                if (msgs[n].id == gm_park_id) {
+                    gm_finish_park((unsigned)msgs[n].status);
+                }
                 sl->op_id = 0;
+                sl->op = 0;
+                sl->inflight = 0;
                 sl->answered = 1;
             }
         }
@@ -1093,6 +1500,8 @@ static void spawn_one(int index) {
             specs[index].slots[s].op = 0;
             specs[index].slots[s].ready = 0;
             specs[index].slots[s].answered = 0;
+            specs[index].slots[s].held = 0;
+            specs[index].slots[s].inflight = 0;
         }
     }
     if (plane_spawn(plane, index,
@@ -1131,6 +1540,21 @@ static void reap_workers(void) {
             }
             plane_worker_reaped(plane, i);
             specs[i].start_sent = 0;
+            specs[i].boot = 0;
+            {
+                int s;
+                for (s = 0; s < specs[i].nslots; s++) {
+                    specs[i].slots[s].op_id = 0;
+                    specs[i].slots[s].op = 0;
+                    specs[i].slots[s].ready = 0;
+                    specs[i].slots[s].held = 0;
+                    specs[i].slots[s].inflight = 0;
+                    specs[i].slots[s].answered = 0;
+                }
+            }
+            if (gm_park_fd >= 0 && gm_park_index == i) {
+                gm_fail_park("busy");
+            }
             if (status == 0) {
                 host_log("worker", "reap", specs[i].name, "ok");
             } else {
@@ -1221,7 +1645,6 @@ static void control_loop(void) {
         interval = 1;
     }
     while (!shutting_down) {
-        struct pollfd pfd;
         int wait_ms;
         int64_t now;
         int i;
@@ -1237,9 +1660,34 @@ static void control_loop(void) {
         if (wait_ms > 200) {
             wait_ms = 200;
         }
-        pfd.fd = signal_fd;
-        pfd.events = POLLIN;
-        poll(&pfd, 1, wait_ms);
+        {
+            struct pollfd pfds[3];
+            int np = 0;
+            int p;
+            pfds[np].fd = signal_fd;
+            pfds[np].events = POLLIN;
+            np++;
+            if (gm_listen_fd >= 0) {
+                pfds[np].fd = gm_listen_fd;
+                pfds[np].events = POLLIN;
+                np++;
+            }
+            if (gm_park_fd >= 0) {
+                pfds[np].fd = gm_park_fd;
+                pfds[np].events = POLLIN;
+                np++;
+            }
+            poll(pfds, (nfds_t)np, wait_ms);
+            for (p = 0; p < np; p++) {
+                if (pfds[p].fd == gm_listen_fd && (pfds[p].revents & POLLIN)) {
+                    gm_accept();
+                }
+                if (gm_park_fd >= 0 && pfds[p].fd == gm_park_fd &&
+                    (pfds[p].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    gm_close_park();
+                }
+            }
+        }
         drain_signals();
         if (shutting_down) {
             break;
@@ -1249,6 +1697,7 @@ static void control_loop(void) {
         }
         reap_workers();
         drain_replies();
+        gm_check_timeout();
         now = mono_ms();
         for (i = 0; i < nspecs; i++) {
             uint32_t state = 0;
@@ -1309,12 +1758,17 @@ int main(int argc, char **argv) {
         log_told = 1;
     }
     arm_signals();
+    if (gm_bind() != 0) {
+        return 1;
+    }
     if (open_plane() != 0) {
+        gm_unbind();
         return 1;
     }
     logger_start();
     host_log("host", "start", game_name, "ok");
     control_loop();
+    gm_unbind();
     stop_workers();
     host_log("host", "stop", game_name, "ok");
     logger_stop();
