@@ -43,6 +43,13 @@ struct slot_spec {
     int slot;
     int caste_id;
     char selector[32];
+    char key_name[32];
+    char display[64];
+    int kind;
+    unsigned ordinal;
+    uint64_t agent_row;
+    uint64_t caste_row;
+    int db_placed;
     uint64_t op_id;
     int op;
     int ready;
@@ -94,13 +101,15 @@ static int gm_park_index = -1;
 static uint64_t gm_park_id;
 static uint16_t gm_park_op;
 static int gm_park_slot;
-static int gm_park_caste;
+static int gm_park_kind;
+static int gm_park_placed;
+static unsigned long long gm_park_row;
 static char gm_park_worker[32];
-static char gm_park_selector[32];
-static char gm_restore_selector[32];
-static int gm_restore_caste;
-static int gm_restore_valid;
+static char gm_park_key[32];
+static char gm_park_script[32];
+static char gm_park_display[64];
 static int64_t gm_park_deadline;
+static MYSQL *grid_db;
 static struct plane *plane;
 static int signal_fd = -1;
 static int shutting_down;
@@ -585,38 +594,6 @@ static int read_host_conf(const char *path) {
             think_hz = n;
             continue;
         }
-        if (strcmp(tok[0], "worker") == 0 && nt == 3) {
-            int kind = 0;
-            int i;
-            if (strcmp(tok[1], "agent") == 0) {
-                kind = 2;
-            } else if (strcmp(tok[1], "family") == 0) {
-                kind = 3;
-            }
-            if (!kind || !name_ok(tok[2])) {
-                note("bad worker in %s:%d\n", path, lineno);
-                fclose(fp);
-                return -1;
-            }
-            if (nspecs >= PLANE_WORKERS_MAX) {
-                note("too many workers in %s\n", path);
-                fclose(fp);
-                return -1;
-            }
-            for (i = 0; i < nspecs; i++) {
-                if (strcmp(specs[i].name, tok[2]) == 0) {
-                    note("repeated worker %s in %s\n", tok[2], path);
-                    fclose(fp);
-                    return -1;
-                }
-            }
-            memset(&specs[nspecs], 0, sizeof specs[nspecs]);
-            copy_str(specs[nspecs].name, sizeof specs[nspecs].name, tok[2]);
-            specs[nspecs].kind = kind;
-            specs[nspecs].backoff_ms = 1000;
-            nspecs++;
-            continue;
-        }
         if (strcmp(tok[0], "workers") == 0 && nt == 2) {
             int n = 0;
             if (conf_workers >= 0) {
@@ -858,6 +835,641 @@ static void arm_signals(void) {
     }
 }
 
+static void grid_close(void) {
+    if (grid_db) {
+        mysql_close(grid_db);
+        grid_db = NULL;
+    }
+}
+
+static int grid_open(void) {
+    unsigned int timeout = 2;
+    if (!database[0]) {
+        return 0;
+    }
+    if (grid_db) {
+        return 0;
+    }
+    grid_db = mysql_init(NULL);
+    if (!grid_db) {
+        note("caste: connect failed\n");
+        return -1;
+    }
+    mysql_options(grid_db, MYSQL_READ_DEFAULT_FILE, cnf_path);
+    mysql_options(grid_db, MYSQL_READ_DEFAULT_GROUP, "client");
+    mysql_options(grid_db, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+    if (!mysql_real_connect(grid_db, NULL, NULL, NULL, database, 0, NULL, 0)) {
+        note("caste: %s\n", mysql_error(grid_db));
+        mysql_close(grid_db);
+        grid_db = NULL;
+        return -1;
+    }
+    mysql_autocommit(grid_db, 1);
+    mysql_set_character_set(grid_db, "utf8mb4");
+    return 0;
+}
+
+static MYSQL_STMT *grid_prepare(const char *sql) {
+    MYSQL_STMT *st;
+    if (!grid_db) {
+        note("caste: database\n");
+        return NULL;
+    }
+    st = mysql_stmt_init(grid_db);
+    if (!st || mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0) {
+        note("caste: %s\n", st ? mysql_stmt_error(st) : mysql_error(grid_db));
+        if (st) {
+            mysql_stmt_close(st);
+        }
+        return NULL;
+    }
+    return st;
+}
+
+static void slot_wipe(struct slot_spec *sl) {
+    int slot = sl->slot;
+    memset(sl, 0, sizeof *sl);
+    sl->slot = slot;
+}
+
+/* 0 found, 1 no row, -1 error. */
+static int grid_lookup_id(const char *sql, const char *name, uint64_t *id) {
+    MYSQL_STMT *st;
+    MYSQL_BIND in;
+    MYSQL_BIND out;
+    unsigned long nlen = 0;
+    uint64_t value = 0;
+    my_bool is_null = 0;
+    my_bool err = 0;
+    int fetch;
+    st = grid_prepare(sql);
+    if (!st) {
+        return -1;
+    }
+    memset(&in, 0, sizeof in);
+    memset(&out, 0, sizeof out);
+    bind_str(&in, name, &nlen);
+    out.buffer_type = MYSQL_TYPE_LONGLONG;
+    out.buffer = &value;
+    out.is_unsigned = 1;
+    out.is_null = &is_null;
+    out.error = &err;
+    if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_execute(st) != 0 ||
+        mysql_stmt_bind_result(st, &out) != 0 || mysql_stmt_store_result(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        mysql_stmt_close(st);
+        return -1;
+    }
+    fetch = mysql_stmt_fetch(st);
+    mysql_stmt_close(st);
+    if (fetch == MYSQL_NO_DATA) {
+        return 1;
+    }
+    if (fetch != 0 || is_null || err || value == 0) {
+        note("caste: lookup failed\n");
+        return -1;
+    }
+    *id = value;
+    return 0;
+}
+
+/* 1 a worker_slot row already holds this agent. 0 it does not. -1 error. */
+static int grid_agent_placed(uint64_t agent_id) {
+    static const char sql[] =
+        "SELECT worker_name FROM worker_slot WHERE agent_id=? AND kind=2 LIMIT 1";
+    MYSQL_STMT *st;
+    MYSQL_BIND in;
+    my_ulonglong rows;
+    st = grid_prepare(sql);
+    if (!st) {
+        return -1;
+    }
+    memset(&in, 0, sizeof in);
+    bind_u64(&in, &agent_id);
+    if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_execute(st) != 0 ||
+        mysql_stmt_store_result(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        mysql_stmt_close(st);
+        return -1;
+    }
+    rows = mysql_stmt_num_rows(st);
+    mysql_stmt_close(st);
+    return rows > 0 ? 1 : 0;
+}
+
+static int grid_fill_agent(const char *worker, int slot, uint64_t agent_id,
+                           const char *script) {
+    static const char sql[] =
+        "UPDATE worker_slot SET kind=2, agent_id=?, caste_id=NULL, script=? "
+        "WHERE worker_name=? AND slot=? AND kind IS NULL";
+    MYSQL_STMT *st;
+    MYSQL_BIND b[4];
+    unsigned long lens[2];
+    unsigned char slot_u;
+    st = grid_prepare(sql);
+    if (!st) {
+        return -1;
+    }
+    slot_u = (unsigned char)slot;
+    memset(b, 0, sizeof b);
+    bind_u64(&b[0], &agent_id);
+    bind_str(&b[1], script, &lens[0]);
+    bind_str(&b[2], worker, &lens[1]);
+    b[3].buffer_type = MYSQL_TYPE_TINY;
+    b[3].buffer = &slot_u;
+    b[3].is_unsigned = 1;
+    if (mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        mysql_stmt_close(st);
+        return -1;
+    }
+    if (mysql_stmt_affected_rows(st) != 1) {
+        note("caste: agent slot was not empty\n");
+        mysql_stmt_close(st);
+        return -1;
+    }
+    mysql_stmt_close(st);
+    return 0;
+}
+
+static int grid_clear_slot(const char *worker, int slot) {
+    static const char sql[] =
+        "UPDATE worker_slot SET kind=NULL, agent_id=NULL, caste_id=NULL, script=NULL "
+        "WHERE worker_name=? AND slot=?";
+    MYSQL_STMT *st;
+    MYSQL_BIND b[2];
+    unsigned long wlen = 0;
+    unsigned char slot_u;
+    st = grid_prepare(sql);
+    if (!st) {
+        return -1;
+    }
+    slot_u = (unsigned char)slot;
+    memset(b, 0, sizeof b);
+    bind_str(&b[0], worker, &wlen);
+    b[1].buffer_type = MYSQL_TYPE_TINY;
+    b[1].buffer = &slot_u;
+    b[1].is_unsigned = 1;
+    if (mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        mysql_stmt_close(st);
+        return -1;
+    }
+    mysql_stmt_close(st);
+    return 0;
+}
+
+static int grid_delete_caste(uint64_t id) {
+    static const char sql[] = "DELETE FROM caste WHERE id=?";
+    MYSQL_STMT *st;
+    MYSQL_BIND in;
+    st = grid_prepare(sql);
+    if (!st) {
+        return -1;
+    }
+    memset(&in, 0, sizeof in);
+    bind_u64(&in, &id);
+    if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_execute(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        mysql_stmt_close(st);
+        return -1;
+    }
+    mysql_stmt_close(st);
+    return 0;
+}
+
+static int grid_fill_family(const char *worker, int slot, uint64_t family_id,
+                            const char *script, uint64_t *caste_id,
+                            unsigned *ordinal_out) {
+    static const char qmax[] =
+        "SELECT CAST(COALESCE(MAX(ordinal), 0) AS UNSIGNED) FROM caste "
+        "WHERE family_id=? AND caste_type=?";
+    static const char qins[] =
+        "INSERT INTO caste (family_id, caste_type, ordinal) VALUES (?, ?, ?)";
+    static const char qupd[] =
+        "UPDATE worker_slot SET kind=3, agent_id=NULL, caste_id=?, script=? "
+        "WHERE worker_name=? AND slot=? AND kind IS NULL";
+    MYSQL_STMT *st = NULL;
+    MYSQL_BIND b[5];
+    MYSQL_BIND out;
+    unsigned long lens[2];
+    uint64_t max_ord = 0;
+    uint64_t new_id = 0;
+    unsigned ordinal = 0;
+    unsigned char slot_u;
+    my_bool is_null = 0;
+    my_bool err = 0;
+    int fetch;
+    if (mysql_autocommit(grid_db, 0) != 0) {
+        note("caste: %s\n", mysql_error(grid_db));
+        return -1;
+    }
+    st = grid_prepare(qmax);
+    if (!st) {
+        goto fail;
+    }
+    memset(b, 0, sizeof b);
+    memset(&out, 0, sizeof out);
+    bind_u64(&b[0], &family_id);
+    bind_str(&b[1], script, &lens[0]);
+    out.buffer_type = MYSQL_TYPE_LONGLONG;
+    out.buffer = &max_ord;
+    out.is_unsigned = 1;
+    out.is_null = &is_null;
+    out.error = &err;
+    if (mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0 ||
+        mysql_stmt_bind_result(st, &out) != 0 || mysql_stmt_store_result(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        goto fail;
+    }
+    fetch = mysql_stmt_fetch(st);
+    mysql_stmt_close(st);
+    st = NULL;
+    if (fetch != 0 || is_null || err || max_ord >= (uint64_t)UINT32_MAX) {
+        note("caste: ordinal exhausted\n");
+        goto fail;
+    }
+    ordinal = (unsigned)max_ord + 1u;
+    st = grid_prepare(qins);
+    if (!st) {
+        goto fail;
+    }
+    memset(b, 0, sizeof b);
+    bind_u64(&b[0], &family_id);
+    bind_str(&b[1], script, &lens[0]);
+    b[2].buffer_type = MYSQL_TYPE_LONG;
+    b[2].buffer = &ordinal;
+    b[2].is_unsigned = 1;
+    if (mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        goto fail;
+    }
+    new_id = (uint64_t)mysql_stmt_insert_id(st);
+    mysql_stmt_close(st);
+    st = NULL;
+    if (new_id == 0 || new_id > (uint64_t)INT32_MAX) {
+        note("caste: id does not fit\n");
+        goto fail;
+    }
+    st = grid_prepare(qupd);
+    if (!st) {
+        goto fail;
+    }
+    slot_u = (unsigned char)slot;
+    memset(b, 0, sizeof b);
+    bind_u64(&b[0], &new_id);
+    bind_str(&b[1], script, &lens[0]);
+    bind_str(&b[2], worker, &lens[1]);
+    b[3].buffer_type = MYSQL_TYPE_TINY;
+    b[3].buffer = &slot_u;
+    b[3].is_unsigned = 1;
+    if (mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        goto fail;
+    }
+    if (mysql_stmt_affected_rows(st) != 1) {
+        note("caste: family slot was not empty\n");
+        goto fail;
+    }
+    mysql_stmt_close(st);
+    st = NULL;
+    if (mysql_commit(grid_db) != 0) {
+        note("caste: %s\n", mysql_error(grid_db));
+        goto fail;
+    }
+    mysql_autocommit(grid_db, 1);
+    *caste_id = new_id;
+    *ordinal_out = ordinal;
+    return 0;
+fail:
+    if (st) {
+        mysql_stmt_close(st);
+    }
+    mysql_rollback(grid_db);
+    mysql_autocommit(grid_db, 1);
+    return -1;
+}
+
+static int grid_insert_missing(void) {
+    static const char sql[] =
+        "INSERT IGNORE INTO worker_slot (worker_name, slot) VALUES (?, ?)";
+    int i;
+    int s;
+    for (i = 0; i < nspecs; i++) {
+        for (s = 0; s < specs[i].nslots; s++) {
+            MYSQL_STMT *st;
+            MYSQL_BIND b[2];
+            unsigned long wlen = 0;
+            unsigned char slot_u = (unsigned char)specs[i].slots[s].slot;
+            st = grid_prepare(sql);
+            if (!st) {
+                return -1;
+            }
+            memset(b, 0, sizeof b);
+            bind_str(&b[0], specs[i].name, &wlen);
+            b[1].buffer_type = MYSQL_TYPE_TINY;
+            b[1].buffer = &slot_u;
+            b[1].is_unsigned = 1;
+            if (mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
+                note("caste: %s\n", mysql_stmt_error(st));
+                mysql_stmt_close(st);
+                return -1;
+            }
+            mysql_stmt_close(st);
+        }
+    }
+    return 0;
+}
+
+static int grid_name_by_id(const char *sql, uint64_t id, char *dst, size_t cap) {
+    MYSQL_STMT *st;
+    MYSQL_BIND in;
+    MYSQL_BIND out;
+    char buf[33];
+    unsigned long len = 0;
+    my_bool is_null = 0;
+    my_bool err = 0;
+    int fetch;
+    st = grid_prepare(sql);
+    if (!st) {
+        return -1;
+    }
+    memset(&in, 0, sizeof in);
+    memset(&out, 0, sizeof out);
+    memset(buf, 0, sizeof buf);
+    bind_u64(&in, &id);
+    out.buffer_type = MYSQL_TYPE_STRING;
+    out.buffer = buf;
+    out.buffer_length = sizeof buf;
+    out.length = &len;
+    out.is_null = &is_null;
+    out.error = &err;
+    if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_execute(st) != 0 ||
+        mysql_stmt_bind_result(st, &out) != 0 || mysql_stmt_store_result(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        mysql_stmt_close(st);
+        return -1;
+    }
+    fetch = mysql_stmt_fetch(st);
+    mysql_stmt_close(st);
+    if (fetch == MYSQL_NO_DATA || is_null) {
+        return 1;
+    }
+    if (fetch != 0 || err || len == 0 || len > 31) {
+        return -1;
+    }
+    buf[len] = '\0';
+    copy_str(dst, cap, buf);
+    return 0;
+}
+
+static int grid_caste_info(uint64_t id, char *type, size_t type_cap, unsigned *ordinal,
+                           char *family, size_t family_cap) {
+    static const char sql[] =
+        "SELECT c.caste_type, c.ordinal, f.family_name FROM caste c "
+        "JOIN family f ON f.id = c.family_id WHERE c.id=?";
+    MYSQL_STMT *st;
+    MYSQL_BIND in;
+    MYSQL_BIND out[3];
+    char type_buf[33];
+    char family_buf[33];
+    unsigned long type_len = 0;
+    unsigned long family_len = 0;
+    unsigned ord = 0;
+    my_bool nulls[3];
+    my_bool errs[3];
+    int fetch;
+    st = grid_prepare(sql);
+    if (!st) {
+        return -1;
+    }
+    memset(&in, 0, sizeof in);
+    memset(out, 0, sizeof out);
+    memset(type_buf, 0, sizeof type_buf);
+    memset(family_buf, 0, sizeof family_buf);
+    memset(nulls, 0, sizeof nulls);
+    memset(errs, 0, sizeof errs);
+    bind_u64(&in, &id);
+    out[0].buffer_type = MYSQL_TYPE_STRING;
+    out[0].buffer = type_buf;
+    out[0].buffer_length = sizeof type_buf;
+    out[0].length = &type_len;
+    out[0].is_null = &nulls[0];
+    out[0].error = &errs[0];
+    out[1].buffer_type = MYSQL_TYPE_LONG;
+    out[1].buffer = &ord;
+    out[1].is_unsigned = 1;
+    out[1].is_null = &nulls[1];
+    out[1].error = &errs[1];
+    out[2].buffer_type = MYSQL_TYPE_STRING;
+    out[2].buffer = family_buf;
+    out[2].buffer_length = sizeof family_buf;
+    out[2].length = &family_len;
+    out[2].is_null = &nulls[2];
+    out[2].error = &errs[2];
+    if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_execute(st) != 0 ||
+        mysql_stmt_bind_result(st, out) != 0 || mysql_stmt_store_result(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        mysql_stmt_close(st);
+        return -1;
+    }
+    fetch = mysql_stmt_fetch(st);
+    mysql_stmt_close(st);
+    if (fetch == MYSQL_NO_DATA) {
+        return 1;
+    }
+    if (fetch != 0 || nulls[0] || nulls[1] || nulls[2] || errs[0] || errs[1] || errs[2] ||
+        type_len == 0 || type_len > 31 || family_len == 0 || family_len > 31 || ord < 1u) {
+        return -1;
+    }
+    type_buf[type_len] = '\0';
+    family_buf[family_len] = '\0';
+    copy_str(type, type_cap, type_buf);
+    copy_str(family, family_cap, family_buf);
+    *ordinal = ord;
+    return 0;
+}
+
+static void grid_take(struct worker_spec *w, struct slot_spec *sl, int kind,
+                      const char *key, const char *script, unsigned ordinal,
+                      uint64_t agent_row, uint64_t caste_row, int plane_b) {
+    sl->kind = kind;
+    sl->ordinal = ordinal;
+    sl->agent_row = agent_row;
+    sl->caste_row = caste_row;
+    sl->caste_id = plane_b;
+    sl->db_placed = 1;
+    copy_str(sl->key_name, sizeof sl->key_name, key);
+    copy_str(sl->selector, sizeof sl->selector, script);
+    sl->display[0] = '\0';
+    if (kind == 3) {
+        snprintf(sl->display, sizeof sl->display, "%s-%u", script, ordinal);
+    }
+    (void)w;
+}
+
+static int find_worker(const char *name);
+
+static int grid_restore(void) {
+    static const char sql[] =
+        "SELECT worker_name, slot, kind, agent_id, caste_id, script "
+        "FROM worker_slot WHERE kind IS NOT NULL";
+    MYSQL_STMT *st;
+    MYSQL_BIND out[6];
+    char worker[33];
+    char script[33];
+    unsigned long worker_len = 0;
+    unsigned long script_len = 0;
+    unsigned char slot_u = 0;
+    unsigned char kind_u = 0;
+    uint64_t agent_id = 0;
+    uint64_t caste_id = 0;
+    my_bool nulls[6];
+    my_bool errs[6];
+    int fetch;
+    st = grid_prepare(sql);
+    if (!st) {
+        return -1;
+    }
+    memset(out, 0, sizeof out);
+    out[0].buffer_type = MYSQL_TYPE_STRING;
+    out[0].buffer = worker;
+    out[0].buffer_length = sizeof worker;
+    out[0].length = &worker_len;
+    out[0].is_null = &nulls[0];
+    out[0].error = &errs[0];
+    out[1].buffer_type = MYSQL_TYPE_TINY;
+    out[1].buffer = &slot_u;
+    out[1].is_unsigned = 1;
+    out[1].is_null = &nulls[1];
+    out[1].error = &errs[1];
+    out[2].buffer_type = MYSQL_TYPE_TINY;
+    out[2].buffer = &kind_u;
+    out[2].is_unsigned = 1;
+    out[2].is_null = &nulls[2];
+    out[2].error = &errs[2];
+    out[3].buffer_type = MYSQL_TYPE_LONGLONG;
+    out[3].buffer = &agent_id;
+    out[3].is_unsigned = 1;
+    out[3].is_null = &nulls[3];
+    out[3].error = &errs[3];
+    out[4].buffer_type = MYSQL_TYPE_LONGLONG;
+    out[4].buffer = &caste_id;
+    out[4].is_unsigned = 1;
+    out[4].is_null = &nulls[4];
+    out[4].error = &errs[4];
+    out[5].buffer_type = MYSQL_TYPE_STRING;
+    out[5].buffer = script;
+    out[5].buffer_length = sizeof script;
+    out[5].length = &script_len;
+    out[5].is_null = &nulls[5];
+    out[5].error = &errs[5];
+    if (mysql_stmt_execute(st) != 0 || mysql_stmt_bind_result(st, out) != 0 ||
+        mysql_stmt_store_result(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        mysql_stmt_close(st);
+        return -1;
+    }
+    for (;;) {
+        int index;
+        struct slot_spec *sl;
+        memset(worker, 0, sizeof worker);
+        memset(script, 0, sizeof script);
+        memset(nulls, 0, sizeof nulls);
+        memset(errs, 0, sizeof errs);
+        worker_len = 0;
+        script_len = 0;
+        slot_u = 0;
+        kind_u = 0;
+        agent_id = 0;
+        caste_id = 0;
+        fetch = mysql_stmt_fetch(st);
+        if (fetch == MYSQL_NO_DATA) {
+            break;
+        }
+        if (fetch != 0 || nulls[0] || nulls[1] || nulls[2] || errs[0] || errs[1] || errs[2]) {
+            note("caste: restore row\n");
+            continue;
+        }
+        worker[sizeof worker - 1] = '\0';
+        index = find_worker(worker);
+        if (index < 0 || slot_u >= specs[index].nslots) {
+            note("caste: %s slot %u past conf\n", worker, slot_u);
+            continue;
+        }
+        sl = &specs[index].slots[slot_u];
+        if (nulls[5] || errs[5] || script_len == 0 || script_len > 31 ||
+            (kind_u != 2 && kind_u != 3)) {
+            note("caste: %s slot %u bad row\n", worker, slot_u);
+            grid_clear_slot(worker, slot_u);
+            continue;
+        }
+        script[script_len] = '\0';
+        if (kind_u == 2) {
+            char key[32];
+            int nk;
+            if (nulls[3] || errs[3] || agent_id == 0 || agent_id > (uint64_t)INT32_MAX) {
+                note("caste: %s slot %u bad agent\n", worker, slot_u);
+                grid_clear_slot(worker, slot_u);
+                continue;
+            }
+            nk = grid_name_by_id("SELECT agent_name FROM agent WHERE id=?", agent_id, key,
+                                 sizeof key);
+            if (nk != 0) {
+                note("caste: %s slot %u missing agent\n", worker, slot_u);
+                grid_clear_slot(worker, slot_u);
+                continue;
+            }
+            grid_take(&specs[index], sl, 2, key, script, 0, agent_id, 0, (int)agent_id);
+        } else {
+            char type[32];
+            char family[32];
+            unsigned ordinal = 0;
+            int ck;
+            if (nulls[4] || errs[4] || caste_id == 0 || caste_id > (uint64_t)INT32_MAX) {
+                note("caste: %s slot %u bad caste\n", worker, slot_u);
+                grid_clear_slot(worker, slot_u);
+                continue;
+            }
+            ck = grid_caste_info(caste_id, type, sizeof type, &ordinal, family, sizeof family);
+            if (ck != 0) {
+                note("caste: %s slot %u missing caste\n", worker, slot_u);
+                grid_clear_slot(worker, slot_u);
+                continue;
+            }
+            grid_take(&specs[index], sl, 3, family, script, ordinal, 0, caste_id,
+                      (int)caste_id);
+            snprintf(sl->display, sizeof sl->display, "%s-%u", type, ordinal);
+        }
+    }
+    mysql_stmt_close(st);
+    return 0;
+}
+
+static int grid_sync(void) {
+    if (!database[0]) {
+        return 0;
+    }
+    if (grid_open() != 0) {
+        return -1;
+    }
+    if (grid_insert_missing() != 0 || grid_restore() != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void undo_place(int index, int si) {
+    struct slot_spec *sl = &specs[index].slots[si];
+    if (sl->db_placed && database[0] && grid_open() == 0) {
+        if (sl->kind == 3 && sl->caste_row != 0) {
+            grid_delete_caste(sl->caste_row);
+        }
+        grid_clear_slot(specs[index].name, sl->slot);
+    }
+    slot_wipe(sl);
+}
+
 static int think_name_empty(const struct plane_msg *msg) {
     int i;
     for (i = 0; i < 32; i++) {
@@ -866,22 +1478,6 @@ static int think_name_empty(const struct plane_msg *msg) {
         }
     }
     return 1;
-}
-
-static void send_start(int index) {
-    struct plane_msg msg;
-    uint32_t accepted = 0;
-    int rc;
-    memset(&msg, 0, sizeof msg);
-    msg.id = next_id++;
-    msg.op = PLANE_OP_START;
-    msg.a = specs[index].kind;
-    copy_str(msg.name, sizeof msg.name, specs[index].name);
-    rc = plane_try_send(plane, index, &msg, 1, &accepted);
-    if (rc == 0 && accepted == 1) {
-        specs[index].start_sent = 1;
-        specs[index].start_id = msg.id;
-    }
 }
 
 static int send_slot_op(int index, int si, int op) {
@@ -895,7 +1491,9 @@ static int send_slot_op(int index, int si, int op) {
     msg.a = sl->slot;
     if (op == PLANE_OP_LOAD) {
         msg.b = sl->caste_id;
+        msg.flags = (uint32_t)sl->kind & 0xffu;
         copy_str(msg.name, sizeof msg.name, sl->selector);
+        copy_str(msg.key, sizeof msg.key, sl->key_name);
     }
     rc = plane_try_send(plane, index, &msg, 1, &accepted);
     if (rc == 0 && accepted == 1) {
@@ -1004,22 +1602,15 @@ static void send_thinks(void) {
         if (plane_worker_state(plane, i, &state) != 0 || state != PLANE_STATE_READY) {
             continue;
         }
-        if (specs[i].phase1) {
-            if (specs[i].boot != 6) {
+        if (!specs[i].phase1 || specs[i].boot != 6) {
+            continue;
+        }
+        for (s = 0; s < specs[i].nslots; s++) {
+            if (!specs[i].slots[s].ready) {
                 continue;
             }
-            for (s = 0; s < specs[i].nslots; s++) {
-                if (!specs[i].slots[s].ready) {
-                    continue;
-                }
-                send_one_think(i, specs[i].slots[s].slot, specs[i].slots[s].caste_id);
-            }
-            continue;
+            send_one_think(i, specs[i].slots[s].slot, specs[i].slots[s].caste_id);
         }
-        if (!specs[i].start_sent) {
-            continue;
-        }
-        send_one_think(i, 0, 0);
     }
 }
 
@@ -1101,20 +1692,52 @@ static int gm_send(int fd, uint16_t op, uint16_t status, const char *text) {
     return write_full(fd, &body, sizeof body);
 }
 
-static void gm_status_line(char *dst, size_t cap, uint16_t op, unsigned status, const char *why) {
-    if (op == (uint16_t)PROTO_GM_SLOTS) {
-        snprintf(dst, cap, "slots %s status %u%s%s", gm_park_worker, status,
-                 (why && why[0]) ? " " : "", (why && why[0]) ? why : "");
+static void gm_status_line(char *dst, size_t cap, unsigned status, const char *why) {
+    const char *tail_sp = (why && why[0]) ? " " : "";
+    const char *tail = (why && why[0]) ? why : "";
+    if (gm_park_op == (uint16_t)PROTO_GM_SLOTS) {
+        snprintf(dst, cap, "slots %s status %u%s%s", gm_park_worker, status, tail_sp, tail);
         return;
     }
-    if (op == (uint16_t)PROTO_GM_UNLOAD) {
-        snprintf(dst, cap, "unload %s %d status %u%s%s", gm_park_worker, gm_park_slot, status,
-                 (why && why[0]) ? " " : "", (why && why[0]) ? why : "");
+    if (gm_park_op == (uint16_t)PROTO_GM_UNLOAD) {
+        if (!gm_park_placed) {
+            if (gm_park_kind == 3) {
+                snprintf(dst, cap, "unloadfamily %s status %u%s%s", gm_park_display, status,
+                         tail_sp, tail);
+            } else {
+                snprintf(dst, cap, "unloadagent %s status %u%s%s", gm_park_key, status, tail_sp,
+                         tail);
+            }
+            return;
+        }
+        if (gm_park_kind == 3) {
+            snprintf(dst, cap, "unloadfamily %s %s slot %d status %u%s%s", gm_park_display,
+                     gm_park_worker, gm_park_slot, status, tail_sp, tail);
+        } else {
+            snprintf(dst, cap, "unloadagent %s %s slot %d status %u%s%s", gm_park_key,
+                     gm_park_worker, gm_park_slot, status, tail_sp, tail);
+        }
         return;
     }
-    snprintf(dst, cap, "load %s %d %s %d status %u%s%s", gm_park_worker, gm_park_slot,
-             gm_park_selector, gm_park_caste, status, (why && why[0]) ? " " : "",
-             (why && why[0]) ? why : "");
+    if (!gm_park_placed) {
+        snprintf(dst, cap, "%s %s %s status %u%s%s",
+                 gm_park_kind == 3 ? "loadfamily" : "loadagent", gm_park_key, gm_park_script,
+                 status, tail_sp, tail);
+        return;
+    }
+    if (gm_park_kind == 3 && status == 0) {
+        snprintf(dst, cap, "loadfamily %s %s %s slot %d %s id %llu status 0", gm_park_key,
+                 gm_park_script, gm_park_worker, gm_park_slot, gm_park_display, gm_park_row);
+        return;
+    }
+    if (gm_park_kind == 3) {
+        snprintf(dst, cap, "loadfamily %s %s %s slot %d %s id %llu status %u%s%s", gm_park_key,
+                 gm_park_script, gm_park_worker, gm_park_slot, gm_park_display, gm_park_row,
+                 status, tail_sp, tail);
+        return;
+    }
+    snprintf(dst, cap, "loadagent %s %s %s slot %d status %u%s%s", gm_park_key, gm_park_script,
+             gm_park_worker, gm_park_slot, status, tail_sp, tail);
 }
 
 static void gm_close_park(void) {
@@ -1125,31 +1748,31 @@ static void gm_close_park(void) {
 }
 
 static void gm_fail_park(const char *why) {
-    char text[160];
+    char text[256];
     if (gm_park_fd < 0) {
         return;
     }
-    gm_status_line(text, sizeof text, gm_park_op, 4, why);
+    gm_status_line(text, sizeof text, 4, why);
     (void)gm_send(gm_park_fd, gm_park_op, 4, text);
     gm_close_park();
     gm_park_id = 0;
-    gm_restore_valid = 0;
+    gm_park_placed = 0;
     gm_park_index = -1;
 }
 
 static void gm_finish_park(unsigned status) {
-    char text[160];
+    char text[256];
     if (gm_park_fd < 0) {
         gm_park_id = 0;
-        gm_restore_valid = 0;
+        gm_park_placed = 0;
         gm_park_index = -1;
         return;
     }
-    gm_status_line(text, sizeof text, gm_park_op, status, NULL);
+    gm_status_line(text, sizeof text, status, NULL);
     (void)gm_send(gm_park_fd, gm_park_op, (uint16_t)status, text);
     gm_close_park();
     gm_park_id = 0;
-    gm_restore_valid = 0;
+    gm_park_placed = 0;
     gm_park_index = -1;
 }
 
@@ -1159,16 +1782,20 @@ static void format_slots(const struct worker_spec *w, char *dst, size_t cap) {
     dst[0] = '\0';
     for (s = 0; s < w->nslots; s++) {
         const struct slot_spec *sl = &w->slots[s];
-        char line[96];
+        char line[192];
         int n;
-        if (sl->inflight) {
-            n = snprintf(line, sizeof line, "%d %s %d not-ready\n", sl->slot, sl->selector,
-                         sl->caste_id);
-        } else if (!sl->held) {
-            n = snprintf(line, sizeof line, "%d empty\n", sl->slot);
+        const char *state;
+        if (sl->inflight || sl->kind != 0) {
+            state = (sl->inflight || !sl->ready) ? "not-ready" : "ready";
+            if (sl->kind == 3) {
+                n = snprintf(line, sizeof line, "%d family %s %s %s id %d %s\n", sl->slot,
+                             sl->key_name, sl->display, sl->selector, sl->caste_id, state);
+            } else {
+                n = snprintf(line, sizeof line, "%d agent %s %s %s\n", sl->slot, sl->key_name,
+                             sl->selector, state);
+            }
         } else {
-            n = snprintf(line, sizeof line, "%d %s %d %s\n", sl->slot, sl->selector, sl->caste_id,
-                         sl->ready ? "ready" : "not-ready");
+            n = snprintf(line, sizeof line, "%d empty\n", sl->slot);
         }
         if (n < 0 || (size_t)n >= sizeof line || used + (size_t)n >= cap) {
             break;
@@ -1189,29 +1816,314 @@ static int find_worker(const char *name) {
     return -1;
 }
 
-static void gm_refuse(int fd, const struct proto_gm_admin *body, const char *worker,
-                      const char *selector, const char *why) {
-    char text[160];
-    if (body->op == (uint16_t)PROTO_GM_SLOTS) {
-        snprintf(text, sizeof text, "slots %s status 4 %s", worker, why);
-    } else if (body->op == (uint16_t)PROTO_GM_UNLOAD) {
-        snprintf(text, sizeof text, "unload %s %u status 4 %s", worker, body->slot, why);
-    } else {
-        snprintf(text, sizeof text, "load %s %u %s %d status 4 %s", worker, body->slot, selector,
-                 body->caste_id, why);
+static void gm_field(char *dst, size_t cap, const uint8_t *src, uint8_t len) {
+    if (cap == 0) {
+        return;
     }
-    (void)gm_send(fd, body->op, 4, text);
+    if ((size_t)len >= cap) {
+        len = (uint8_t)(cap - 1);
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static void gm_reply_close(int fd, uint16_t op, uint16_t status, const char *text) {
+    (void)gm_send(fd, op, status, text);
+    close(fd);
+}
+
+static int agent_key_live(const char *key, uint64_t agent_id, int have_id) {
+    int i;
+    int s;
+    for (i = 0; i < nspecs; i++) {
+        for (s = 0; s < specs[i].nslots; s++) {
+            struct slot_spec *sl = &specs[i].slots[s];
+            if (sl->kind != 2) {
+                continue;
+            }
+            if (strcmp(sl->key_name, key) == 0) {
+                return 1;
+            }
+            if (have_id && sl->agent_row == agent_id) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int find_empty_slot(int *index, int *si) {
+    int i;
+    int s;
+    for (i = 0; i < nspecs; i++) {
+        if (!specs[i].phase1) {
+            continue;
+        }
+        for (s = 0; s < specs[i].nslots; s++) {
+            struct slot_spec *sl = &specs[i].slots[s];
+            if (!sl->held && !sl->inflight && sl->kind == 0 && sl->selector[0] == '\0') {
+                *index = i;
+                *si = s;
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+static int slot_accepts_op(int index, int si) {
+    uint32_t state = 0;
+    if (plane == NULL || plane_worker_state(plane, index, &state) != 0 ||
+        state != PLANE_STATE_READY || specs[index].boot != 6 ||
+        specs[index].slots[si].op_id != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+static void park_arm(int fd, int index, int si, uint16_t op) {
+    struct slot_spec *sl = &specs[index].slots[si];
+    memset(gm_park_worker, 0, sizeof gm_park_worker);
+    memset(gm_park_key, 0, sizeof gm_park_key);
+    memset(gm_park_script, 0, sizeof gm_park_script);
+    memset(gm_park_display, 0, sizeof gm_park_display);
+    copy_str(gm_park_worker, sizeof gm_park_worker, specs[index].name);
+    copy_str(gm_park_key, sizeof gm_park_key, sl->key_name);
+    copy_str(gm_park_script, sizeof gm_park_script, sl->selector);
+    copy_str(gm_park_display, sizeof gm_park_display, sl->display);
+    gm_park_op = op;
+    gm_park_slot = sl->slot;
+    gm_park_kind = sl->kind;
+    gm_park_row = sl->kind == 3 ? (unsigned long long)sl->caste_row
+                                : (unsigned long long)sl->agent_row;
+    gm_park_placed = 1;
+    gm_park_index = index;
+    gm_park_id = sl->op_id;
+    gm_park_deadline = mono_ms() + 35000;
+    gm_park_fd = fd;
+}
+
+static void gm_load(int fd, int kind, const char *key, const char *script) {
+    char text[256];
+    int index = -1;
+    int si = -1;
+    int have_db = database[0] != '\0';
+    uint64_t agent_id = 0;
+    uint64_t family_id = 0;
+    uint64_t caste_id = 0;
+    unsigned ordinal = 0;
+    struct slot_spec *sl;
+    if (gm_park_fd >= 0) {
+        snprintf(text, sizeof text, "%s %s %s status 4 busy",
+                 kind == 3 ? "loadfamily" : "loadagent", key, script);
+        gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+        return;
+    }
+    gm_park_op = (uint16_t)PROTO_GM_LOAD;
+    gm_park_kind = kind;
+    gm_park_placed = 0;
+    copy_str(gm_park_key, sizeof gm_park_key, key);
+    copy_str(gm_park_script, sizeof gm_park_script, script);
+    gm_park_display[0] = '\0';
+    gm_park_row = 0;
+    if (have_db) {
+        int found;
+        if (grid_open() != 0) {
+            gm_status_line(text, sizeof text, 4, "database");
+            gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+            return;
+        }
+        if (kind == 2) {
+            found = grid_lookup_id("SELECT id FROM agent WHERE agent_name=?", key, &agent_id);
+            if (found < 0) {
+                gm_status_line(text, sizeof text, 4, "database");
+                gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+                return;
+            }
+            if (found > 0) {
+                gm_status_line(text, sizeof text, 4, "unknown-key");
+                gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+                return;
+            }
+            if (agent_id > (uint64_t)INT32_MAX) {
+                gm_status_line(text, sizeof text, 4, "database");
+                gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+                return;
+            }
+            found = grid_agent_placed(agent_id);
+            if (found < 0) {
+                gm_status_line(text, sizeof text, 4, "database");
+                gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+                return;
+            }
+            if (found > 0 || agent_key_live(key, agent_id, 1)) {
+                gm_status_line(text, sizeof text, 3, NULL);
+                gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 3, text);
+                return;
+            }
+        } else {
+            found = grid_lookup_id("SELECT id FROM family WHERE family_name=?", key, &family_id);
+            if (found < 0) {
+                gm_status_line(text, sizeof text, 4, "database");
+                gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+                return;
+            }
+            if (found > 0) {
+                gm_status_line(text, sizeof text, 4, "unknown-key");
+                gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+                return;
+            }
+        }
+    } else if (kind == 3) {
+        gm_status_line(text, sizeof text, 4, "database");
+        gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+        return;
+    } else if (agent_key_live(key, 0, 0)) {
+        gm_status_line(text, sizeof text, 3, NULL);
+        gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 3, text);
+        return;
+    }
+    if (find_empty_slot(&index, &si) != 0) {
+        gm_status_line(text, sizeof text, 4, "grid-full");
+        gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+        return;
+    }
+    if (!slot_accepts_op(index, si)) {
+        gm_status_line(text, sizeof text, 4, "busy");
+        gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+        return;
+    }
+    sl = &specs[index].slots[si];
+    if (have_db && kind == 2) {
+        if (grid_fill_agent(specs[index].name, sl->slot, agent_id, script) != 0) {
+            gm_status_line(text, sizeof text, 4, "database");
+            gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+            return;
+        }
+        grid_take(&specs[index], sl, 2, key, script, 0, agent_id, 0, (int)agent_id);
+    } else if (have_db && kind == 3) {
+        if (grid_fill_family(specs[index].name, sl->slot, family_id, script, &caste_id,
+                             &ordinal) != 0) {
+            gm_status_line(text, sizeof text, 4, "database");
+            gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+            return;
+        }
+        grid_take(&specs[index], sl, 3, key, script, ordinal, 0, caste_id, (int)caste_id);
+    } else {
+        grid_take(&specs[index], sl, 2, key, script, 0, 0, 0, 0);
+        sl->db_placed = 0;
+    }
+    if (send_slot_op(index, si, PLANE_OP_LOAD) != 0) {
+        copy_str(gm_park_worker, sizeof gm_park_worker, specs[index].name);
+        copy_str(gm_park_display, sizeof gm_park_display, sl->display);
+        gm_park_row = (unsigned long long)sl->caste_row;
+        gm_park_slot = sl->slot;
+        gm_park_placed = 1;
+        undo_place(index, si);
+        gm_status_line(text, sizeof text, 4, "ring-full");
+        gm_park_placed = 0;
+        gm_reply_close(fd, (uint16_t)PROTO_GM_LOAD, 4, text);
+        return;
+    }
+    park_arm(fd, index, si, (uint16_t)PROTO_GM_LOAD);
+}
+
+static int find_loaded(int kind, const char *key, const char *script, unsigned ordinal,
+                       int *index, int *si) {
+    int i;
+    int s;
+    int count = 0;
+    for (i = 0; i < nspecs; i++) {
+        for (s = 0; s < specs[i].nslots; s++) {
+            struct slot_spec *sl = &specs[i].slots[s];
+            int match = 0;
+            if (sl->kind != kind) {
+                continue;
+            }
+            if (kind == 2) {
+                match = strcmp(sl->key_name, key) == 0;
+            } else {
+                char built[64];
+                snprintf(built, sizeof built, "%s-%u", script, ordinal);
+                match = strcmp(sl->display, built) == 0;
+            }
+            if (!match) {
+                continue;
+            }
+            count++;
+            *index = i;
+            *si = s;
+        }
+    }
+    return count;
+}
+
+static void gm_unload(int fd, int kind, const char *key, const char *script, unsigned ordinal) {
+    char text[256];
+    char display[64];
+    int index = -1;
+    int si = -1;
+    int count;
+    if (gm_park_fd >= 0) {
+        if (kind == 3) {
+            snprintf(text, sizeof text, "unloadfamily %s-%u status 4 busy", script, ordinal);
+        } else {
+            snprintf(text, sizeof text, "unloadagent %s status 4 busy", key);
+        }
+        gm_reply_close(fd, (uint16_t)PROTO_GM_UNLOAD, 4, text);
+        return;
+    }
+    gm_park_op = (uint16_t)PROTO_GM_UNLOAD;
+    gm_park_kind = kind;
+    gm_park_placed = 0;
+    copy_str(gm_park_key, sizeof gm_park_key, key);
+    gm_park_script[0] = '\0';
+    if (kind == 3) {
+        snprintf(display, sizeof display, "%s-%u", script, ordinal);
+        copy_str(gm_park_display, sizeof gm_park_display, display);
+    } else {
+        gm_park_display[0] = '\0';
+    }
+    count = find_loaded(kind, key, script, ordinal, &index, &si);
+    if (count == 0) {
+        gm_status_line(text, sizeof text, 3, NULL);
+        gm_reply_close(fd, (uint16_t)PROTO_GM_UNLOAD, 3, text);
+        return;
+    }
+    if (count > 1) {
+        gm_status_line(text, sizeof text, 4, "ambiguous");
+        gm_reply_close(fd, (uint16_t)PROTO_GM_UNLOAD, 4, text);
+        return;
+    }
+    if (!slot_accepts_op(index, si)) {
+        gm_status_line(text, sizeof text, 4, "busy");
+        gm_reply_close(fd, (uint16_t)PROTO_GM_UNLOAD, 4, text);
+        return;
+    }
+    if (send_slot_op(index, si, PLANE_OP_CLEAR) != 0) {
+        copy_str(gm_park_worker, sizeof gm_park_worker, specs[index].name);
+        gm_park_slot = specs[index].slots[si].slot;
+        gm_park_placed = 1;
+        gm_status_line(text, sizeof text, 4, "ring-full");
+        gm_park_placed = 0;
+        gm_reply_close(fd, (uint16_t)PROTO_GM_UNLOAD, 4, text);
+        return;
+    }
+    park_arm(fd, index, si, (uint16_t)PROTO_GM_UNLOAD);
 }
 
 static void gm_handle(int fd) {
     struct proto_frame frame;
     struct proto_gm_admin body;
     char worker[32];
-    char selector[32];
+    char key[32];
+    char script[32];
     int index;
-    int si;
     memset(&frame, 0, sizeof frame);
     memset(&body, 0, sizeof body);
+    memset(worker, 0, sizeof worker);
+    memset(key, 0, sizeof key);
+    memset(script, 0, sizeof script);
     if (read_full_ms(fd, &frame, sizeof frame, 1000) != 0 ||
         frame.nbytes != sizeof body ||
         read_full_ms(fd, &body, sizeof body, 1000) != 0) {
@@ -1224,89 +2136,26 @@ static void gm_handle(int fd) {
         close(fd);
         return;
     }
-    memcpy(worker, body.worker, body.worker_len);
-    worker[body.worker_len] = '\0';
-    selector[0] = '\0';
-    if (body.selector_len > 0) {
-        memcpy(selector, body.selector, body.selector_len);
-        selector[body.selector_len] = '\0';
-    }
-    index = find_worker(worker);
-    if (index < 0) {
-        gm_refuse(fd, &body, worker, selector, "unknown-worker");
-        close(fd);
-        return;
-    }
-    if (!specs[index].phase1) {
-        gm_refuse(fd, &body, worker, selector, "not-phase1");
-        close(fd);
-        return;
-    }
+    gm_field(worker, sizeof worker, body.worker, body.worker_len);
+    gm_field(key, sizeof key, body.key, body.key_len);
+    gm_field(script, sizeof script, body.script, body.script_len);
     if (body.op == (uint16_t)PROTO_GM_SLOTS) {
         char text[PROTO_GM_TEXT_MAX];
+        index = find_worker(worker);
+        if (index < 0) {
+            snprintf(text, sizeof text, "slots %s status 4 unknown-worker", worker);
+            gm_reply_close(fd, body.op, 4, text);
+            return;
+        }
         format_slots(&specs[index], text, sizeof text);
-        (void)gm_send(fd, body.op, 0, text);
-        close(fd);
+        gm_reply_close(fd, body.op, 0, text);
         return;
     }
-    if (gm_park_fd >= 0) {
-        gm_refuse(fd, &body, worker, selector, "busy");
-        close(fd);
-        return;
-    }
-    if ((int)body.slot >= specs[index].nslots) {
-        char text[160];
-        if (body.op == (uint16_t)PROTO_GM_UNLOAD) {
-            snprintf(text, sizeof text, "unload %s %u status 3", worker, body.slot);
-        } else {
-            snprintf(text, sizeof text, "load %s %u %s %d status 3", worker, body.slot, selector,
-                     body.caste_id);
-        }
-        (void)gm_send(fd, body.op, 3, text);
-        close(fd);
-        return;
-    }
-    si = (int)body.slot;
-    {
-        uint32_t state = 0;
-        if (plane == NULL || plane_worker_state(plane, index, &state) != 0 ||
-            state != PLANE_STATE_READY || specs[index].boot != 6 ||
-            specs[index].slots[si].op_id != 0) {
-            gm_refuse(fd, &body, worker, selector, "busy");
-            close(fd);
-            return;
-        }
-    }
-    gm_restore_valid = 0;
     if (body.op == (uint16_t)PROTO_GM_LOAD) {
-        copy_str(gm_restore_selector, sizeof gm_restore_selector, specs[index].slots[si].selector);
-        gm_restore_caste = specs[index].slots[si].caste_id;
-        gm_restore_valid = 1;
-        specs[index].slots[si].caste_id = body.caste_id;
-        copy_str(specs[index].slots[si].selector, sizeof specs[index].slots[si].selector, selector);
-        if (send_slot_op(index, si, PLANE_OP_LOAD) != 0) {
-            copy_str(specs[index].slots[si].selector, sizeof specs[index].slots[si].selector,
-                     gm_restore_selector);
-            specs[index].slots[si].caste_id = gm_restore_caste;
-            gm_restore_valid = 0;
-            gm_refuse(fd, &body, worker, selector, "ring-full");
-            close(fd);
-            return;
-        }
-    } else if (send_slot_op(index, si, PLANE_OP_CLEAR) != 0) {
-        gm_refuse(fd, &body, worker, selector, "ring-full");
-        close(fd);
+        gm_load(fd, body.kind, key, script);
         return;
     }
-    copy_str(gm_park_worker, sizeof gm_park_worker, worker);
-    copy_str(gm_park_selector, sizeof gm_park_selector, selector);
-    gm_park_op = body.op;
-    gm_park_slot = (int)body.slot;
-    gm_park_caste = body.caste_id;
-    gm_park_index = index;
-    gm_park_id = specs[index].slots[si].op_id;
-    gm_park_deadline = mono_ms() + 35000;
-    gm_park_fd = fd;
+    gm_unload(fd, body.kind, key, script, body.ordinal);
 }
 
 static int peer_allowed(int fd) {
@@ -1355,14 +2204,14 @@ static void gm_accept(void) {
 }
 
 static void gm_check_timeout(void) {
-    char text[160];
+    char text[256];
     if (gm_park_fd < 0) {
         return;
     }
     if (mono_ms() < gm_park_deadline) {
         return;
     }
-    gm_status_line(text, sizeof text, gm_park_op, 4, "timeout");
+    gm_status_line(text, sizeof text, 4, "timeout");
     (void)gm_send(gm_park_fd, gm_park_op, 4, text);
     gm_close_park();
 }
@@ -1416,19 +2265,10 @@ static void drain_replies(void) {
         }
         for (n = 0; n < got; n++) {
             int s;
-            if (specs[i].start_id != 0 && msgs[n].id == specs[i].start_id) {
-                if (msgs[n].status == 0) {
-                    specs[i].backoff_ms = 1000;
-                } else {
-                    char outcome[16];
-                    snprintf(outcome, sizeof outcome, "%d", msgs[n].status);
-                    host_log("worker", "fail", specs[i].name, outcome);
-                }
-                specs[i].start_id = 0;
-            }
             for (s = 0; s < specs[i].nslots; s++) {
                 struct slot_spec *sl = &specs[i].slots[s];
                 char outcome[16];
+                char failed_name[32];
                 if (sl->op_id == 0 || msgs[n].id != sl->op_id) {
                     continue;
                 }
@@ -1436,31 +2276,21 @@ static void drain_replies(void) {
                     if (msgs[n].status == 0) {
                         sl->ready = 1;
                         sl->held = 1;
-                    } else if (msgs[n].status == 1 || msgs[n].status == 2) {
-                        sl->ready = 0;
-                        sl->held = 1;
-                    } else if (gm_restore_valid && msgs[n].id == gm_park_id) {
-                        copy_str(sl->selector, sizeof sl->selector, gm_restore_selector);
-                        sl->caste_id = gm_restore_caste;
-                    }
-                    if (msgs[n].status != 0) {
+                    } else {
                         snprintf(outcome, sizeof outcome, "%d", msgs[n].status);
-                        host_log("worker", "fail", sl->selector, outcome);
+                        copy_str(failed_name, sizeof failed_name, sl->selector);
+                        host_log("worker", "fail", failed_name, outcome);
+                        undo_place(i, s);
                     }
                 } else if (sl->op == PLANE_OP_CLEAR) {
                     if (msgs[n].status == 0) {
-                        char kept[32];
-                        int kept_caste = sl->caste_id;
-                        /* prove-clear reloads this selector. A GM unload must not. */
+                        /* prove-clear reloads this slot. It does not touch the row. */
                         int reload = (prove_clear == 0 && specs[i].boot == 3 && s == 0);
-                        copy_str(kept, sizeof kept, sl->selector);
-                        sl->ready = 0;
-                        sl->held = 0;
-                        sl->selector[0] = '\0';
-                        sl->caste_id = 0;
                         if (reload) {
-                            copy_str(sl->selector, sizeof sl->selector, kept);
-                            sl->caste_id = kept_caste;
+                            sl->ready = 0;
+                            sl->held = 0;
+                        } else {
+                            undo_place(i, s);
                         }
                     } else {
                         snprintf(outcome, sizeof outcome, "%d", msgs[n].status);
@@ -1520,7 +2350,7 @@ static void spawn_one(int index) {
         }
         return;
     }
-    /* Image ready is not a login. Backoff resets when START returns 0. */
+    /* Image ready is not a login. */
     specs[index].next_spawn_ms = 0;
     host_log("worker", "ready", specs[index].name, "ok");
 }
@@ -1599,6 +2429,7 @@ static int open_plane(void) {
 
 static void reload_conf(void) {
     stop_workers();
+    grid_close();
     database[0] = '\0';
     pool_size = 2;
     think_hz = 2;
@@ -1609,6 +2440,9 @@ static void reload_conf(void) {
     }
     if (!database[0] && lookup_database() != 0) {
         note("agent_log: no database, inserts skipped\n");
+    }
+    if (database[0] && grid_sync() != 0) {
+        note("caste: grid was not restored\n");
     }
     if (open_plane() != 0) {
         host_log("host", "reload", game_name, "failed");
@@ -1706,8 +2540,6 @@ static void control_loop(void) {
                 state == PLANE_STATE_READY) {
                 if (specs[i].phase1) {
                     advance_phase1(i);
-                } else if (!specs[i].start_sent) {
-                    send_start(i);
                 }
             }
             if (pid <= 0 && specs[i].next_spawn_ms <= now && !specs[i].expect_exit) {
@@ -1758,11 +2590,16 @@ int main(int argc, char **argv) {
         log_told = 1;
     }
     arm_signals();
+    if (database[0] && grid_sync() != 0) {
+        note("caste: grid was not restored\n");
+    }
     if (gm_bind() != 0) {
+        grid_close();
         return 1;
     }
     if (open_plane() != 0) {
         gm_unbind();
+        grid_close();
         return 1;
     }
     logger_start();
@@ -1772,6 +2609,7 @@ int main(int argc, char **argv) {
     stop_workers();
     host_log("host", "stop", game_name, "ok");
     logger_stop();
+    grid_close();
     if (signal_fd >= 0) {
         close(signal_fd);
     }

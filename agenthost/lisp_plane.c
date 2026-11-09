@@ -78,7 +78,7 @@ struct plane_control {
     uint8_t _pad[144];
 };
 
-_Static_assert(sizeof(struct plane_msg) == 64, "plane_msg slot");
+_Static_assert(sizeof(struct plane_msg) == 128, "plane_msg slot");
 _Static_assert(offsetof(struct plane_ring, tail) == 64, "ring tail line");
 _Static_assert(offsetof(struct plane_ring, head) == 128, "ring head line");
 _Static_assert(offsetof(struct plane_ring, slots) == 192, "ring slots");

@@ -50,20 +50,22 @@ extern "C" {
 #define PLANE_POOL_MAX 8
 #define PLANE_RING_CAP 1024
 
-#define PLANE_OP_THINK 1 /* a = slot, b = caste_id; name empty. Legacy a and b are 0. */
-#define PLANE_OP_START 2 /* a = login type 2 or 3; name = identity */
-#define PLANE_OP_LOAD 3  /* a = slot, b = caste_id, name = selector */
-#define PLANE_OP_CLEAR 4 /* a = slot; b and name unused */
+#define PLANE_OP_THINK 1 /* a = slot, b = routing id. name, key, and flags are 0. */
+/* Opcode 2 was PLANE_OP_START. It is not reused. */
+#define PLANE_OP_LOAD 3  /* a = slot, b = routing id, name = script, key = key file.
+                            flags bits 0..7 are login type 2 or 3.
+                            bits 8..31 are 0. */
+#define PLANE_OP_CLEAR 4 /* a = slot. b, name, key, and flags are 0. */
 
 #define PLANE_STATE_INIT 0u
 #define PLANE_STATE_READY 1u
 #define PLANE_STATE_STOP 2u
 #define PLANE_STATE_DEAD 3u
 
-/* 64-byte slot so adjacent messages do not share a cache line.
-   name is a NUL-terminated identity of at most 31 bytes. It is not
-   a path and it is not a script body. START and LOAD fill it.
-   THINK and CLEAR leave it empty. */
+/* 128-byte slot so the script and the key each sit on their own line.
+   Both names are NUL-terminated and at most 31 bytes. They are not
+   paths and they are not script bodies. LOAD fills name and key.
+   THINK and CLEAR leave both empty and leave flags 0. */
 struct plane_msg {
     uint64_t id;
     int32_t op;
@@ -73,6 +75,8 @@ struct plane_msg {
     int32_t result;
     uint32_t flags;
     char name[32];
+    char key[32];
+    uint8_t pad[32];
 };
 
 struct plane_sample {

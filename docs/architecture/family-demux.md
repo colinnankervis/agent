@@ -6,7 +6,7 @@ Companion to protocol `docs/architecture/family-demux.md`.
 
 One `agentworker` has one TCP connection per loaded slot. The host chooses the slot. The C layer demuxes that connection by unit `actor_id`. The roster starts empty. One script may own several bodies, and those bodies share the slot's connection. The connection was already chosen by `caste.id`.
 
-A frame with no `actor_id` is the system frame. Every slot has one. A `none` cap has no entity frames. `single` has at most one. `multi` has as many as have been spawned.
+A frame with no `actor_id` is the system frame. Every slot has one. Entity frames are the bodies that have been spawned. Every ready connection stays open to births.
 
 ## Spawn and death
 
