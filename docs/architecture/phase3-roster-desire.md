@@ -10,7 +10,7 @@ To exercise this path before full dynamic population, a GM-only command is usefu
 
 ## Scaling
 
-Any number of UNIX hosts may run agents. Each family lives on exactly one host. Public face is TCP (family key + `actor_id` demux). Private back-end is UDS.
+Any number of UNIX hosts may run agents. Each family lives on exactly one host. The public face is one TCP connection per loaded script. `caste_id` selects that connection, and `actor_id` selects the entity on it. The private back-end is UDS.
 
 ## UDS
 
