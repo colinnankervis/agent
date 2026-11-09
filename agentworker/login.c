@@ -1308,55 +1308,71 @@ void agent_layer_configure(const char *cnf, const char *game, const char *databa
     }
 }
 
-int agent_layer_on_start(int type, const char *name) {
-    struct conn_gate *g = &gates[0];
+static void wait_parked(struct conn_gate *g);
+
+static int name_len_ok(const char *s, size_t *n_out) {
     size_t n;
-    if (!gates_inited || !name) {
-        return -1;
+    if (!s) {
+        return 0;
     }
-    n = strlen(name);
+    n = strlen(s);
     if (n == 0 || n > 31) {
-        return -1;
+        return 0;
     }
-    if (type != PROTO_LOGIN_AGENT && type != PROTO_LOGIN_AGENT_FAMILY) {
-        return -1;
-    }
-    if (!g->thread_up) {
-        return -1;
-    }
-    pthread_mutex_lock(&g->hello_mu);
-    g->hello_ok = 0;
-    g->login_failed = 0;
-    pthread_mutex_unlock(&g->hello_mu);
-    pthread_mutex_lock(&g->start_mu);
-    g->io_login_type = type;
-    memcpy(g->io_identity, name, n);
-    g->io_identity[n] = '\0';
-    __atomic_store_n(&g->clearing, 0, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&g->start_mu);
-    log_set_who(g->io_identity);
-    wake_slot(g);
-    if (!wait_hello(g)) {
-        agent_layer_shutdown();
-        return -1;
-    }
-    return agent_script_resolve(g->io_identity, agent_session_account(), g->io_login_type);
+    *n_out = n;
+    return 1;
 }
 
-int agent_layer_on_load(int slot, int caste, const char *selector) {
+static void release_occupied(struct conn_gate *g) {
+    pthread_mutex_lock(&g->start_mu);
+    g->occupied = 0;
+    g->ready = 0;
+    g->loaded = 0;
+    g->caste = 0;
+    g->selector[0] = '\0';
+    g->io_identity[0] = '\0';
+    pthread_mutex_unlock(&g->start_mu);
+}
+
+int agent_layer_family_caste(void) {
     struct conn_gate *g;
-    size_t n;
-    if (!gates_inited || !selector) {
+    int id;
+    int type;
+    if (!gates_inited) {
+        return 0;
+    }
+    g = io_gate();
+    pthread_mutex_lock(&g->start_mu);
+    type = g->io_login_type;
+    id = g->caste;
+    pthread_mutex_unlock(&g->start_mu);
+    if (type != PROTO_LOGIN_AGENT_FAMILY || id < 1) {
+        return 0;
+    }
+    return id;
+}
+
+int agent_layer_on_load(int slot, int caste, int wire_type, const char *key,
+                        const char *script) {
+    struct conn_gate *g;
+    size_t key_n;
+    size_t script_n;
+    if (!gates_inited) {
         return 3;
     }
     if (slot < 0 || slot >= nslots || slot >= nconns) {
         return 3;
     }
-    if (caste < 1) {
+    if (wire_type != PROTO_LOGIN_AGENT && wire_type != PROTO_LOGIN_AGENT_FAMILY) {
         return 3;
     }
-    n = strlen(selector);
-    if (n == 0 || n > 31) {
+    if (wire_type == PROTO_LOGIN_AGENT_FAMILY && caste < 1) {
+        return 3;
+    }
+    if (wire_type == PROTO_LOGIN_AGENT && caste < 0) {
+        return 3;
+    }
+    if (!name_len_ok(key, &key_n) || !name_len_ok(script, &script_n)) {
         return 3;
     }
     g = &gates[slot];
@@ -1372,14 +1388,15 @@ int agent_layer_on_load(int slot, int caste, const char *selector) {
     g->ready = 0;
     g->loaded = 0;
     g->caste = caste;
-    memcpy(g->selector, selector, n);
-    g->selector[n] = '\0';
-    g->io_login_type = PROTO_LOGIN_AGENT;
-    memcpy(g->io_identity, selector, n);
-    g->io_identity[n] = '\0';
+    memcpy(g->selector, script, script_n);
+    g->selector[script_n] = '\0';
+    g->io_login_type = wire_type;
+    memcpy(g->io_identity, key, key_n);
+    g->io_identity[key_n] = '\0';
     __atomic_store_n(&g->clearing, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g->start_mu);
-    if (agent_script_prepare(selector) != 0) {
+    if (agent_script_prepare(script) != 0) {
+        release_occupied(g);
         return 1;
     }
     pthread_mutex_lock(&g->hello_mu);
@@ -1396,6 +1413,8 @@ int agent_layer_on_load(int slot, int caste, const char *selector) {
                 shutdown(fd, SHUT_RDWR);
             }
         }
+        wait_parked(g);
+        release_occupied(g);
         return 2;
     }
     return 0;

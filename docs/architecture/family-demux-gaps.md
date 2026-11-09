@@ -18,9 +18,9 @@ does not mean the connection is a one-body agent.
 
 Communication delivers entity views for the unit `actor_id`s on
 the connection that `caste.id` selected. The worker demuxes by
-`actor_id`. A `none` caste receives the system frame and no
-entity views. A `single` caste has at most one entity view. A
-`multi` caste has one per live unit.
+`actor_id`. Every connection receives the system frame. Entity
+views are one per live unit. A ready connection stays open to
+births.
 
 ## 3. Roster mapping
 

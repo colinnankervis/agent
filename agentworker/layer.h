@@ -23,14 +23,15 @@ void agent_layer_set_limits(int connections, int slots);
 int agent_layer_connections(void);
 int agent_layer_slots(void);
 
-/* 0 script path is ready. 1 no script, process stays up.
-   -1 login failed. The caller exits the process. */
-int agent_layer_on_start(int login_type, const char *name);
-
 /* 0 HELLO completed and the script path is stored. 1 the file is missing.
-   2 login failed or HELLO timed out. 3 bad slot, duplicate, or over the limit.
-   The process stays up. The slot is not marked ready here. */
-int agent_layer_on_load(int slot, int caste, const char *selector);
+   2 login failed or HELLO timed out. 3 bad slot, duplicate, bad type, or
+   over the limit. The process stays up. The slot is not marked ready here.
+   key is the key file name. script is scripts/<script>.lisp.
+   login_type is 2 or 3. caste may be 0 for type 2. */
+int agent_layer_on_load(int slot, int caste, int login_type,
+                        const char *key, const char *script);
+/* caste.id of the calling thread's slot when that login is a family. 0 otherwise. */
+int agent_layer_family_caste(void);
 void agent_layer_mark_ready(int slot);
 
 /* Logs the clear line. 0 and *unload is 1 when the script was loaded.
@@ -103,8 +104,5 @@ void agent_log_stop(void);
 void agent_log_set_agent(long long agent_id, int known);
 
 void agent_script_configure(const char *cnf, const char *database, const char *core);
-/* 0 a path is stored. 1 no script. A reached table with a mismatched
-   HELLO id does not fall back to the identity name. */
-int agent_script_resolve(const char *identity, uint64_t account, int login_type);
 
 #endif

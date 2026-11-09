@@ -393,7 +393,7 @@ Legacy `PLANE_OP_START` for login type 2 uses the same callable (`handle_start` 
 
 ### Family mode, same binary, not scheduled
 
-The one-connection family loader in the rest of this section is withdrawn. `phase2a-family-protocol.md` and `phase2b-worker-demux.md` are the connection model: the host places one TCP connection per loaded script, login does not `ENTER`, and the roster cap is `none`, `single`, or `multi`. Do not implement the loader below. It assumed one family socket and one package per caste string.
+The one-connection family loader in the rest of this section is withdrawn. `phase2a-family-protocol.md` and `phase2b-worker-demux.md` are the connection model: the host places one TCP connection per loaded script, login does not `ENTER`, and every ready connection stays open to births. Do not implement the loader below. It assumed one family socket and one package per caste string.
 
 Not in the first PR, and not a follow-on PR in this plan. Phase 2a has not named the frame bytes. This document does not invent them, and it does not contain a PR whose job is to invent them. What remains below is kept so the package constraints (no thread per caste, no rows at login, aliens once) are not lost. It is not an implementation schedule, and its "one family socket" steps are not a design.
 

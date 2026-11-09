@@ -26,7 +26,8 @@ mkdir -p "$tmp/slice/agent/scripts"
 cat >"$tmp/slice/agent/agenthost.conf" <<'EOF'
 pool 2
 think-hz 10
-worker agent deer-01
+workers 1
+slots 1
 control-port 41731
 EOF
 cp lisp/scripts/harvest.lisp "$tmp/slice/agent/scripts/deer-01.lisp"
@@ -62,6 +63,75 @@ fi
         --game-root "$tmp"
 ) >/var/log/gamed/agent.slice.log 2>&1 &
 host_pid=$!
+
+python3 - 127.0.0.1 41731 <<'PY'
+import socket, struct, sys, time
+
+host = sys.argv[1]
+port = int(sys.argv[2])
+deadline = time.time() + 60
+magic = struct.unpack("<I", b"VEW1")[0]
+
+def field(text):
+    raw = text.encode("ascii")
+    return len(raw), raw + b"\x00" * (32 - len(raw))
+
+def gm(op, kind, mode, worker, key, script, ordinal, expect_status, expect_text):
+    last = "no reply"
+    wlen, worker_b = field(worker)
+    klen, key_b = field(key)
+    slen, script_b = field(script)
+    frame = struct.pack("<IHHII", magic, 1, 13, 108, 0)
+    body = struct.pack(
+        "<HBBBBBBI32s32s32s",
+        op, kind, mode, wlen, klen, slen, 0, ordinal,
+        worker_b, key_b, script_b,
+    )
+    if len(body) != 108:
+        sys.stderr.write("slice gm: body %d\n" % len(body))
+        sys.exit(1)
+    while time.time() < deadline:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(remaining)
+            sock.connect((host, port))
+            sock.sendall(frame + body)
+            buf = b""
+            while len(buf) < 536:
+                chunk = sock.recv(536 - len(buf))
+                if not chunk:
+                    break
+                buf += chunk
+            sock.close()
+        except (ConnectionRefusedError, socket.timeout, OSError) as exc:
+            last = str(exc)
+            time.sleep(0.2)
+            continue
+        if len(buf) < 24:
+            last = "short reply"
+            time.sleep(0.2)
+            continue
+        status = struct.unpack_from("<H", buf, 18)[0]
+        text_len = struct.unpack_from("<H", buf, 20)[0]
+        if text_len > 512:
+            text_len = 512
+        text = buf[24:24 + text_len].decode("utf-8", "replace")
+        if status == 4 and "busy" in text:
+            last = text
+            time.sleep(0.2)
+            continue
+        if status != expect_status or (expect_text and expect_text not in text):
+            sys.stderr.write("slice gm: status %s %s\n" % (status, text))
+            sys.exit(1)
+        return
+    sys.stderr.write("slice gm: gave up (%s)\n" % last)
+    sys.exit(1)
+
+gm(3, 2, 0, "", "deer-01", "deer-01", 0, 0, None)
+PY
 
 if ! read -r -t 30 hello_line <&"${FIX[0]}"; then
     echo "slice: no hello" >&2

@@ -78,20 +78,24 @@ port = int(sys.argv[2])
 deadline = time.time() + 60
 magic = struct.unpack("<I", b"VEW1")[0]
 
-def gm(op, slot, caste, worker, selector):
+def field(text):
+    raw = text.encode("ascii")
+    return len(raw), raw + b"\x00" * (32 - len(raw))
+
+def gm(op, kind, mode, worker, key, script, ordinal, expect_status, expect_text):
     last = "no reply"
-    frame = struct.pack("<IHHII", magic, 1, 13, 76, 0)
+    wlen, worker_b = field(worker)
+    klen, key_b = field(key)
+    slen, script_b = field(script)
+    frame = struct.pack("<IHHII", magic, 1, 13, 108, 0)
     body = struct.pack(
-        "<HHiBBH32s32s",
-        op,
-        slot,
-        caste,
-        len(worker),
-        len(selector),
-        0,
-        worker.encode(),
-        selector.encode(),
+        "<HBBBBBBI32s32s32s",
+        op, kind, mode, wlen, klen, slen, 0, ordinal,
+        worker_b, key_b, script_b,
     )
+    if len(body) != 108:
+        sys.stderr.write("slice-two gm: body %d\n" % len(body))
+        sys.exit(1)
     while time.time() < deadline:
         remaining = deadline - time.time()
         if remaining <= 0:
@@ -108,7 +112,7 @@ def gm(op, slot, caste, worker, selector):
                     break
                 buf += chunk
             sock.close()
-        except (FileNotFoundError, ConnectionRefusedError, socket.timeout, OSError) as exc:
+        except (ConnectionRefusedError, socket.timeout, OSError) as exc:
             last = str(exc)
             time.sleep(0.2)
             continue
@@ -125,17 +129,18 @@ def gm(op, slot, caste, worker, selector):
             last = text
             time.sleep(0.2)
             continue
-        if status != 0:
+        if status != expect_status or (expect_text and expect_text not in text):
             sys.stderr.write("slice-two gm: status %s %s\n" % (status, text))
             sys.exit(1)
         return
     sys.stderr.write("slice-two gm: gave up (%s)\n" % last)
     sys.exit(1)
 
-gm(3, 0, 1, "worker1", "harvester-01")
-gm(3, 1, 2, "worker1", "harvester-02")
-gm(2, 0, 0, "worker1", "")
-gm(3, 0, 1, "worker1", "harvester-01")
+gm(3, 3, 0, "", "testfamily1", "soldier", 0, 4, "database")
+gm(3, 2, 0, "", "harvester-01", "harvester-01", 0, 0, None)
+gm(3, 2, 0, "", "harvester-02", "harvester-02", 0, 0, None)
+gm(2, 2, 0, "", "harvester-01", "", 0, 0, None)
+gm(3, 2, 0, "", "harvester-01", "harvester-01", 0, 0, None)
 PY
 
 if ! read -r -t 15 hello_line <&"${FIX[0]}"; then
