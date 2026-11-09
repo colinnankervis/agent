@@ -2,6 +2,8 @@
 
 Bootstrap / half-step. One `lisp_worker` process (C-layer + one SBCL image) hosts several independent singleton agents, each with its own TCP connection and its own `.key`. They share the SBCL heap. This verifies basic loading of more than one script before family demux.
 
+The caste cut in `phase2a-family-protocol.md` replaces the load line below. The host chooses the slot, the cap is `none`, `single`, or `multi`, and login does not `ENTER`. This file remains the behavior of the code that is running.
+
 ## Configuration
 
 `/home/gamed/<gamename>/agent/agenthost.conf` sets how many phase-1 workers to start and how many slots each one has. Both keys are required together. The host names those processes `worker1` through `workerN`. Each starts with that many empty slots. A script is loaded later by the GM `load` command. `threads` and `connections` both equal the slot count. `caste_id` is an argument of that command, so the same script file can be loaded more than once.
