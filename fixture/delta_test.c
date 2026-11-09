@@ -95,6 +95,7 @@ int main(void) {
         uint32_t add_n = 0;
 
         agent_session_set_account(42);
+        expect(agent_roster_apply(0, PROTO_ROSTER_BIRTH, 42, 1) == 0, "admit harvest actor");
         fill_grid(&view);
         view.generation = 4;
         view.ruleset_id = 5;

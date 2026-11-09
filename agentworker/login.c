@@ -40,7 +40,8 @@ enum {
     ST_TAIL,
     ST_AFRAME,
     ST_AIDS,
-    ST_DELTA
+    ST_DELTA,
+    ST_ROSTER
 };
 
 #define SENT_CAP 32u
@@ -248,6 +249,8 @@ static int request_full(void) {
     worker_note("request-full\n");
     return send_all(&frame, sizeof frame);
 }
+
+static int send_caste(void);
 
 static int send_heartbeat(void) {
     struct proto_frame frame;
@@ -641,10 +644,33 @@ static int accept_hello(const struct proto_view_hello *hello) {
         return -1;
     }
     agent_session_set_account(account);
+    if (send_caste() != 0) {
+        return -1;
+    }
     __atomic_store_n(&hello_flag, 1, __ATOMIC_RELEASE);
     next_hb = mono_ms() + HEARTBEAT_MS;
     hello_broadcast(1);
     return 0;
+}
+
+static int send_caste(void) {
+    struct proto_frame frame;
+    struct proto_view_caste body;
+    uint8_t msg[sizeof frame + sizeof body];
+    int caste = agent_layer_caste();
+
+    memset(&frame, 0, sizeof frame);
+    memset(&body, 0, sizeof body);
+    frame.magic = PROTO_VIEW_MAGIC;
+    frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+    frame.type = (uint16_t)PROTO_VIEW_CASTE;
+    frame.nbytes = (uint32_t)sizeof body;
+    if (caste > 0) {
+        body.caste_id = (uint32_t)caste;
+    }
+    memcpy(msg, &frame, sizeof frame);
+    memcpy(msg + sizeof frame, &body, sizeof body);
+    return send_all(msg, sizeof msg);
 }
 
 static int finish_snapshot(void) {
@@ -729,6 +755,13 @@ static int drive(void) {
                 return -1;
             }
             rx_frame = frame;
+            if (frame.type == PROTO_VIEW_ROSTER) {
+                if (!hello_flag || frame.nbytes != sizeof(struct proto_view_roster)) {
+                    return -1;
+                }
+                rx_state = ST_ROSTER;
+                continue;
+            }
             if (frame.type == PROTO_VIEW_HELLO) {
                 if (hello_flag || frame.nbytes != sizeof(struct proto_view_hello)) {
                     return -1;
@@ -795,6 +828,20 @@ static int drive(void) {
             skip_left -= take;
             if (skip_left > 0) {
                 return 0;
+            }
+            rx_state = ST_FRAME;
+            continue;
+        }
+        if (rx_state == ST_ROSTER) {
+            struct proto_view_roster note;
+            if (!pull(&note, sizeof note)) {
+                return 0;
+            }
+            if (note.reserved != 0 ||
+                (note.op != PROTO_ROSTER_BIRTH && note.op != PROTO_ROSTER_DEATH) ||
+                agent_roster_apply(agent_current_slot(), note.op, note.actor_id,
+                                   note.object_id) != 0) {
+                return -1;
             }
             rx_state = ST_FRAME;
             continue;
@@ -895,7 +942,14 @@ static int drive(void) {
             }
             cursor.p = rx_buf + rx_off;
             cursor.end = rx_buf + rx_len;
-            rc = rules->read_tail(&cursor, &rx_view, agent_session_account());
+            {
+                uint64_t tail_account = agent_session_account();
+                uint64_t unit = 0;
+                if (agent_roster_earliest(agent_current_slot(), &unit)) {
+                    tail_account = unit;
+                }
+                rc = rules->read_tail(&cursor, &rx_view, tail_account);
+            }
             if (rc == 1) {
                 return 0;
             }
@@ -1059,6 +1113,7 @@ static void *socket_main(void *arg) {
         }
         __atomic_store_n(&g->clearing, 0, __ATOMIC_RELEASE);
         reset_io();
+        agent_roster_reset(slot);
         agent_command_reset_slot(slot);
         agent_echo_reset_slot(slot);
         agent_view_reset_slot(slot);

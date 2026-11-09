@@ -123,6 +123,10 @@ static int read_full(int fd, void *buf, size_t n) {
     return 0;
 }
 
+static uint64_t fixture_unit(void) {
+    return PROTO_UNIT_ACTOR_BASE + 100ull;
+}
+
 static int send_frame(int fd, uint16_t type, const void *payload, uint32_t nbytes) {
     struct proto_frame frame;
     memset(&frame, 0, sizeof frame);
@@ -134,6 +138,33 @@ static int send_frame(int fd, uint16_t type, const void *payload, uint32_t nbyte
         return -1;
     }
     if (nbytes != 0 && payload != NULL && send_all(fd, payload, nbytes) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int send_birth(int fd) {
+    struct proto_view_roster body;
+    memset(&body, 0, sizeof body);
+    body.op = PROTO_ROSTER_BIRTH;
+    body.actor_id = fixture_unit();
+    body.object_id = 100;
+    return send_frame(fd, PROTO_VIEW_ROSTER, &body, (uint32_t)sizeof body);
+}
+
+static int take_caste(int fd) {
+    struct proto_frame frame;
+    struct proto_view_caste body;
+    memset(&frame, 0, sizeof frame);
+    memset(&body, 0, sizeof body);
+    if (read_full(fd, &frame, sizeof frame) != 0 || read_full(fd, &body, sizeof body) != 0) {
+        fprintf(stderr, "fixture: short caste\n");
+        return -1;
+    }
+    if (frame.magic != PROTO_VIEW_MAGIC || frame.version != (uint16_t)PROTO_LAYOUT_VERSION ||
+        frame.type != (uint16_t)PROTO_VIEW_CASTE || frame.reserved != 0 ||
+        frame.nbytes != (uint32_t)sizeof body || body.reserved != 0) {
+        fprintf(stderr, "fixture: bad caste type %u nbytes %u\n", frame.type, frame.nbytes);
         return -1;
     }
     return 0;
@@ -173,6 +204,11 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     int y;
     int x;
     int n = 0;
+    uint64_t unit = fixture_unit();
+    (void)account;
+    if (send_birth(fd) != 0) {
+        return -1;
+    }
     memset(&snap, 0, sizeof snap);
     snap.generation = generation;
     snap.flags = 0;
@@ -185,7 +221,7 @@ static int send_view(int fd, uint64_t account, int with_deer) {
             put_cell(&cells[n++], x, y);
         }
     }
-    put_object(&objects[0], 100, ax, ay, 1, account, 1);
+    put_object(&objects[0], 100, ax, ay, 1, unit, 1);
     if (with_deer) {
         put_object(&objects[1], 200, 8, 1, 10, 0, 0);
         put_object(&objects[2], 300, 0, 0, 20, 0, 0);
@@ -196,7 +232,7 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     memset(&affords, 0, sizeof affords);
     affords.actor_count = 1;
     memset(&actor, 0, sizeof actor);
-    actor.actor_id = account;
+    actor.actor_id = unit;
     actor.action_count = 1;
     memset(&act, 0, sizeof act);
     act.action_id = PROTO_ACTION_HARVEST;
@@ -206,7 +242,7 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     target.x = 8;
     target.y = 1;
     memset(&cargo, 0, sizeof cargo);
-    cargo.account_id = account;
+    cargo.account_id = unit;
     cargo.count = have_cargo ? 1u : 0u;
     cargo.cap = PROTO_MAP5_CARGO_CAP;
     memset(&item, 0, sizeof item);
@@ -270,7 +306,12 @@ static int send_object_replace(int fd, uint64_t account, uint64_t gen, uint64_t 
     uint8_t body[sizeof obj + 4u];
     uint16_t name_len = 0;
     uint16_t reserved = 0;
+    uint64_t unit = fixture_unit();
 
+    (void)account;
+    if (send_birth(fd) != 0) {
+        return -1;
+    }
     memset(&hdr, 0, sizeof hdr);
     hdr.generation = gen;
     hdr.op_count = 1;
@@ -282,7 +323,7 @@ static int send_object_replace(int fd, uint64_t account, uint64_t gen, uint64_t 
     memset(&op, 0, sizeof op);
     op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
     op.nbytes = (uint32_t)sizeof body;
-    put_object(&obj, 100, x, y, 1, account, 1);
+    put_object(&obj, 100, x, y, 1, unit, 1);
     memset(body, 0, sizeof body);
     memcpy(body, &obj, sizeof obj);
     memcpy(body + sizeof obj, &name_len, sizeof name_len);
@@ -729,7 +770,7 @@ static int accept_agent(int lfd, struct peer *peer) {
         close(fd);
         return -1;
     }
-    if (send_hello(fd, account) != 0) {
+    if (send_hello(fd, account) != 0 || take_caste(fd) != 0) {
         close(fd);
         return -1;
     }
@@ -961,7 +1002,7 @@ int main(int argc, char **argv) {
     fprintf(trace, "hello\n");
     fprintf(trace, "login 2\n");
     fflush(trace);
-    if (send_hello(fd, account) != 0) {
+    if (send_hello(fd, account) != 0 || take_caste(fd) != 0) {
         return 1;
     }
     printf("hello\n");
