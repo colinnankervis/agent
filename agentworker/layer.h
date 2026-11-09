@@ -60,6 +60,18 @@ int agent_script_prepare(const char *selector);
 void agent_session_set_account(uint64_t account);
 uint64_t agent_session_account(void);
 
+/* Roster filled only from PROTO_VIEW_ROSTER. Cap is the publish cap. */
+#define AGENT_ROSTER_CAP 256
+void agent_roster_reset(int slot);
+/* 0 applied. -1 the slot or the op is unusable. A full roster ignores a birth. */
+int agent_roster_apply(int slot, uint32_t op, uint64_t actor_id, uint64_t object_id);
+int agent_roster_has(int slot, uint64_t actor_id);
+/* 1 and *actor_id is the earliest admitted actor. 0 when the roster is empty. */
+int agent_roster_earliest(int slot, uint64_t *actor_id);
+/* 1 when an admitted actor is in the view. Writes that actor and its cell. */
+int agent_roster_self(const struct agent_observed *view, int32_t *x, int32_t *y,
+                      uint64_t *actor_id);
+
 /* 0 stored or an older generation was ignored. -1 the view is unusable. */
 int agent_view_publish(const struct agent_observed *view);
 /* 0 copied the published view. 1 nothing published yet. */

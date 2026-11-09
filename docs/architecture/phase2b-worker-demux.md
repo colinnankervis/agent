@@ -54,16 +54,19 @@ An empty row leaves `caste_id` and `script` null. Conf remains what spawns the p
 
 ```
 load <key> <script>
+load <key> <script> <ordinal>
+load <key> <script> new
 unload <key> <caste_type>-<ordinal>
+drop <key> <caste_type>-<ordinal>
 ```
 
 `loadagent`, `loadfamily`, `unloadagent`, and `unloadfamily` are not commands.
 
-The host resolves the key, takes the lowest empty slot, and inserts `caste` with the next ordinal. It then loads `scripts/<script>.lisp` on that slot and logs in type 2. A type 3 frame is refused. This cut does not send `caste.id` after `LGN1`. The reply reports placement, routing id, and display name.
+The host resolves the key and takes the lowest empty slot. A bare load inserts when that script has no unplaced row, and reattaches the row when it is the only unplaced one. `new` always inserts. An ordinal reattaches that unplaced display. The worker then loads `scripts/<script>.lisp` and logs in type 2. A type 3 frame is refused. After HELLO the worker sends the caste id as type 15. The reply reports placement, routing id, and display name.
 
-A failed load deletes a caste row it just inserted and clears the slot row. A second load of a key that is already live is another caste and another socket. Sockets of that key share `PROTO_AGENT_ACTOR_BASE` plus `agent.id`.
+A failed load deletes a caste row only when that load inserted it. A reattach that fails keeps the row and clears the placement. A second load of a script that is already live is another caste and another socket when nothing of that script is unplaced. Sockets of that key share `PROTO_AGENT_ACTOR_BASE` plus `agent.id`.
 
-`unload` clears the slot, closes that connection, then deletes the caste row. The grid row stays, empty. An empty unit roster does not unload the script.
+`unload` clears the slot and closes that connection. It keeps the caste row. `drop` deletes the row. The grid row stays, empty. An empty unit roster does not unload the script. A reload of the same script reuses that `caste.id`, and communication re-admits bodies that still carry it.
 
 A full grid inserts nothing and opens no socket. The 129th load is status 4 `grid-full`.
 
@@ -73,9 +76,9 @@ Loading is not in the tick. The evolution task, when it exists, writes a file un
 
 ## What a slot carries
 
-The C layer owns the connection and the live unit roster. The roster is the unit `actor_id`s of this caste. Its size starts at zero. Login does not `ENTER`. A ready connection stays open to births. Nothing in this cut spawns a body.
+The C layer owns the connection and the live unit roster. The roster is the unit `actor_id`s admitted by type 16 frames. Its size starts at zero. Login does not `ENTER`. A ready connection stays open to births. `spawnunit` is what creates a body.
 
-The system frame is always present. Spawn, death, desires, and inspection travel on it. Entity frames exist for the `actor_id`s in the roster. Demux inside the connection is `actor_id`. Frame widths stay TBD.
+Birth and death are type 16. The world snapshot stays the whole map. Commands, results, affordances, and cargo for a unit stay on the socket that admitted that actor. Demux inside the connection is the unit `actor_id`. Type 15 is 8 bytes. Type 16 is 24 bytes.
 
 A unit birth delivers `actor_id` and this slot's routing id. The C layer adds the roster entry before the first entity view of that body. Death drops that entry. The script stays loaded at zero. `spawnunit` is not built. It takes `caste.id`.
 

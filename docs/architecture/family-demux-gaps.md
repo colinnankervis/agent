@@ -27,7 +27,8 @@ births.
 The worker holds, per slot, the unit `actor_id`s of that caste.
 That set is the roster. It starts empty. Login does not `ENTER`
 and does not insert `actor_id` rows. `spawnunit` and unit death
-change it. `spawnunit` is not built. It takes `caste.id`.
+change it. `spawnunit` is action 20 and takes `caste.id`. The
+worker updates the roster only from type 16 frames.
 `caste` and `worker_slot` do not store the roster.
 There is no `family` table and no `family_actor`.
 
@@ -43,13 +44,13 @@ one connection per caste row. A second socket is accepted.
 collision does not select a socket. The same script in two
 slots is two ordinals.
 
-Phase 1 is the halfway step already built: empty slots, one
-connection per slot, the old `load <worker> <slot> <selector>
-<caste_id>` line, and an `ENTER` body.
-This cut replaces that load line, skips `ENTER` for type 2,
-refuses a type 3 frame, and adds the cap. It does not add a
-second worker binary. This cut does not send `caste.id` after
-`LGN1`. Frame widths stay TBD.
+The load line is `load <key> <script>`, `load <key> <script>
+<ordinal>`, or `load <key> <script> new`. Unload is
+`unload <key> <caste_type>-<ordinal>` and keeps the caste row.
+`drop <key> <caste_type>-<ordinal>` deletes it. Type 2 does not
+`ENTER`. A type 3 frame is refused. There is one worker binary.
+After HELLO the worker sends type 15 (`caste_id`, reserved 0).
+Birth and death are type 16. `caste.id` is not inside `LGN1`.
 
 ## 5. Return path
 
@@ -66,5 +67,5 @@ body.
 `:actor-id` is the body this request is for, when the request is
 about a body. The system frame omits it. Do not overload
 `:agent-id` to mean the body. `proto_comp_identity.family_id`
-is unchanged. Script login does not `ENTER` and does not write
-it.
+stays 0. `caste_id` on that record is `caste.id`. Script login
+does not `ENTER`.

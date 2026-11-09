@@ -181,17 +181,15 @@ static int find_object(const struct agent_observed *view, uint64_t object_id,
 }
 
 static int find_self(const struct agent_observed *view, int32_t *x, int32_t *y) {
-    uint64_t account = agent_session_account();
-    uint32_t i;
-    for (i = 0; i < view->object_count && i < PROTO_VIEW_MAX_OBJECTS; i++) {
-        if (view->objects[i].actor_id != account) {
-            continue;
-        }
-        *x = view->objects[i].x;
-        *y = view->objects[i].y;
-        return 1;
+    return agent_roster_self(view, x, y, NULL);
+}
+
+static int self_actor(uint64_t *actor) {
+    struct agent_observed view;
+    if (agent_view_copy(&view) != 0) {
+        return 0;
     }
-    return 0;
+    return agent_roster_self(&view, NULL, NULL, actor);
 }
 
 static int fill_token(struct proto_action *action, const char *token) {
@@ -209,8 +207,12 @@ static int fill_token(struct proto_action *action, const char *token) {
 }
 
 static int queue_action(struct proto_action *action, const char *token) {
+    uint64_t actor = 0;
+    if (!self_actor(&actor)) {
+        return -1;
+    }
     action->seq = 0;
-    action->actor_id = agent_session_account();
+    action->actor_id = actor;
     action->token_len = 0;
     action->reserved1 = 0;
     memset(action->resume_token, 0, sizeof action->resume_token);
@@ -381,7 +383,9 @@ int agent_command_capability(const char *text, const char *affordance,
         }
     }
     step.seq = 0;
-    step.actor_id = agent_session_account();
+    if (!self_actor(&step.actor_id)) {
+        return 2;
+    }
     step.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
     step.reserved1 = 0;
     rc = enqueue_text(&step, (const uint8_t *)text, (uint32_t)n);

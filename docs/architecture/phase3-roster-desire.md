@@ -1,20 +1,22 @@
-# Phase 3: Dynamic roster and desire bus
+# Phase 3: Dynamic roster
+
+The desire bus, the message service, and family UDS in the sections below are withdrawn. They are not this cut. Do not implement them.
 
 ## Spawn and death
 
-Spawn and death are frame payloads: simulation → communication → worker. The message ring is reserved for player–agent interaction. A loaded caste starts with zero bodies. A script login does not `ENTER`.
+Birth and death stay on the published body until the body is gone. `caste_id` is the `uint32` at offset 28 of the 40-byte object. Communication tracks the object ids it has admitted on each registered socket and emits `PROTO_VIEW_ROSTER` (type 16) from that generation diff, before the snapshot or delta. The worker updates its roster only from those frames. A loaded caste starts with zero bodies. A script login does not `ENTER`.
 
-Simulation assigns fresh unit `actor_id`s on birth (1:1 with `entity_id`). Those ids are not the session account. The system frame is delivered to the connection `caste.id` selects, and the C layer attaches the body before its first entity view. Every ready connection stays open to births. Death of a unit notifies that same system frame and leaves the connection up.
+The unit `actor_id` is `PROTO_UNIT_ACTOR_BASE` (`1<<33`) plus the object id. It is not the session account and it is not written into the player account arrays. The owner agent account is the ECS column `owner_account`. The system frame is delivered to the socket registered for that `caste_id`. The C layer attaches the body before its first entity view. Every ready connection stays open to births. Death of a unit leaves the connection up.
 
-The GM command that emulates this before the simulation drives it is `spawnunit <caste_id> <x> <y>`. `<caste_id>` is `caste.id`. The simulation assigns the unit id. Details and the acceptance checks are `agent-spawn.md`.
+`spawnunit <caste_id> <x> <y>` is `PROTO_ACTION_SPAWNUNIT` (20). It is a game-master view command into the simulation, not an agenthost command. Details are `agent-spawn.md`.
 
 ## Scaling
 
-Any number of UNIX hosts may run agents. Each family lives on exactly one host. The public face is one TCP connection per loaded script. `caste_id` selects that connection, and `actor_id` selects the entity on it. The private back-end is UDS.
+Any number of UNIX hosts may run agents. The public face is one TCP connection per loaded script. `caste_id` selects that connection, and the admitted unit `actor_id` selects the body on it. Family UDS is withdrawn.
 
 ## UDS
 
-UDS for agent-to-agent communication does not depend on the message passing facility. The message service is for player–agent interaction and the shared map.
+Withdrawn. Do not add a UDS desire path or a message service.
 
 Only workers of the same family use UDS. An agentworker hosting a multi-agent family belongs to that family. Singletons do not use UDS. Different families (folk, nations, teams) interact only through the simulation.
 
@@ -28,7 +30,7 @@ Isolation: only processes that can prove family membership (or that the agenthos
 
 ## Player interaction
 
-Players may inspect thoughts of actors. Desire pushes are supervisory: only a defined over-mind family agent receives desires from the player. Both travel the message service (see message repository) then the wire.
+Withdrawn. Player commands stay on the player socket. There is no desire push and no inspection channel in this cut.
 
 ## Open
 
@@ -38,8 +40,7 @@ Players may inspect thoughts of actors. Desire pushes are supervisory: only a de
 
 ## Done
 
-- Bodies appear and disappear via frame payloads with no MySQL in the loop.
-- A GM command can request creation by `caste_id` + coordinates; simulation assigns `actor_id` and emits the frame.
-- C-layer attaches before first view; errors propagate back.
-- Family-only UDS exists for agent-to-agent desires/beliefs (independent of the message service).
-- Player inspection and supervisory desire pushes reach the correct script via the message service.
+- Bodies appear and disappear via type 16 frames. Communication writes those frames from the published object. MySQL is not on that path.
+- `spawnunit` is action 20. The simulation assigns the object id and the unit `actor_id` and publishes `caste_id`. It does not emit the roster frame.
+- The worker attaches a body only from a type 16 birth, before the snapshot that follows.
+- Family UDS, the desire bus, and the message service are withdrawn. They are not done.
