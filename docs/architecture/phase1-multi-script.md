@@ -21,7 +21,7 @@ That starts `worker1` with slots 0 and 1 empty. `load worker1 0 testagent1 1` lo
 
 ## Scripts and threads
 
-Default assumption: one script equates to one Lisp thread. It is possible later to tie more than one script to a single Lisp thread of execution, but Phase 1 does not require it. The C-layer manages the threads and the TCP connections.
+The same script file may be loaded in more than one slot. `caste_id` on the GM `load` command distinguishes those copies. Phase 1 does not give each script its own Lisp thread. The C layer owns the socket threads, one per slot, created before the image. Thinks use the pool the worker already has.
 
 ## Opcodes and status
 

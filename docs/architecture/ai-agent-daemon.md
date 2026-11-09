@@ -24,10 +24,12 @@ stays the address the communication daemon will bind. A family
 uses the same path with the family name, and login
 type `PROTO_LOGIN_AGENT_FAMILY`. The worker's C layer reads that
 file, connects to `host` and `port` on the LAN, sends login type
-`PROTO_LOGIN_AGENT` for a single agent, and then speaks the
-ordinary view protocol.
-One family login is one socket. This repository does not spawn
-the roster. The plane host does
+`PROTO_LOGIN_AGENT` for a script that exists once, or type
+`PROTO_LOGIN_AGENT_FAMILY` for a script loaded more than once,
+and then speaks the view protocol.
+One worker opens one socket per slot. A family key may be
+presented on many of those sockets. This repository does not
+spawn the roster. The plane host does
 not log in and does not open that socket. The communication
 daemon is the process that reads the shared memory.
 
