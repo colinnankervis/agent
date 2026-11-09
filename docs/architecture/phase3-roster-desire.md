@@ -2,11 +2,11 @@
 
 ## Spawn and death
 
-Spawn and death are frame payloads: simulation → communication → worker. The message ring is reserved for player–agent interaction.
+Spawn and death are frame payloads: simulation → communication → worker. The message ring is reserved for player–agent interaction. A loaded caste starts with zero bodies. Login does not `ENTER` for an agent or a family.
 
-Simulation assigns fresh `actor_id`s on birth (1:1 with `entity_id`). A frame is enqueued to the family’s communication thread, transmitted on the wire, and the agentworker C-layer attaches the body to the correct script before it receives its first view. Errors are back-propagated.
+Simulation assigns fresh unit `actor_id`s on birth (1:1 with `entity_id`). Those ids are not the session account. The system frame is delivered to the connection `caste.id` selects, and the C layer attaches the body before its first entity view. The cap is `none`, `single`, or `multi`. Death of a unit notifies that same system frame and leaves the connection up.
 
-To exercise this path before full dynamic population, a GM-only command is useful. A user with the game-master role executes it. It does not assign `actor_id` (the simulation does). The command takes a `caste_id` argument so the resulting body is routed to the right script, opens the client cursor, and receives coordinates for the entity body. The simulation then emits the normal create frame.
+The GM command that emulates this before the simulation drives it is `spawnunit <caste_id> <x> <y>`. `<caste_id>` is `caste.id`. The simulation assigns the unit id. Details and the acceptance checks are `agent-spawn.md`.
 
 ## Scaling
 

@@ -1,54 +1,44 @@
-# GM load / unload / slots (post-Phase 1)
+# GM load / unload / slots
 
-Manual GM commands to inspect, load, or unload a singleton Lisp script in a slot. Available after Phase 1’s `PLANE_OP_LOAD` and `PLANE_OP_CLEAR` exist. No family demux, no spawn frames, and no message service are required.
+Commands a game master uses to load and unload caste scripts. They stand in for the evolution task. They do not spawn units. Companion to protocol `phase2a-family-protocol.md` and agent `phase2b-worker-demux.md`.
 
-## Slots report
+## Syntax
 
 ```
 slots <worker>
+loadagent  <key> <script> <none|single|multi>
+loadfamily <family> <script> <none|single|multi>
+unloadagent <key>
+unloadfamily <caste_type>-<ordinal>
 ```
 
-Example: `slots worker1`
-
-- Agenthost queries the named worker and returns one line per slot: slot number, selector (script name), `caste_id`, and ready/not-ready.
-- Empty or never-loaded slots are shown as empty.
-- Status/reply is plain text the client can print.
-- No opcodes beyond a simple query (or reuse of an existing admin reply path). The worker process is not modified.
-
-## Unload
+Examples:
 
 ```
-unload <worker> <slot>
+slots worker1
+loadagent  testagent1  harvest  multi
+loadfamily testfamily1 soldier  multi
+loadfamily testfamily1 overmind none
+unloadfamily soldier-1
 ```
 
-- Worker is required (multiple agentworkers may exist).
-- Agenthost sends `PLANE_OP_CLEAR` for that slot.
-- Slot is reset: script dropped, TCP connection closed, think-table row removed.
-- The agent is made to LEAVE. The MySQL row is left untouched.
-- Status is returned to the GM.
+The host chooses the worker and the slot. `<script>` is the file `scripts/<script>.lisp`. The last token is the entity cap: `none` accepts no body, `single` accepts one, `multi` accepts N. The reply names the placement, `caste.id` when a family row was inserted, and the display name.
 
-## Load
+`spawnunit <caste_id> <x> <y>` is a different command. It goes to the simulation. See `agent-spawn.md`.
 
-```
-load <worker> <slot> <selector> <caste_id>
-```
+## Behavior
 
-Example: `load worker1 0 testagent1 1`
+- `slots` prints every grid row, including empty ones.
+- `loadagent` is login type 2. One live login of that key. `multi` is the entity cap, not a second connection.
+- `loadfamily` is login type 3. Each load is another connection on that family key and, for a new ordinal, another army.
+- Login does not `ENTER`. The roster starts at zero.
+- Unload clears the slot and closes that connection. A family unload then deletes the `caste` row. The grid row stays. The unit roster is not a MySQL delete.
+- An empty roster does not unload the script.
 
-- Agenthost sends `PLANE_OP_LOAD` (`a` = slot, `b` = `caste_id`, `name` = selector).
-- Selector names both the script file (`scripts/<selector>.lisp`) and the key file (`<selector>.key`). Selecting a different Lisp filename from the key file is a later refinement.
-- `caste_id` is recorded but not yet used for routing (Phase 1 is still 1:1 script ↔ agent). It is kept so the command shape works in later phases.
-- On success the slot becomes ready, the script ENTERs, and it starts receiving THINKs.
-- On failure (status 1/2/3) the slot stays not ready; the GM can CLEAR and retry.
+## Running client
+
+The parser still accepts only `load <worker> <slot> <selector> <caste_id>`, `unload <worker> <slot>`, and `slots <worker>`. A load still `ENTER`s. This file is the command those binaries change to.
 
 ## Path
 
-All three commands are GM-only and travel the normal client command path (or a small admin channel). They do not require the message service.
-
-Repos involved: client (command entry), protocol (admin command shape), communication (routing to agenthost), agent (agenthost sends the query, LOAD, or CLEAR). Simulation is not involved; the only world effect is the existing LEAVE on connection drop.
-
-## Out of scope
-
-- Spawn-mob / delete-mob (after Phase 3).
-- Family key or `actor_id` demux.
-- Any change to MySQL agent rows.
+Load and unload travel the GM admin frame to the agenthost. The host writes `worker_slot` and, for a family, `caste`, then `PLANE_OP_LOAD` or `PLANE_OP_CLEAR`. Simulation is not on this path.
