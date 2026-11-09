@@ -1,4 +1,4 @@
-# Family demux — locked points
+# Caste demux — locked points
 
 Companion to `docs/architecture/family-demux.md`. These points are
 decided. A build session must not invent alternatives.
@@ -27,23 +27,29 @@ births.
 The worker holds, per slot, the unit `actor_id`s of that caste.
 That set is the roster. It starts empty. Login does not `ENTER`
 and does not insert `actor_id` rows. `spawnunit` and unit death
-change it. `caste` and `worker_slot` do not store it.
-`family_actor` is removed.
+change it. `spawnunit` is not built. It takes `caste.id`.
+`caste` and `worker_slot` do not store the roster.
+There is no `family` table and no `family_actor`.
 
 ## 4. Connections
 
 One `agentworker`, one TCP connection per loaded slot, at most
 the compiled slot count (8). The host picks the lowest empty
-slot. Units of that script share the connection. A type 2 key
-has one live connection in the game. A type 3 key has one
-connection per caste row. `caste.id` selects the connection.
-The same script in two slots is two ordinals and two armies.
+slot. Units of that script share the connection. Script login
+is only type 2. A type 3 frame is refused. One agent key has
+one connection per caste row. A second socket is accepted.
+`caste.id` selects the connection. The slot does not.
+`agent.id` and `caste.id` can numerically collide, and that
+collision does not select a socket. The same script in two
+slots is two ordinals.
 
 Phase 1 is the halfway step already built: empty slots, one
 connection per slot, the old `load <worker> <slot> <selector>
-<caste_id>` line, login forced to type 2, and an `ENTER` body.
-This cut replaces that load line, skips `ENTER` for type 2 and
-type 3, and adds the cap. It does not add a family-worker binary.
+<caste_id>` line, and an `ENTER` body.
+This cut replaces that load line, skips `ENTER` for type 2,
+refuses a type 3 frame, and adds the cap. It does not add a
+second worker binary. This cut does not send `caste.id` after
+`LGN1`. Frame widths stay TBD.
 
 ## 5. Return path
 
@@ -54,9 +60,11 @@ that `actor_id` (resume-token plus `actor_id`). A result for an
 
 ## 6. Capability-request identity
 
-`:agent-id` is the authenticated agent or family. It is not the
+`:agent-id` is the authenticated agent account. It is not the
 body.
 
 `:actor-id` is the body this request is for, when the request is
 about a body. The system frame omits it. Do not overload
-`:agent-id` to mean the body.
+`:agent-id` to mean the body. `proto_comp_identity.family_id`
+is unchanged. Script login does not `ENTER` and does not write
+it.

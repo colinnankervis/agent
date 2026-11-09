@@ -20,13 +20,13 @@ The file is three lines:
 `host` is `core.hosts.address` for `catalog.host_id`, the pair host.
 `port` is the game's published port. The game keeps
 that port across stop, failure, and a later start, so the file
-stays the address the communication daemon will bind. A family
-uses the same path with the family name, and login
-type `PROTO_LOGIN_AGENT_FAMILY`. The worker's C layer reads that
+stays the address the communication daemon will bind. Key files
+stay `<name>.key`. The worker's C layer reads that
 file, connects to `host` and `port` on the LAN, and sends login
-type `PROTO_LOGIN_AGENT` or `PROTO_LOGIN_AGENT_FAMILY`.
+type `PROTO_LOGIN_AGENT` (2). `PROTO_LOGIN_AGENT_FAMILY` is
+deleted. A type 3 frame is refused.
 One worker opens one socket per loaded slot. The host chooses
-the slot. A family key may be presented on many of those
+the slot. One agent key may be presented on many of those
 sockets. Login does not spawn a unit. The plane host does
 not log in and does not open that socket. The communication
 daemon is the process that reads the shared memory.

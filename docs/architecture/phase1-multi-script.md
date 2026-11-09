@@ -1,12 +1,12 @@
 # Phase 1: Multi-script, multi-TCP in one worker
 
-Bootstrap / half-step. One `lisp_worker` process (C-layer + one SBCL image) hosts several independent scripts, each with its own TCP connection and its own `.key`. They share the SBCL heap.
+Bootstrap / half-step. One `lisp_worker` process (C-layer + one SBCL image) hosts several scripts, each with its own TCP connection. Castes of one agent share that agent's `.key`. They share the SBCL heap.
 
 The load path this tree runs is the caste cut in `phase2a-family-protocol.md`. The host chooses the slot. Every ready connection stays open to births. Login does not `ENTER`. `PLANE_OP_START` and the five-token `load` line are not in this tree.
 
 ## Configuration
 
-`/home/gamed/<gamename>/agent/agenthost.conf` sets how many phase-1 workers to start and how many slots each one has. Both keys are required together. The host names those processes `worker1` through `workerN`. Each starts with that many empty slots. A script is loaded later by the GM `load` command. `threads` and `connections` both equal the slot count. `caste_id` is an argument of that command, so the same script file can be loaded more than once.
+`/home/gamed/<gamename>/agent/agenthost.conf` sets how many phase-1 workers to start and how many slots each one has. Both keys are required together. The host names those processes `worker1` through `workerN`. Each starts with that many empty slots. A script is loaded later by the GM `load` command. `threads` and `connections` both equal the slot count. The host assigns `caste.id`. The command does not take it, so the same script file can be loaded more than once.
 
 Scripts themselves live in `/home/gamed/<gamename>/agent/scripts/`.
 
@@ -17,13 +17,13 @@ workers 1
 slots 2
 ```
 
-That starts `worker1` with slots 0 and 1 empty. `loadagent testagent1 harvest` loads the script. The key file is `/home/gamed/<gamename>/agent/<key>.key`. The script file is `scripts/<script>.lisp`.
+That starts `worker1` with slots 0 and 1 empty. `load testagent1 harvest` loads the script. The key file is `/home/gamed/<gamename>/agent/<key>.key`. The script file is `scripts/<script>.lisp`. `loadagent`, `loadfamily`, `unloadagent`, and `unloadfamily` are not commands.
 
 `workers` is 1..16. `slots` is 1..8. A value outside that range is rejected. One key without the other is rejected. A repeated key is rejected. `pool` is parsed and sizes nothing. `worker agent <name>`, `worker family <name>`, a `limits` line, and a `worker <name> slot0 ...` line are rejected.
 
 ## Scripts and threads
 
-The same script file may be loaded in more than one slot when the logins are type 3. An agent key has one live login. The host assigns the routing integer. Phase 1 does not give each script its own Lisp thread. The C layer owns the socket threads, one per slot, created before the image. Thinks use the pool the worker already has.
+The same script file may be loaded in more than one slot. Each load is another caste and another type 2 login. A type 3 frame is refused. The host assigns `caste.id`. That id is the routing integer. The worker slot is not that id. Phase 1 does not give each script its own Lisp thread. The C layer owns the socket threads, one per slot, created before the image. Thinks use the pool the worker already has.
 
 ## Opcodes and status
 

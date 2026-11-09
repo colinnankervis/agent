@@ -14,7 +14,7 @@ Singleton agents and families are two modes of one program: the existing `agentw
 
 Today every slot load interns into the single package `agent-lisp` and the last successful load wins the two globals `*agent-think*` and `*slot-clear*`. The harvest file refuses to evaluate its own function bodies a second time, because those bodies contain `sb-alien:define-alien-routine` forms and compiling alien definitions twice in one image loses an SBCL GC invariant. A GM unload/load therefore resets that slot's row and its TCP session, and does not install a cursor-logic edit that is sitting on disk. Packages fix the namespace without a second alien definition and without a thread per script.
 
-Phase 1 stays what it is: several slots, one TCP connection and one `.key` each, `PLANE_OP_LOAD` / `PLANE_OP_CLEAR`, GM `slots` / `unload` / `load`. The first change is only the per-slot package path. Family login is not part of that first change. Its connection model is `phase2a-family-protocol.md` and `phase2b-worker-demux.md`: one TCP connection per slot, many connections per family key, `caste_id` selecting the connection. The sentence "one Lisp thread per caste script" is dropped. The pool that already exists is the only SBCL thread set.
+Phase 1 stays what it is: several slots, one TCP connection and one `.key` each, `PLANE_OP_LOAD` / `PLANE_OP_CLEAR`, GM `slots` / `unload` / `load`. The first change is only the per-slot package path. Family login is not part of that first change. Its connection model is `phase2a-family-protocol.md` and `phase2b-worker-demux.md`: one TCP connection per slot, many connections per agent key, `caste.id` selecting the connection. The sentence "one Lisp thread per caste script" is dropped. The pool that already exists is the only SBCL thread set.
 
 ## Background and Motivation
 
@@ -106,11 +106,11 @@ That is the bug this design closes. Alien definitions move into the runtime, onc
 
 ### Family wording this design retires
 
-`agent/docs/architecture/daemon.md` (login paragraph) already says the same lisp worker sends `PROTO_LOGIN_AGENT` (2) for an agent key and `PROTO_LOGIN_AGENT_FAMILY` (3) for a family key. `protocol/login/login.h` is the same enum. Legacy `worker agent|family <name>` sets `kind` to 2 or 3 and passes it as `PLANE_OP_START`'s `a` (`agenthost.c` around lines 574-600 and `send_start`). There is no family-worker binary in the tree. Do not add one.
+`agent/docs/architecture/daemon.md` (login paragraph) says the lisp worker sends `PROTO_LOGIN_AGENT` (2) for an agent key. `PROTO_LOGIN_AGENT_FAMILY` is deleted. A type 3 frame is refused. `protocol/login/login.h` is the same enum. Legacy `worker agent|family <name>` is an unknown key. There is no second worker binary in the tree. Do not add one.
 
-`agent/docs/architecture/phase2b-worker-demux.md` no longer says "one Lisp thread per caste script." `agent/docs/architecture/family-demux.md` and `family-demux-gaps.md` are the routing goals: `actor_id` is 1:1 with a body, one script may own several `actor_id`s on its slot, the demux key inside the connection is `actor_id`, RESULT and REJECT carry that `actor_id`, and `:agent-id` is the authenticated account or family, not the body. The halfway step is Phase 1 (one connection per slot, login forced to type 2). The connection model is one TCP connection per slot, and many of those connections may share a family key. `caste_id` selects the connection. Those goals do not move into a new thread class or a new program.
+`agent/docs/architecture/phase2b-worker-demux.md` no longer says "one Lisp thread per caste script." `agent/docs/architecture/family-demux.md` and `family-demux-gaps.md` are the routing goals: `actor_id` is 1:1 with a body, one script may own several `actor_id`s on its slot, the demux key inside the connection is `actor_id`, RESULT and REJECT carry that `actor_id`, and `:agent-id` is the authenticated account, not the body. The halfway step is Phase 1 (one connection per slot, login forced to type 2). The connection model is one TCP connection per slot, and many of those connections may share an agent key. `caste.id` selects the connection. Those goals do not move into a new thread class or a new program.
 
-What the code does for a family today is narrower. `agent_script_resolve` calls `resolve_family` when the login type is 3 (`agentworker/script.c` lines 378-396). `resolve_family` selects `id, caste` from `family_actor` (`actor_sql` at lines 283-284, fetched in the loop at lines 354-367). On more than one row it writes `demux deferred` and `load_selector`s only the first caste (lines 372-375). `family_actor.id` is a surrogate key. The table is one row per caste, not per live body (`historian/lamp/bootstrap-game.sql` lines 225-236, unique on `(family_id, caste)`). `gamed_agent` may select only `id`, `family_id`, and `caste` (`historian/lamp/grant-agent.sql` lines 24-25). There is no `caste_id` column, and that `id` is not an `actor_id`. `agent_layer_on_load`, the phase-1 path, forces `io_login_type = PROTO_LOGIN_AGENT` (`login.c` line 1377). Fanning one socket by `actor_id` is out of scope in `daemon.md` and is not implemented. This design does not pretend Phase 1 slots are a family.
+Script login is only `PROTO_LOGIN_AGENT` (2). A type 3 frame is refused. There is no `family_actor` table. `agent_layer_on_load`, the phase-1 path, forces `io_login_type = PROTO_LOGIN_AGENT` (`login.c` line 1377). Fanning one socket by `actor_id` is out of scope in `daemon.md` and is not implemented. This design does not pretend Phase 1 slots are a separate owner.
 
 ## Goals and Non-Goals
 
@@ -121,7 +121,7 @@ What the code does for a family today is narrower. `agent_script_resolve` calls 
 - A GM unload/load of one slot picks up a plain-Lisp edit in that slot's file without restarting the process. Other slots keep their function objects.
 - CLEAR deletes that slot's package after that slot's clear function runs, and only after that slot's in-flight think has returned.
 - Alien routines are compiled once, into the runtime package, and a core rebuild happens only when `image.lisp` changes.
-- Family mode, later, uses the same binary: one TCP connection per slot, login type 3 when the script is loaded more than once, and the `actor_id`s of that slot's `caste_id` as the roster. Spawn and death attach or drop a row. They do not create a process and do not create an SBCL thread. The one-socket family loader further down this file is withdrawn.
+- Another load of the same agent uses the same binary: one TCP connection per slot, login type 2 for every loaded script, and the `actor_id`s of that slot's `caste.id` as the roster. A type 3 frame is refused. Spawn and death attach or drop a row. They do not create a process and do not create an SBCL thread. The one-socket loader further down this file is withdrawn.
 - Phase 1 host behavior that already works keeps working: GM `slots`, `unload`, `load`; status 3 on a second LOAD while occupied; no auto-clear; THINK for slot `N` on pool thread `N`; drop when `N >= *pool-n*`; `think-hz` unchanged.
 
 ### Non-goals
@@ -132,7 +132,7 @@ What the code does for a family today is narrower. `agent_script_resolve` calls 
 - A sandbox against a hostile script. Slot packages are trusted local files.
 - Textual renaming of symbols (`harvest-think` to `harvest-think-1`).
 - `compile-file` of a script to one fasl loaded three times.
-- A MySQL schema change. No new column, no new table, no change to `family_actor` or `agent`.
+- A MySQL schema change in this package PR. No new column and no new table in that PR. There is no `family_actor` table.
 - Editing anything under `/home/gamed`. The worker already resolves `scripts/<selector>.lisp` from its cwd, then `scripts/` beside the core (`agentworker/script.c` `find_script`, lines 115-148).
 - A new metrics stack, a new logger, or a new log schema. Logging stays `agent_log` and the existing `worker_note` line.
 - Implementing the family roster, `actor_id` frames, or spawn/death in the first PR.
@@ -387,19 +387,19 @@ Three slots loading this file: three packages, three `*rows*` tables, three `#'h
 | Slot `N` to pool thread `N`, drop at `N >= *pool-n*` | `mailbox-post` | unchanged |
 | Views and commands per slot | `*_slot` aliens | unchanged, one C set |
 
-Legacy `PLANE_OP_START` for login type 2 uses the same callable (`handle_start` in `lisp_worker.c` lines 91-115 sets the load identity on slot 0, then `agent_lisp_handle_start_impl`). It goes through the slot loader. One script, package `AGENT-SLOT-0-1`, `register-think` on slot 0. A legacy think is `a = 0`, `b = 0` (`agenthost.c` `send_thinks`, lines 1040-1043), so `call-dispatch` funcalls that entry. There is no remaining global hook to keep aligned. PR 1 does not branch on login type, so a type-3 START still loads the one file `resolve_family` prepared. The family loader below is not part of PR 1. It must not be the phase-1 slot loader: that loader stores one package per slot and a second `register-think` errors, and `script_path`, `load_slot`, and `load_caste` are single globals (`script.c` lines 399-409 and 457-468).
+Legacy `PLANE_OP_START` for login type 2 uses the same callable (`handle_start` in `lisp_worker.c` lines 91-115 sets the load identity on slot 0, then `agent_lisp_handle_start_impl`). It goes through the slot loader. One script, package `AGENT-SLOT-0-1`, `register-think` on slot 0. A legacy think is `a = 0`, `b = 0` (`agenthost.c` `send_thinks`, lines 1040-1043), so `call-dispatch` funcalls that entry. There is no remaining global hook to keep aligned. PR 1 does not branch on login type. A type 3 frame is refused. The loader below is not part of PR 1. It must not be the phase-1 slot loader: that loader stores one package per slot and a second `register-think` errors, and `script_path`, `load_slot`, and `load_caste` are single globals (`script.c` lines 399-409 and 457-468).
 
 `evolution.md` says a future genome step will `compile-off-tick` / `load-off-tick` a generated script. When that work exists it has to enter through this loader, not through `cl:load`, or the generated `defun`s land in `agent-lisp`. The loader evaluates `:load-toplevel` and `:execute`, not `:compile-toplevel` alone. Not this PR. The same note says the old script can be dropped when its last body dies. That rule is the family delete rule below. A family session does not get a `PLANE_OP_CLEAR`.
 
 ### Family mode, same binary, not scheduled
 
-The one-connection family loader in the rest of this section is withdrawn. `phase2a-family-protocol.md` and `phase2b-worker-demux.md` are the connection model: the host places one TCP connection per loaded script, login does not `ENTER`, and every ready connection stays open to births. Do not implement the loader below. It assumed one family socket and one package per caste string.
+The one-connection loader in the rest of this section is withdrawn. `phase2a-family-protocol.md` and `phase2b-worker-demux.md` are the connection model: one agent key, login type `PROTO_LOGIN_AGENT` (2), one TCP connection per loaded script, login does not `ENTER`, and every ready connection stays open to births. A type 3 frame is refused. This cut does not send `caste.id` after `LGN1`. Frame widths stay TBD. Do not implement the loader below. It assumed one socket for every caste of a key and one package per caste string.
 
-Not in the first PR, and not a follow-on PR in this plan. Phase 2a has not named the frame bytes. This document does not invent them, and it does not contain a PR whose job is to invent them. What remains below is kept so the package constraints (no thread per caste, no rows at login, aliens once) are not lost. It is not an implementation schedule, and its "one family socket" steps are not a design.
+Not in the first PR, and not a follow-on PR in this plan. Phase 2a has not named the frame bytes. This document does not invent them, and it does not contain a PR whose job is to invent them. What remains below is kept so the package constraints (no thread per caste, no rows at login, aliens once) are not lost. It is not an implementation schedule, and its one-socket steps are not a design.
 
 Phase 1 registration stays `register-think` on a slot. The think specials on that path stay `*think-slot*` and `*think-caste*`. A phase-1 package is not keyed by `actor_id`. Harvest's row key stays `(slot identity caste)` inside that package. `harvest.lisp` after PR 1 calls `register-think`. It does not call `register-caste`.
 
-The type-3 loader does not use the phase-1 slot vector. `handle_start` (`lisp_worker.c` lines 99-107) today calls the callable once, and the callable reads one `script_path`. A type-3 login with two `family_actor` rows cannot go through that once. The C loop, still on lisp-main, is:
+The withdrawn loader does not use the phase-1 slot vector. `handle_start` (`lisp_worker.c` lines 99-107) today calls the callable once, and the callable reads one `script_path`. The steps below assumed a type 3 login. A type 3 frame is refused, and there is no `family_actor` table. Those steps are not a design. The C loop they described, still on lisp-main, is:
 
 1. After HELLO, `resolve_family` collects every distinct `caste` string. The statement is `actor_sql` at `script.c` lines 283-284, fetched in the loop at lines 354-367. That loop breaks once `rows > 16` (lines 363-365). That is a fetch limit in this function, not a schema cap on `family_actor`. Lines 372-375 are only the `rows > 1` branch: `worker_note("demux deferred\n")` and `load_selector` of the first caste. The future loop does not keep that shortcut and does not treat `demux deferred` as loading. The share key is that `caste` string. It is not `family_actor.id`. That id is a surrogate. Seeding a live roster from it would violate `family-demux-gaps.md` point 1: `actor_id` is 1:1 with a body, and login has no bodies.
 2. Login inserts no `actor_id` rows. Spawn does, when a frame for that exists. Until then the caste package's row table is empty.
@@ -464,7 +464,7 @@ Added, exported from `agent-lisp`:
 (defun register-caste (ordinal caste-think clear-actor) ...)
 ```
 
-`ordinal` is the dense process-local index from the type-3 load loop. The share key is the `caste` string, not this integer. `call-dispatch` binds `*think-actor*` only for internal opcode 5. Opcode 1 does not set it. Do not reuse `*think-caste*` as the body id. PR 1 does not add these.
+`ordinal` is the dense process-local index from the withdrawn load loop. A type 3 frame is refused. The share key is the `caste` string, not this integer. `call-dispatch` binds `*think-actor*` only for internal opcode 5. Opcode 1 does not set it. Do not reuse `*think-caste*` as the body id. PR 1 does not add these.
 
 ### C and the ring, first PR
 
@@ -472,7 +472,7 @@ No new ring opcode. `struct plane_msg` stays 64 bytes. `PLANE_OP_LOAD` is still 
 
 ### C, family (not a PR here)
 
-The same binary, the same `PLANE_OP_*` values. Family login remains `PLANE_OP_START` with `a` = 3. The host think remains `a = 0`, `b = 0`. lisp-main re-posts internal opcode 5. The socket thread does not enter Lisp. Per-actor view selection inside the existing `*_slot` functions waits on phase 2a frame bytes and is not designed here.
+The same binary, the same `PLANE_OP_*` values. Script login is `PROTO_LOGIN_AGENT` (2). A type 3 frame is refused. The notes below assumed `PLANE_OP_START` with `a` = 3 and are not a design. The host think remains `a = 0`, `b = 0`. lisp-main re-posts internal opcode 5. The socket thread does not enter Lisp. Per-actor view selection inside the existing `*_slot` functions waits on phase 2a frame bytes and is not designed here.
 
 ### Host configuration
 
@@ -480,7 +480,7 @@ Phase-1 capacity is `workers <n>` and `slots <n>`. The host names those processe
 
 ## Data Model Changes
 
-No MySQL change. `family_actor` stays one row per caste, not per live unit (`daemon.md`). Which package is loaded, which generation, and which `actor_id` rows exist are runtime state in the image and, later, in the worker's roster. They are not catalog columns. `evolution.md` already says bodies and loaded scripts stay out of the game-loop database. This design does not add a table for packages.
+No MySQL change in this package PR. There is no `family_actor` table. Which package is loaded, which generation, and which `actor_id` rows exist are runtime state in the image and, later, in the worker's roster. They are not catalog columns. `evolution.md` already says bodies and loaded scripts stay out of the game-loop database. This design does not add a table for packages.
 
 The in-image model is the slot vector above. Upper bound for Phase 1 is 8 live script packages plus `agent-lisp`. A generation counter increases by one per successful or failed `make-package` on that slot. Deleted packages are not retained by the slot vector.
 
@@ -604,11 +604,11 @@ Family wire layouts are not a question this document is asking anyone to answer 
 - `agent/Makefile` — `build/agent.core` depends on `lisp/image.lisp`.
 - `agent/docs/architecture/phase1-multi-script.md` — slots, opcodes, status codes. Thread-per-script sentence superseded.
 - `agent/docs/architecture/gm-load-unload.md` — GM `slots`, `unload`, `load`. No auto-clear.
-- `agent/docs/architecture/daemon.md` — same lisp worker sends login type 2 or 3. No family-worker binary.
+- `agent/docs/architecture/daemon.md` — the lisp worker sends login type 2. A type 3 frame is refused. No second worker binary.
 - `agent/docs/architecture/family-demux.md`, `family-demux-gaps.md` — locked roster and `actor_id` rules. Kept.
 - `agent/docs/architecture/phase2b-worker-demux.md` — one connection per slot; `caste_id` selects it. No Lisp thread per caste.
 - `agent/docs/architecture/phase3-roster-desire.md` — spawn and death are frames. Row attach, not a new process.
-- `protocol/login/login.h` — `PROTO_LOGIN_AGENT` 2, `PROTO_LOGIN_AGENT_FAMILY` 3.
+- `protocol/login/login.h` — `PROTO_LOGIN_AGENT` 2. `PROTO_LOGIN_AGENT_FAMILY` is deleted. A type 3 frame is refused.
 - `protocol/docs/architecture/phase2a-family-protocol.md` — frame bytes TBD. Not decided here.
 - `agent/docs/architecture/evolution.md` — a generated script must enter through a fresh package, later.
 
@@ -632,7 +632,7 @@ Family wire layouts are not a question this document is asking anyone to answer 
 
 9. **No auto-clear.** A second LOAD while `occupied` stays status 3. LOAD statuses are unchanged. CLEAR status 1 is only the abandoned drain. Rationale: the host contract in `login.c` and `daemon.md` is unchanged for the success path and for a duplicate LOAD. Package install is additive on the success path only.
 
-10. **Family is the same image, and it is not a PR in this plan.** One connection per slot, type 2 or type 3, no `actor_id` rows at login. The connection model is `phase2b-worker-demux.md`, not a single family socket and not one Lisp thread per caste. Wire bytes stay the phase 2a TBD, so this plan does not schedule a PR that would have to invent them. The package constraints that still hold are: aliens once, no thread per caste, no second worker binary, and an empty roster does not by itself delete the running script.
+10. **One agent key is the same image, and it is not a PR in this plan.** One connection per slot, login type 2, no `actor_id` rows at login. A type 3 frame is refused. The connection model is `phase2b-worker-demux.md`, not one socket for every caste and not one Lisp thread per caste. Wire bytes stay the phase 2a TBD, so this plan does not schedule a PR that would have to invent them. The package constraints that still hold are: aliens once, no thread per caste, no second worker binary, and an empty roster does not by itself delete the running script.
 
 11. **Trusted scripts.** A package does not contain a hostile `intern`. Another process does. Rationale: the files are the operator's scripts, loaded the way `cl:load` loads them today. Pretending otherwise would produce a sandbox that does not hold.
 
@@ -646,7 +646,7 @@ Family wire layouts are not a question this document is asking anyone to answer 
 - **Dependencies:** none.
 - **Description:** Add the slot vector, `register-think`, and the source loader. Before any `eval`, reject a file whose text contains `define-alien-routine`, `define-alien-callable`, `*harvest-defs*`, or `HARVEST-BODY`. Skip top-level `in-package`. Evaluate `:load-toplevel` and `:execute`. Bind `*load-pathname*` and `*load-truename*` to pathnames. `unwind-protect` restores `*package*` to `agent-lisp` and `delete-package`s the new package on every failed exit, including a missing `register-think` and a read error before it was stored. Point `call-dispatch` at the slot think function and remove `*agent-think*` and `*slot-clear*`. Move the alien wrappers harvest calls into `image.lisp` and export them. `narrate-line` always calls `%agent-log-narrate`. Lock `agent-lisp`. CLEAR waits outside an `unwind-protect` that deletes only after `busy` is 0; an abandoned wait returns 1 and does not `clear_finish`. Rewrite the harvest tail onto `register-think`, delete the guarded block and the alien forms, and do not leave the four rejected spellings in the file. A type-2 START uses this loader on slot 0. Do not add `register-caste`, `*think-actor*`, or a family branch.
 
-  Notes, in this same change, so they cannot merge while the image still has `*agent-think*`: the thread sentence in `phase1-multi-script.md` is already replaced; do not put it back. Replace the `load-off-tick` / `*slot-clear*` sentences, including the new CLEAR status 1. `phase2b-worker-demux.md` already dropped "one Lisp thread per caste script"; do not put it back. In `daemon.md`, leave the login sentence that one lisp worker sends type 2 or 3, and replace the `*slot-clear*` funcall wording with the slot clear function plus `delete-package`. State that a private heap is another `agentworker` of the same binary. Do not claim a family roster is implemented. Do not reintroduce a family-worker binary.
+  Notes, in this same change, so they cannot merge while the image still has `*agent-think*`: the thread sentence in `phase1-multi-script.md` is already replaced; do not put it back. Replace the `load-off-tick` / `*slot-clear*` sentences, including the new CLEAR status 1. `phase2b-worker-demux.md` already dropped "one Lisp thread per caste script"; do not put it back. In `daemon.md`, the lisp worker sends login type 2 only. A type 3 frame is refused. Replace the `*slot-clear*` funcall wording with the slot clear function plus `delete-package`. State that a private heap is another `agentworker` of the same binary. Do not claim a family roster is implemented. Do not reintroduce a family-worker binary.
 
   `load-check` is a throwaway SBCL process: `--load lisp/image.lisp` then `--load lisp/load-check.lisp`, and it must not call `save-image`. It asserts three things. A temp file containing `define-alien-routine` (and one containing `HARVEST-BODY`) returns failure with no `AGENT-SLOT-*` package and without a new alien function. A temp file with a reader error before `register-think` leaves that generation's name unregistered. Two loads of the post-change harvest into slot 0 and slot 1 produce `note-reject` symbols that are not `eq`; clearing and loading slot 1 changes slot 1's symbol and not slot 0's. The phase-1 bar, run after the core is what the worker maps, is still that harvest completes for each slot.
 

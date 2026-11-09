@@ -2,42 +2,42 @@
 
 C-layer and agenthost side. Companion to protocol `phase2a-family-protocol.md`.
 
-One `agentworker` binary serves agent keys and family keys. There is no family-worker program. The host starts the grid from `workers` and `slots` in `agenthost.conf`. A loaded slot owns one TCP connection. Unload closes that connection. The socket thread is created before the SBCL image and is not replaced. Eight slots means at most eight connections from that process.
+One `agentworker` binary serves agent keys. There is no second worker program. The host starts the grid from `workers` and `slots` in `agenthost.conf`. A loaded slot owns one TCP connection. Unload closes that connection. The socket thread is created before the SBCL image and is not replaced. Eight slots means at most eight connections from that process. `workers` is 1..16 and `slots` is 1..8. One host holds 128 castes.
 
 There is not one Lisp thread per caste. The same script may run in more than one slot. Those slots do not share a roster. The pool the worker already has is the think scheduler.
 
 ## What the host stores
 
-The host is the only writer. `gamed_agent` gains `INSERT`, `UPDATE`, and `DELETE` on these tables. `gameweb` may `SELECT` them for a later card and does not write them. `gamed_comm` does not read them at login. `family_actor` is removed. Bootstrap creates these tables instead.
+The host is the only writer. `gamed_agent` gains `INSERT`, `UPDATE`, and `DELETE` on these tables. `gameweb` may `SELECT` them for a later card and does not write them. `gamed_comm` does not read them at login. There is no `family` table and no `family_actor`. There is no migration script. The operator cleans the live database.
 
-`caste` is a family species. One row is one army, not one soldier.
+`caste` is one loaded script of an agent. One row is one caste, not one body. How many rows is how many times `load` runs. There is no `many` column and no one-caste enforcement.
 
 ```sql
 CREATE TABLE caste (
   id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  family_id   BIGINT UNSIGNED NOT NULL,
+  agent_id    BIGINT UNSIGNED NOT NULL,
   caste_type  VARCHAR(32) NOT NULL,
   ordinal     INT UNSIGNED NOT NULL,
   created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                          ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
-  UNIQUE KEY caste_ordinal (family_id, caste_type, ordinal),
-  CONSTRAINT caste_family FOREIGN KEY (family_id) REFERENCES family (id)
+  UNIQUE KEY caste_ordinal (agent_id, caste_type, ordinal),
+  CONSTRAINT caste_agent FOREIGN KEY (agent_id) REFERENCES agent (id)
     ON DELETE CASCADE
 )
 ```
 
-`ordinal` starts at 1 for each family and `caste_type` and is not reused. The display name is `<caste_type>-<ordinal>`. It is not stored and it is not parsed. Deleting the family cascades the rows, and the host still drops those sockets.
+`ordinal` is one more than the maximum `ordinal` still stored for that agent and `caste_type`. The first is 1. The same script twice is two ordinals, for example `harvest-1` and `harvest-2`. The display name is `<caste_type>-<ordinal>`. It is not stored. The unload split is the last `-` whose suffix is a decimal integer >= 1 with no leading zero. Deleting the agent cascades the rows, and the host still drops those sockets.
 
-`worker_slot` is the grid, including empty slots. `kind` is null when empty, 2 for an agent, 3 for a family.
+`caste.id` is the only routing id. The worker slot is a reusable grid cell and is not that id. `agent.id` and `caste.id` can numerically collide. That collision does not select a socket.
+
+`worker_slot` is the grid, including empty slots. It has no `kind`, no `agent_id`, no `roster_mode`, and no `id`. An occupied row is `caste_id` plus `script`.
 
 ```sql
 CREATE TABLE worker_slot (
   worker_name VARCHAR(32) NOT NULL,
   slot        TINYINT UNSIGNED NOT NULL,
-  kind        TINYINT UNSIGNED NULL,
-  agent_id    BIGINT UNSIGNED NULL,
   caste_id    BIGINT UNSIGNED NULL,
   script      VARCHAR(32) NULL,
   created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -48,30 +48,36 @@ CREATE TABLE worker_slot (
 )
 ```
 
-An empty row has the placement columns null. An agent row sets `agent_id` and leaves `caste_id` null. A family row sets `caste_id` and leaves `agent_id` null. Conf remains what spawns the processes. At start the host inserts any missing empty row for that grid. A restart reads occupied rows and loads those scripts back into the same slots. A stored slot past the new conf is reported and not loaded.
+An empty row leaves `caste_id` and `script` null. Conf remains what spawns the processes. At start the host inserts any missing empty row for that grid. A restart reads occupied rows and loads those scripts back into the same slots. The key is the agent that owns the caste. A stored slot past the new conf is reported and not loaded.
 
 ## Load and unload
 
 ```
-loadagent  <key> <script>
-loadfamily <family> <script>
+load <key> <script>
+unload <key> <caste_type>-<ordinal>
 ```
 
-The host resolves the key, takes the lowest empty slot, and for a family inserts `caste` with the next ordinal. It then loads `scripts/<script>.lisp` on that slot and logs in type 2 or type 3. The slot presents `caste.id` after login. The reply reports placement, routing id, and display name.
+`loadagent`, `loadfamily`, `unloadagent`, and `unloadfamily` are not commands.
 
-A failed load deletes a caste row it just inserted and clears the slot row. An agent key is one connection. A second `loadagent` of a key that is already live is refused before a dial.
+The host resolves the key, takes the lowest empty slot, and inserts `caste` with the next ordinal. It then loads `scripts/<script>.lisp` on that slot and logs in type 2. A type 3 frame is refused. This cut does not send `caste.id` after `LGN1`. The reply reports placement, routing id, and display name.
 
-`unloadagent <key>` and `unloadfamily <caste_type>-<ordinal>` clear the slot, close that connection, then delete the caste row when there is one. The grid row stays, empty. An empty unit roster does not unload the script.
+A failed load deletes a caste row it just inserted and clears the slot row. A second load of a key that is already live is another caste and another socket. Sockets of that key share `PROTO_AGENT_ACTOR_BASE` plus `agent.id`.
+
+`unload` clears the slot, closes that connection, then deletes the caste row. The grid row stays, empty. An empty unit roster does not unload the script.
+
+A full grid inserts nothing and opens no socket. The 129th load is status 4 `grid-full`.
 
 Loading is not in the tick. The evolution task, when it exists, writes a file under `scripts/` and sends this same control message. It does not insert.
 
+`proto_gm_admin` stays 108 bytes. `kind` is 0.
+
 ## What a slot carries
 
-The C layer owns the connection and the live unit roster. The roster is the unit `actor_id`s of this caste. Its size starts at zero. Login does not `ENTER`. A ready connection stays open to births.
+The C layer owns the connection and the live unit roster. The roster is the unit `actor_id`s of this caste. Its size starts at zero. Login does not `ENTER`. A ready connection stays open to births. Nothing in this cut spawns a body.
 
-The system frame is always present. Spawn, death, desires, and inspection travel on it. Entity frames exist for the `actor_id`s in the roster. Demux inside the connection is `actor_id`.
+The system frame is always present. Spawn, death, desires, and inspection travel on it. Entity frames exist for the `actor_id`s in the roster. Demux inside the connection is `actor_id`. Frame widths stay TBD.
 
-A unit birth delivers `actor_id` and this slot's routing id. The C layer adds the roster entry before the first entity view of that body. Death drops that entry. The script stays loaded at zero.
+A unit birth delivers `actor_id` and this slot's routing id. The C layer adds the roster entry before the first entity view of that body. Death drops that entry. The script stays loaded at zero. `spawnunit` is not built. It takes `caste.id`.
 
 Lisp for a particular genome is out of this cut. So is the per-slot package work. `harvest.lisp` as it stands expects the body that today's `ENTER` creates. A successful load is not that script finding a self.
 

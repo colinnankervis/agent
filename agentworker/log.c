@@ -47,8 +47,6 @@ struct log_slot {
     int known;
     uint64_t caste_id;
     int have_caste;
-    uint64_t family_id;
-    int have_family;
 };
 
 struct drop_mark {
@@ -58,8 +56,6 @@ struct drop_mark {
     int known;
     uint64_t caste_id;
     int have_caste;
-    uint64_t family_id;
-    int have_family;
 };
 
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -132,9 +128,7 @@ int agent_log_narrate(int level, const char *text,
     int have_versions = 0;
     long long stamped_id = 0;
     int stamped_known = 0;
-    uint64_t family_row = 0;
-    int have_family = 0;
-    int family_caste = 0;
+    int caste = 0;
     (void)level;
     seek = target_object(text, &object_id);
     agent_view_log_stamp(&tick, &generation, object_id, seek, &kind, &have_kind,
@@ -146,26 +140,19 @@ int agent_log_narrate(int level, const char *text,
     }
     pthread_mutex_unlock(&log_mu);
     if (!stamped_known) {
-        /* HELLO account_id is PROTO_AGENT_ACTOR_BASE + agent.id, or
-           PROTO_FAMILY_ACTOR_BASE + family.id. The agent foreign key
-           rejects a family account, so a family row leaves agent_id NULL. */
+        /* HELLO account_id is PROTO_AGENT_ACTOR_BASE + agent.id. */
         uint64_t account = agent_session_account();
         if (account >= PROTO_AGENT_ACTOR_BASE && account < PROTO_PLAYER_OBJECT_BASE) {
             stamped_id = (long long)(account - PROTO_AGENT_ACTOR_BASE);
             stamped_known = stamped_id > 0;
-        } else if (account >= PROTO_FAMILY_ACTOR_BASE && account < PROTO_AGENT_ACTOR_BASE) {
-            family_row = account - PROTO_FAMILY_ACTOR_BASE;
-            have_family = family_row > 0;
-            family_caste = agent_layer_family_caste();
         }
     }
+    caste = agent_layer_caste();
     memset(&slot, 0, sizeof slot);
     slot.agent_id = stamped_id;
     slot.known = stamped_known;
-    slot.caste_id = family_caste > 0 ? (uint64_t)family_caste : 0;
-    slot.have_caste = family_caste > 0;
-    slot.family_id = have_family ? family_row : 0;
-    slot.have_family = have_family;
+    slot.caste_id = caste > 0 ? (uint64_t)caste : 0;
+    slot.have_caste = caste > 0;
     slot.sim_tick = tick;
     slot.generation = generation;
     slot.world_version = world;
@@ -201,10 +188,8 @@ int agent_log_narrate(int level, const char *text,
             mark->generation = generation;
             mark->agent_id = stamped_id;
             mark->known = stamped_known;
-            mark->caste_id = family_caste > 0 ? (uint64_t)family_caste : 0;
-            mark->have_caste = family_caste > 0;
-            mark->family_id = have_family ? family_row : 0;
-            mark->have_family = have_family;
+            mark->caste_id = caste > 0 ? (uint64_t)caste : 0;
+            mark->have_caste = caste > 0;
             drop_count++;
             pthread_cond_signal(&log_cv);
         }
@@ -411,7 +396,6 @@ static void bind_u32(MYSQL_BIND *b, uint32_t *value, my_bool *is_null) {
 static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
                       const char *event_kind, long long agent_id, int known,
                       uint64_t caste_id, int have_caste,
-                      uint64_t family_id, int have_family,
                       const char *action, int have_command, unsigned command,
                       const char *target, int have_target,
                       int have_kind, uint32_t target_kind,
@@ -421,10 +405,10 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
         "INSERT INTO agent_log "
         "(sim_tick, generation, event_kind, agent_id, action, command, target, target_kind, comment, outcome, "
         "sketch_id, `cursor`, revision, resume_token, reject_reason, affordance_id, request_seq, "
-        "world_version, agent_version, caste_id, family_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        "world_version, agent_version, caste_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     MYSQL_STMT *st;
-    MYSQL_BIND b[21];
+    MYSQL_BIND b[20];
     unsigned long lens[10];
     my_bool agent_null;
     my_bool command_null;
@@ -441,7 +425,6 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     my_bool world_null;
     my_bool agent_ver_null;
     my_bool caste_null;
-    my_bool family_null;
     uint64_t tick;
     uint64_t gen;
     unsigned short code;
@@ -494,7 +477,6 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     world_null = have_versions ? 0 : 1;
     agent_ver_null = have_versions ? 0 : 1;
     caste_null = have_caste ? 0 : 1;
-    family_null = have_family ? 0 : 1;
     bind_u64(&b[0], &tick);
     bind_u64(&b[1], &gen);
     bind_str(&b[2], event_kind, &lens[0]);
@@ -537,8 +519,6 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     b[18].is_null = &agent_ver_null;
     bind_u64(&b[19], &caste_id);
     b[19].is_null = &caste_null;
-    bind_u64(&b[20], &family_id);
-    b[20].is_null = &family_null;
     if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0 ||
         mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
         worker_note("agent_log: %s\n", mysql_stmt_error(st));
@@ -562,7 +542,6 @@ static int insert_log(MYSQL *db, const struct log_slot *slot, long long agent_id
                comment, sizeof comment, &have_comment);
     return insert_row(db, slot->sim_tick, slot->generation, "think",
                       agent_id, known, slot->caste_id, slot->have_caste,
-                      slot->family_id, slot->have_family,
                       action, have_command, command,
                       target, have_target, slot->have_target_kind, slot->target_kind,
                       comment, have_comment, "ok", slot);
@@ -571,7 +550,6 @@ static int insert_log(MYSQL *db, const struct log_slot *slot, long long agent_id
 static int insert_drop(MYSQL *db, const struct drop_mark *mark) {
     return insert_row(db, mark->sim_tick, mark->generation, "log_drop",
                       mark->agent_id, mark->known, mark->caste_id, mark->have_caste,
-                      mark->family_id, mark->have_family,
                       "drop", 0, 0,
                       "", 0, 0, 0, "", 0, "dropped", NULL);
 }

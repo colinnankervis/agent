@@ -27,11 +27,12 @@ int agent_layer_slots(void);
    2 login failed or HELLO timed out. 3 bad slot, duplicate, bad type, or
    over the limit. The process stays up. The slot is not marked ready here.
    key is the key file name. script is scripts/<script>.lisp.
-   login_type is 2 or 3. caste may be 0 for type 2. */
-int agent_layer_on_load(int slot, int caste, int login_type,
+   wire_type is login type 2. caste is caste.id, or 0 when there is
+   no database row. */
+int agent_layer_on_load(int slot, int caste, int wire_type,
                         const char *key, const char *script);
-/* caste.id of the calling thread's slot when that login is a family. 0 otherwise. */
-int agent_layer_family_caste(void);
+/* caste.id of the calling thread's slot when it is at least 1. 0 otherwise. */
+int agent_layer_caste(void);
 void agent_layer_mark_ready(int slot);
 
 /* Logs the clear line. 0 and *unload is 1 when the script was loaded.
