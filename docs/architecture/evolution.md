@@ -65,11 +65,11 @@ All of this stays inside the caste script already running for that body. No agen
 
 Scripts are capability implementations (`soldier.lisp`, `craftsman.lisp`, `leader.lisp`, …). A genome (or caste tag) selects which script to load.
 
-The agenthost loads a genome when a GM command, or later the evolution task, asks it to. That is a speciation event. It inserts a `caste` row for a family and a `worker_slot` row, then loads the script onto one connection. The script starts with zero bodies. A later unit birth joins the roster of the caste that is already running. It does not load another script and it does not open another connection. The script pilots the units of that one army.
+The agenthost loads a genome when a GM command, or later the evolution task, asks it to. That is a speciation event. It inserts a `caste` row for that agent and a `worker_slot` row, then loads the script onto one connection. The script starts with zero bodies. A later unit birth joins the roster of the caste that is already running. It does not load another script and it does not open another connection. The script pilots the units of that caste.
 
 MySQL holds the caste rows and the slot grid. It does not hold unit `actor_id`s or the live roster. Those stay in the ECS and the worker. The path is `phase2b-worker-demux.md`.
 
-The path is compatible with Phase 1 multi-script work and with the concurrent-family-TCP model. The missing pieces are local to the agent side:
+The path is compatible with Phase 1 multi-script work. One agent key may hold many connections, one per loaded caste. The missing pieces are local to the agent side:
 
 1. the ability to load more than one script per worker, and
 2. a roster + spawn/death event path.

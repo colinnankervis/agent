@@ -52,8 +52,8 @@ extern "C" {
 
 #define PLANE_OP_THINK 1 /* a = slot, b = routing id. name, key, and flags are 0. */
 /* Opcode 2 was PLANE_OP_START. It is not reused. */
-#define PLANE_OP_LOAD 3  /* a = slot, b = routing id, name = script, key = key file.
-                            flags bits 0..7 are login type 2 or 3.
+#define PLANE_OP_LOAD 3  /* a = slot, b = caste.id or 0, name = script, key = key file.
+                            flags bits 0..7 are login type 2.
                             bits 8..31 are 0. */
 #define PLANE_OP_CLEAR 4 /* a = slot. b, name, key, and flags are 0. */
 

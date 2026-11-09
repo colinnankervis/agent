@@ -636,17 +636,8 @@ static int accept_hello(const struct proto_view_hello *hello) {
     if (!hello_name_ok(hello)) {
         return -1;
     }
-    if (login_type == PROTO_LOGIN_AGENT) {
-        if (hello->token.kind != PROTO_ACCOUNT_AGENT || account < PROTO_AGENT_ACTOR_BASE ||
-            account >= PROTO_PLAYER_OBJECT_BASE) {
-            return -1;
-        }
-    } else if (login_type == PROTO_LOGIN_AGENT_FAMILY) {
-        if (hello->token.kind != PROTO_ACCOUNT_FAMILY || account < PROTO_FAMILY_ACTOR_BASE ||
-            account >= PROTO_AGENT_ACTOR_BASE) {
-            return -1;
-        }
-    } else {
+    if (login_type != PROTO_LOGIN_AGENT || hello->token.kind != PROTO_ACCOUNT_AGENT ||
+        account < PROTO_AGENT_ACTOR_BASE || account >= PROTO_PLAYER_OBJECT_BASE) {
         return -1;
     }
     agent_session_set_account(account);
@@ -1334,19 +1325,17 @@ static void release_occupied(struct conn_gate *g) {
     pthread_mutex_unlock(&g->start_mu);
 }
 
-int agent_layer_family_caste(void) {
+int agent_layer_caste(void) {
     struct conn_gate *g;
     int id;
-    int type;
     if (!gates_inited) {
         return 0;
     }
     g = io_gate();
     pthread_mutex_lock(&g->start_mu);
-    type = g->io_login_type;
     id = g->caste;
     pthread_mutex_unlock(&g->start_mu);
-    if (type != PROTO_LOGIN_AGENT_FAMILY || id < 1) {
+    if (id < 1) {
         return 0;
     }
     return id;
@@ -1363,13 +1352,7 @@ int agent_layer_on_load(int slot, int caste, int wire_type, const char *key,
     if (slot < 0 || slot >= nslots || slot >= nconns) {
         return 3;
     }
-    if (wire_type != PROTO_LOGIN_AGENT && wire_type != PROTO_LOGIN_AGENT_FAMILY) {
-        return 3;
-    }
-    if (wire_type == PROTO_LOGIN_AGENT_FAMILY && caste < 1) {
-        return 3;
-    }
-    if (wire_type == PROTO_LOGIN_AGENT && caste < 0) {
+    if (wire_type != PROTO_LOGIN_AGENT || caste < 0) {
         return 3;
     }
     if (!name_len_ok(key, &key_n) || !name_len_ok(script, &script_n)) {

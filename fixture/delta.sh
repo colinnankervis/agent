@@ -127,7 +127,7 @@ def gm(op, kind, mode, worker, key, script, ordinal, expect_status, expect_text)
     sys.stderr.write("delta gm: gave up (%s)\n" % last)
     sys.exit(1)
 
-gm(3, 2, 0, "", "deer-01", "deer-01", 0, 0, None)
+gm(3, 0, 0, "", "deer-01", "deer-01", 0, 0, None)
 PY
 
 if ! read -r -t 30 hello_line <&"${FIX[0]}"; then

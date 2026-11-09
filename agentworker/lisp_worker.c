@@ -108,8 +108,7 @@ static void handle_load(struct serve_ctx *ctx, const struct plane_msg *msg) {
     script[31] = '\0';
     memcpy(key, msg->key, sizeof key);
     key[31] = '\0';
-    if ((msg->flags & ~0xffu) != 0 ||
-        (type != PROTO_LOGIN_AGENT && type != PROTO_LOGIN_AGENT_FAMILY)) {
+    if ((msg->flags & ~0xffu) != 0 || type != PROTO_LOGIN_AGENT) {
         reply_status(ctx, msg, 3);
         return;
     }

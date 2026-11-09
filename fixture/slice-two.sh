@@ -136,11 +136,10 @@ def gm(op, kind, mode, worker, key, script, ordinal, expect_status, expect_text)
     sys.stderr.write("slice-two gm: gave up (%s)\n" % last)
     sys.exit(1)
 
-gm(3, 3, 0, "", "testfamily1", "soldier", 0, 4, "database")
-gm(3, 2, 0, "", "harvester-01", "harvester-01", 0, 0, None)
-gm(3, 2, 0, "", "harvester-02", "harvester-02", 0, 0, None)
-gm(2, 2, 0, "", "harvester-01", "", 0, 0, None)
-gm(3, 2, 0, "", "harvester-01", "harvester-01", 0, 0, None)
+gm(3, 0, 0, "", "harvester-01", "harvester-01", 0, 0, None)
+gm(3, 0, 0, "", "harvester-02", "harvester-02", 0, 0, None)
+gm(2, 0, 0, "", "harvester-01", "harvester-01", 1, 0, None)
+gm(3, 0, 0, "", "harvester-01", "harvester-01", 0, 0, None)
 PY
 
 if ! read -r -t 15 hello_line <&"${FIX[0]}"; then

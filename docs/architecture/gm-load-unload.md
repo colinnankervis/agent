@@ -6,39 +6,40 @@ Commands a game master uses to load and unload caste scripts. They stand in for 
 
 ```
 slots <worker>
-loadagent  <key> <script>
-loadfamily <family> <script>
-unloadagent <key>
-unloadfamily <caste_type>-<ordinal>
+load <key> <script>
+unload <key> <caste_type>-<ordinal>
 ```
+
+`loadagent`, `loadfamily`, `unloadagent`, and `unloadfamily` are not commands.
 
 Examples:
 
 ```
 slots worker1
-loadagent  testagent1  harvest
-loadfamily testfamily1 soldier
-loadfamily testfamily1 overmind
-unloadfamily soldier-1
+load testagent1 harvest
+load testagent1 harvest
+unload testagent1 harvest-1
 ```
 
-The host chooses the worker and the slot. `<script>` is the file `scripts/<script>.lisp`. Every ready connection stays open to births. The roster starts empty. The system frame is always present. The reply names the placement, `caste.id` when a family row was inserted, and the display name.
+The second load is `harvest-2`. The host chooses the worker and the slot. `<script>` is the file `scripts/<script>.lisp`. Every ready connection stays open to births. The roster starts empty. The system frame is always present. The reply names the placement, `caste.id`, and the display name.
 
-`spawnunit <caste_id> <x> <y>` is a different command. It goes to the simulation. See `agent-spawn.md`.
+`spawnunit <caste_id> <x> <y>` is a different command. It is not built. It goes to the simulation. `<caste_id>` is `caste.id`. See `agent-spawn.md`.
 
 ## Behavior
 
 - `slots` prints every grid row, including empty ones.
-- `loadagent` is login type 2. One live login of that key.
-- `loadfamily` is login type 3. Each load is another connection on that family key and, for a new ordinal, another army.
-- Login does not `ENTER`. The roster starts at zero.
-- Unload clears the slot and closes that connection. A family unload then deletes the `caste` row. The grid row stays. The unit roster is not a MySQL delete.
+- `load` is login type 2. Each load is another connection on that agent key and another caste.
+- The same script twice is two ordinals. Ordinal is one more than the maximum ordinal still stored for that agent and `caste_type`.
+- The display split is the last `-` whose suffix is a decimal integer >= 1 with no leading zero.
+- Login does not `ENTER`. The roster starts at zero. Nothing in this cut spawns a body.
+- Unload clears the slot, closes that connection, and deletes the `caste` row. The grid row stays. The unit roster is not a MySQL delete.
 - An empty roster does not unload the script.
+- `workers` is 1..16 and `slots` is 1..8. Eight slots is per worker process. One host holds 128 castes. The 129th load is status 4 `grid-full`.
 
 ## Running client
 
-The client parses `slots <worker>`, `loadagent`, `loadfamily`, `unloadagent`, and `unloadfamily`. A fourth token, or the old five-token `load <worker> <slot> <selector> <caste_id>`, sends nothing. Load does not `ENTER`.
+The client parses `slots <worker>`, `load`, and `unload <key> <caste_type>-<ordinal>`. A fourth token, or the old five-token `load <worker> <slot> <selector> <caste_id>`, sends nothing. Load does not `ENTER`.
 
 ## Path
 
-Load and unload travel the GM admin frame to the agenthost. The host writes `worker_slot` and, for a family, `caste`, then `PLANE_OP_LOAD` or `PLANE_OP_CLEAR`. Simulation is not on this path.
+Load and unload travel the GM admin frame to the agenthost. `proto_gm_admin` stays 108 bytes. `kind` is 0. The host writes `worker_slot` and `caste`, then `PLANE_OP_LOAD` or `PLANE_OP_CLEAR`. Simulation is not on this path.
