@@ -1,5 +1,6 @@
-;;;; Deer and hall. One command per think. Designations 10 and 20 are
-;;;; the ruleset5 names for this scene. The path is the C-layer's.
+;;;; Deer and hall. One command per published generation, round-robin
+;;;; across admitted bodies. Designations 10 and 20 are the ruleset5
+;;;; names for this scene. The path is the C-layer's.
 (in-package #:agent-lisp)
 
 (defvar *harvest-defs* nil
@@ -8,20 +9,12 @@ A second load of this file must not compile them again. Compiling the
 alien definitions twice in this image loses an SBCL GC invariant.")
 
 (defun install-harvest-defs ()
-  (with-open-file (in *load-pathname*)
-    (let ((text (make-string (file-length in))))
-      (read-sequence text in)
-      (let* ((open (concatenate 'string "#|" "HARVEST-BODY"))
-             (close (concatenate 'string "HARVEST-BODY" "|#"))
-             (mark (search open text))
-             (stop (search close text :start2 (or mark 0))))
-        (unless (and mark stop)
-          (error "harvest definitions were not found"))
-        (with-input-from-string (src (subseq text (+ mark (length open)) stop))
-          (let ((*package* (find-package "AGENT-LISP")))
-            (loop for form = (read src nil :eof)
-                  until (eq form :eof)
-                  do (eval form))))))))
+  ;; The fasl is the program. make harvest-fasl builds it. This image
+  ;; only loads the sibling file.
+  (let ((fasl (make-pathname :type "fasl" :defaults *load-pathname*)))
+    (unless (probe-file fasl)
+      (error "compiled harvest was not beside the script (~A)" fasl))
+    (load fasl :verbose nil :print nil)))
 
 (unless *harvest-defs*
   (setf *harvest-defs* t)
@@ -46,6 +39,8 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         :retry-count 0
         :resume-token "haul/gather-and-deliver:1:locate-source"))
 
+(defvar *body-actor* 0)
+
 (defun sketch-cursor ()
   (getf *sketch* :cursor))
 
@@ -58,9 +53,10 @@ alien definitions twice in this image loses an SBCL GC invariant.")
   (setf (getf *sketch* :cursor) new)
   (setf (getf *sketch* :resume-token)
         (on-heap
-          (format nil "~A:~D:~(~A~)"
+          (format nil "~A:~D:~D:~(~A~)"
                   (getf *sketch* :sketch-id)
                   (getf *sketch* :revision)
+                  *body-actor*
                   new)))
   new)
 
@@ -84,6 +80,12 @@ alien definitions twice in this image loses an SBCL GC invariant.")
 ;; A second load of this file must not drop rows that are already thinking.
 (defvar *rows* (make-hash-table :test 'equal))
 
+(defstruct harvest-body
+  actor
+  sketch
+  outstanding
+  request-seq)
+
 (defstruct harvest-row
   slot
   caste
@@ -92,10 +94,9 @@ alien definitions twice in this image loses an SBCL GC invariant.")
   objs
   cargo
   seen
-  sketch
   last-applied
-  outstanding
-  request-seq)
+  bodies
+  turn)
 
 (defun fresh-sketch ()
   (list :sketch-id "haul/gather-and-deliver"
@@ -119,10 +120,29 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                :objs (make-array (* 128 32) :element-type '(unsigned-byte 8) :initial-element 0)
                :cargo (make-array 8 :element-type '(unsigned-byte 64) :initial-element 0)
                :seen 0
-               :sketch (fresh-sketch)
                :last-applied nil
-               :outstanding nil
-               :request-seq 0)))))
+               :bodies (make-hash-table :test 'eql)
+               :turn 0)))))
+
+(defun ensure-body (row actor)
+  (or (gethash actor (harvest-row-bodies row))
+      (on-heap
+        (setf (gethash actor (harvest-row-bodies row))
+              (make-harvest-body :actor actor
+                                 :sketch (fresh-sketch)
+                                 :outstanding nil
+                                 :request-seq 0)))))
+
+(defun drop-gone (row admission)
+  (let ((drop nil))
+    (maphash (lambda (actor body)
+               (declare (ignore body))
+               (unless (member actor admission)
+                 (push actor drop)))
+             (harvest-row-bodies row))
+    (on-heap
+      (dolist (actor drop)
+        (remhash actor (harvest-row-bodies row))))))
 
 (defun find-row (slot caste)
   (maphash (lambda (key row)
@@ -191,11 +211,19 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (cap sb-alien:int)
         (count (* sb-alien:int))
         (generation (* (sb-alien:unsigned 32))))
-      (sb-alien:define-alien-routine ("agent_self_slot" %self-slot) sb-alien:int
+      (sb-alien:define-alien-routine ("agent_roster_count_slot" %roster-count-slot) sb-alien:int
         (slot sb-alien:int)
+        (count (* sb-alien:int)))
+      (sb-alien:define-alien-routine ("agent_roster_at_slot" %roster-at-slot) sb-alien:int
+        (slot sb-alien:int)
+        (index sb-alien:int)
+        (actor-id (* (sb-alien:unsigned 64)))
+        (object-id (* (sb-alien:unsigned 64))))
+      (sb-alien:define-alien-routine ("agent_self_actor_slot" %self-actor-slot) sb-alien:int
+        (slot sb-alien:int)
+        (actor-id (sb-alien:unsigned 64))
         (x (* sb-alien:int))
         (y (* sb-alien:int))
-        (actor-id (* (sb-alien:unsigned 64)))
         (carrying (* sb-alien:int))
         (generation (* (sb-alien:unsigned 32))))
       (sb-alien:define-alien-routine ("agent_view_cargo_slot" %view-cargo-slot) sb-alien:int
@@ -212,8 +240,9 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (slot sb-alien:int)
         (sim-tick (* (sb-alien:unsigned 64)))
         (generation (* (sb-alien:unsigned 64))))
-      (sb-alien:define-alien-routine ("agent_command_capability_slot" %command-capability-slot) sb-alien:int
+      (sb-alien:define-alien-routine ("agent_command_capability_actor_slot" %command-capability-actor-slot) sb-alien:int
         (slot sb-alien:int)
+        (actor-id (sb-alien:unsigned 64))
         (text sb-alien:c-string)
         (affordance sb-alien:c-string)
         (target (sb-alien:unsigned 64))
@@ -295,10 +324,11 @@ alien definitions twice in this image loses an SBCL GC invariant.")
             (or (getf request :cursor) "")))))
 
 (defun send-capability (request account)
-  (%command-capability-slot *think-slot* (format-capability request account)
-                       (getf request :capability)
-                       (getf request :target)
-                       (getf request :resume-token)))
+  (%command-capability-actor-slot *think-slot* account
+                                  (format-capability request account)
+                                  (getf request :capability)
+                                  (getf request :target)
+                                  (getf request :resume-token)))
 
 (defun note-request (capability target)
   (setf *outstanding* (make-request capability target))
@@ -326,9 +356,9 @@ alien definitions twice in this image loses an SBCL GC invariant.")
 (defun note-done ()
   (setf *outstanding* nil))
 
-(defun drain-echoes ()
-  ;; A matching echo is the in-flight request. The cursor stays put.
-  ;; A different token is ignored. The buffer lives only for this call.
+(defun drain-echoes (row)
+  ;; A matching echo is one body's in-flight request. The cursor stays put.
+  ;; A token matches at most one body. Any other token is ignored.
   (let ((buf (make-array 65 :element-type '(unsigned-byte 8) :initial-element 0)))
     (sb-alien:with-alien ((token-len sb-alien:int 0)
                           (kind sb-alien:int 0)
@@ -346,26 +376,27 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                                (sb-alien:addr agent)))))
           (unless (= n 1)
             (return))
-          (when (and *outstanding*
-                     (plusp token-len)
+          (when (and (plusp token-len)
                      (<= token-len 64)
                      (or (= kind 1) (= kind 2)))
-            (let ((echo (map 'string #'code-char (subseq buf 0 token-len)))
-                  (want (getf *outstanding* :resume-token)))
-              (when (and (stringp want) (string= echo want))
-                (cond ((= kind 1)
-                       (let ((ow (or (getf *outstanding* :world-version) 0))
-                             (oa (or (getf *outstanding* :agent-version) 0)))
-                         (when (or (< world ow) (< agent oa))
-                           ;; Older than the view this request was issued against.
-                           nil)))
-                      ((and (= kind 2) (= code 6))
-                       ;; STALE reject. Same empty ignore. The cursor stays.
-                       nil)
-                      (t
-                       ;; Another matched reject does not move the cursor
-                       ;; and does not clear *outstanding*.
-                       nil))))))))))
+            (let ((echo (map 'string #'code-char (subseq buf 0 token-len))))
+              (maphash
+               (lambda (actor body)
+                 (declare (ignore actor))
+                 (let* ((out (harvest-body-outstanding body))
+                        (want (and out (getf out :resume-token))))
+                   (when (and (stringp want) (string= echo want))
+                     (cond ((= kind 1)
+                            (let ((ow (or (getf out :world-version) 0))
+                                  (oa (or (getf out :agent-version) 0)))
+                              (when (or (< world ow) (< agent oa))
+                                nil)))
+                           ((and (= kind 2) (= code 6))
+                            nil)
+                           (t
+                            nil))
+                     (return-from drain-echoes nil))))
+               (harvest-row-bodies row)))))))))
 
 (defun le-bytes (buf index nbytes)
   (let ((n 0))
@@ -389,15 +420,214 @@ alien definitions twice in this image loses an SBCL GC invariant.")
             (le-bytes *objs* (+ base 16) 4)
             (le-bytes *objs* (+ base 24) 8))))
 
-(defun harvest-think ()
+(defun drive-cursor (log-idle sx sy carrying ccount deer-id deer-x deer-y hall-id hall-x hall-y)
+  (let ((verb "idle")
+        (id nil)
+        (rc 0)
+        (guard 0))
+    ;; A pure cursor change falls through. At most one command.
+    (loop
+      (incf guard)
+      (when (> guard 8)
+        (setf verb "idle" rc 2)
+        (return))
+      (case (sketch-cursor)
+        (locate-source
+         (cond ((and (> carrying 0) (sketch-binding '?store))
+                (setf (sketch-cursor) 'request-return))
+               ((sketch-binding '?source)
+                (setf (sketch-cursor) 'request-travel))
+               (t
+                (setf verb "idle" rc 2)
+                (return))))
+        (request-travel
+         (cond ((null (sketch-binding '?source))
+                (note-reject "target-invalidated" 0)
+                (incf (getf *sketch* :retry-count))
+                (setf (sketch-cursor) 'locate-source)
+                (setf verb "idle" rc 2)
+                (return))
+               ((<= (chebyshev sx sy deer-x deer-y) 1)
+                (note-done)
+                (setf (sketch-cursor) 'acquire))
+               (t
+                (setf verb "move-to" id deer-id)
+                (note-request "move-to" deer-id)
+                (setf rc (send-capability *outstanding* *body-actor*))
+                (when (= rc 2)
+                  (note-reject "no-route" deer-id))
+                (return))))
+        (acquire
+         (cond ((null (sketch-binding '?source))
+                (note-reject "target-invalidated" 0)
+                (incf (getf *sketch* :retry-count))
+                (setf (sketch-cursor) 'locate-source)
+                (setf verb "idle" rc 2)
+                (return))
+               ((> (chebyshev sx sy deer-x deer-y) 1)
+                (setf (sketch-cursor) 'request-travel))
+               (t
+                (setf verb "harvest" id deer-id)
+                (note-request "harvest" deer-id)
+                (setf rc (send-capability *outstanding* *body-actor*))
+                (cond ((= rc 0)
+                       (note-done)
+                       (setf (sketch-cursor) 'request-return))
+                      ((= rc 4)
+                       (note-reject "unknown" (or (sketch-binding '?source) 0))
+                       (incf (getf *sketch* :retry-count))
+                       (setf (sketch-cursor) 'locate-source)))
+                (return))))
+        (request-return
+         (cond ((null (sketch-binding '?store))
+                (when *outstanding*
+                  (note-reject "target-invalidated" 0))
+                (setf verb "idle" rc 2)
+                (return))
+               ((zerop carrying)
+                (setf (sketch-cursor) 'locate-source))
+               ((> (chebyshev sx sy hall-x hall-y) 1)
+                (setf verb "move-to" id hall-id)
+                (note-request "move-to" hall-id)
+                (setf rc (send-capability *outstanding* *body-actor*))
+                (when (= rc 2)
+                  (note-reject "no-route" hall-id))
+                (return))
+               (t
+                (note-done)
+                (setf (sketch-cursor) 'deposit))))
+        (deposit
+         (cond ((or (zerop carrying) (zerop ccount))
+                (setf (sketch-cursor) 'evaluate-goal)
+                (setf verb "idle" rc (if (zerop carrying) 2 4))
+                (return))
+               ((null (sketch-binding '?store))
+                (when *outstanding*
+                  (note-reject "target-invalidated" 0))
+                (setf verb "idle" rc 2)
+                (return))
+               ((> (chebyshev sx sy hall-x hall-y) 1)
+                ;; No return: this think must issue the walk. The next
+                ;; think does not run until the view generation changes.
+                (setf (sketch-cursor) 'request-return))
+               (t
+                (setf verb "deposit" id (aref *cargo* 0))
+                (note-request "deposit" (aref *cargo* 0))
+                (setf rc (send-capability *outstanding* *body-actor*))
+                (when (= rc 4)
+                  (note-reject "unknown" (or (sketch-binding '?store) 0))
+                  (incf (getf *sketch* :retry-count))
+                  (setf (sketch-cursor) 'locate-source))
+                (return))))
+        (evaluate-goal
+         (setf (sketch-cursor)
+               (if (> carrying 0) 'request-return 'locate-source)))
+        (t
+         (setf verb "idle" rc 2)
+         (return))))
+    (cond (id
+           (%agent-log 1 (format nil "~A ~D ~D ~D" verb rc id *body-actor*))
+           t)
+          (log-idle
+           (%agent-log 1 (format nil "~A ~D" verb rc))
+           nil)
+          (t nil))))
+
+(defun call-body (row actor sx sy carrying log-idle ccount
+                  deer-id deer-x deer-y hall-id hall-x hall-y)
+  (let* ((body (ensure-body row actor))
+         (*sketch* (harvest-body-sketch body))
+         (*outstanding* (harvest-body-outstanding body))
+         (*request-seq* (harvest-body-request-seq body))
+         (*body-actor* actor))
+    (setf (sketch-binding '?source) deer-id)
+    (setf (sketch-binding '?store) hall-id)
+    (let ((sent (drive-cursor log-idle sx sy carrying ccount
+                              deer-id deer-x deer-y hall-id hall-x hall-y)))
+      (setf (harvest-body-sketch body) *sketch*
+            (harvest-body-outstanding body) *outstanding*
+            (harvest-body-request-seq body) *request-seq*)
+      sent)))
+
+(declaim (notinline lisp-int))
+(defun lisp-int (value)
+  ;; A separate call so an alien integer does not become the derived
+  ;; type of the list or hash that stores the actor id.
+  (declare (optimize (speed 0) (safety 1) (compilation-speed 3)))
+  (the integer (+ (the integer value) 0)))
+
+(defun read-admission (row)
+  (let ((roster-n nil)
+        (admission nil))
+    (sb-alien:with-alien ((n sb-alien:int 0))
+      (if (= 1 (%roster-count-slot *think-slot* (sb-alien:addr n)))
+          (setf roster-n :bad)
+          (setf roster-n (lisp-int n))))
+    (when (eq roster-n :bad)
+      (return-from read-admission :bad))
+    (dotimes (i roster-n)
+      (sb-alien:with-alien ((actor (sb-alien:unsigned 64) 0)
+                            (object (sb-alien:unsigned 64) 0))
+        (when (zerop (%roster-at-slot *think-slot* i
+                                      (sb-alien:addr actor)
+                                      (sb-alien:addr object)))
+          (let ((id (lisp-int actor)))
+            (ensure-body row id)
+            (push id admission)))))
+    (nreverse admission)))
+
+(defun ready-bodies (admission)
+  (let ((ready nil))
+    (dolist (actor admission)
+      (sb-alien:with-alien ((sx sb-alien:int 0)
+                            (sy sb-alien:int 0)
+                            (carrying sb-alien:int 0)
+                            (agen (sb-alien:unsigned 32) 0))
+        (when (zerop (%self-actor-slot *think-slot* actor
+                                       (sb-alien:addr sx)
+                                       (sb-alien:addr sy)
+                                       (sb-alien:addr carrying)
+                                       (sb-alien:addr agen)))
+          (push (list actor (lisp-int sx) (lisp-int sy) (lisp-int carrying)) ready))))
+    (nreverse ready)))
+
+(defun scene-targets (count)
+  (let ((deer-id nil)
+        (deer-x 0)
+        (deer-y 0)
+        (hall-id nil)
+        (hall-x 0)
+        (hall-y 0))
+    (dotimes (i count)
+      (multiple-value-bind (id x y designation actor) (object-at i)
+        (declare (ignore actor))
+        (cond ((= designation 10)
+               (setf deer-id id deer-x x deer-y y))
+              ((= designation 20)
+               (setf hall-id id hall-x x hall-y y)))))
+    (values deer-id deer-x deer-y hall-id hall-x hall-y)))
+
+(defun run-ready (row ready ccount deer-id deer-x deer-y hall-id hall-x hall-y)
+  (let ((nready (length ready)))
+    (if (= nready 1)
+        (destructuring-bind (actor sx sy carrying) (first ready)
+          (call-body row actor sx sy carrying t ccount
+                     deer-id deer-x deer-y hall-id hall-x hall-y))
+        (let ((start (mod (harvest-row-turn row) nready)))
+          (loop for k below nready
+                for idx = (mod (+ start k) nready)
+                for entry = (nth idx ready)
+                do (destructuring-bind (actor sx sy carrying) entry
+                     (when (call-body row actor sx sy carrying nil ccount
+                                      deer-id deer-x deer-y hall-id hall-x hall-y)
+                       (setf (harvest-row-turn row) (mod (1+ idx) nready))
+                       (return))))))))
+
+(defun harvest-think (row)
   (sb-alien:with-alien ((w sb-alien:int 0)
                         (h sb-alien:int 0)
                         (gen (sb-alien:unsigned 32) 0)
                         (count sb-alien:int 0)
-                        (sx sb-alien:int 0)
-                        (sy sb-alien:int 0)
-                        (self-actor (sb-alien:unsigned 64) 0)
-                        (carrying sb-alien:int 0)
                         (ccount sb-alien:int 0))
     (setf gen *seen*)
     (let ((rc (sb-sys:with-pinned-objects (*grid*)
@@ -405,146 +635,29 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                            (sb-alien:addr w) (sb-alien:addr h) (sb-alien:addr gen)))))
       (when (= rc 1)
         (return-from harvest-think nil))
-      (setf *seen* gen))
+      (setf *seen* (lisp-int gen)))
     (unless (apply-view *seen*)
       (return-from harvest-think nil))
-    (drain-echoes)
-    (when (and *outstanding*
-               (< *seen* (getf *outstanding* :generation)))
-      (return-from harvest-think nil))
-    (when (= 1 (sb-sys:with-pinned-objects (*objs*)
-                (%view-objects-slot *think-slot* (sb-sys:vector-sap *objs*) 128
-                               (sb-alien:addr count) (sb-alien:addr gen))))
-      (%agent-log 1 "self-missing")
-      (return-from harvest-think nil))
-    (when (= 1 (%self-slot *think-slot* (sb-alien:addr sx) (sb-alien:addr sy) (sb-alien:addr self-actor)
-                      (sb-alien:addr carrying) (sb-alien:addr gen)))
-      (%agent-log 1 "self-missing")
-      (return-from harvest-think nil))
-    (sb-sys:with-pinned-objects (*cargo*)
-      (%view-cargo-slot *think-slot* (sb-sys:vector-sap *cargo*) 8 (sb-alien:addr ccount) (sb-alien:addr gen)))
-    (let ((deer-id nil)
-          (deer-x 0)
-          (deer-y 0)
-          (hall-id nil)
-          (hall-x 0)
-          (hall-y 0)
-          (rc 0))
-      (dotimes (i count)
-        (multiple-value-bind (id x y designation actor) (object-at i)
-          (declare (ignore actor))
-          (cond ((= designation 10)
-                 (setf deer-id id deer-x x deer-y y))
-                ((= designation 20)
-                 (setf hall-id id hall-x x hall-y y)))))
-      (setf (sketch-binding '?source) deer-id)
-      (setf (sketch-binding '?store) hall-id)
-      (let ((verb "idle")
-            (id nil)
-            (guard 0))
-        ;; A pure cursor change falls through. At most one command.
-        (loop
-          (incf guard)
-          (when (> guard 8)
-            (setf verb "idle" rc 2)
-            (return))
-          (case (sketch-cursor)
-            (locate-source
-             (cond ((and (> carrying 0) (sketch-binding '?store))
-                    (setf (sketch-cursor) 'request-return))
-                   ((sketch-binding '?source)
-                    (setf (sketch-cursor) 'request-travel))
-                   (t
-                    (setf verb "idle" rc 2)
-                    (return))))
-            (request-travel
-             (cond ((null (sketch-binding '?source))
-                    (note-reject "target-invalidated" 0)
-                    (incf (getf *sketch* :retry-count))
-                    (setf (sketch-cursor) 'locate-source)
-                    (setf verb "idle" rc 2)
-                    (return))
-                   ((<= (chebyshev sx sy deer-x deer-y) 1)
-                    (note-done)
-                    (setf (sketch-cursor) 'acquire))
-                   (t
-                    (setf verb "move-to" id deer-id)
-                    (note-request "move-to" deer-id)
-                    (setf rc (send-capability *outstanding* self-actor))
-                    (when (= rc 2)
-                      (note-reject "no-route" deer-id))
-                    (return))))
-            (acquire
-             (cond ((null (sketch-binding '?source))
-                    (note-reject "target-invalidated" 0)
-                    (incf (getf *sketch* :retry-count))
-                    (setf (sketch-cursor) 'locate-source)
-                    (setf verb "idle" rc 2)
-                    (return))
-                   ((> (chebyshev sx sy deer-x deer-y) 1)
-                    (setf (sketch-cursor) 'request-travel))
-                   (t
-                    (setf verb "harvest" id deer-id)
-                    (note-request "harvest" deer-id)
-                    (setf rc (send-capability *outstanding* self-actor))
-                    (cond ((= rc 0)
-                           (note-done)
-                           (setf (sketch-cursor) 'request-return))
-                          ((= rc 4)
-                           (note-reject "unknown" (or (sketch-binding '?source) 0))
-                           (incf (getf *sketch* :retry-count))
-                           (setf (sketch-cursor) 'locate-source)))
-                    (return))))
-            (request-return
-             (cond ((null (sketch-binding '?store))
-                    (when *outstanding*
-                      (note-reject "target-invalidated" 0))
-                    (setf verb "idle" rc 2)
-                    (return))
-                   ((zerop carrying)
-                    (setf (sketch-cursor) 'locate-source))
-                   ((> (chebyshev sx sy hall-x hall-y) 1)
-                    (setf verb "move-to" id hall-id)
-                    (note-request "move-to" hall-id)
-                    (setf rc (send-capability *outstanding* self-actor))
-                    (when (= rc 2)
-                      (note-reject "no-route" hall-id))
-                    (return))
-                   (t
-                    (note-done)
-                    (setf (sketch-cursor) 'deposit))))
-            (deposit
-             (cond ((or (zerop carrying) (zerop ccount))
-                    (setf (sketch-cursor) 'evaluate-goal)
-                    (setf verb "idle" rc (if (zerop carrying) 2 4))
-                    (return))
-                   ((null (sketch-binding '?store))
-                    (when *outstanding*
-                      (note-reject "target-invalidated" 0))
-                    (setf verb "idle" rc 2)
-                    (return))
-                   ((> (chebyshev sx sy hall-x hall-y) 1)
-                    ;; No return: this think must issue the walk. The next
-                    ;; think does not run until the view generation changes.
-                    (setf (sketch-cursor) 'request-return))
-                   (t
-                    (setf verb "deposit" id (aref *cargo* 0))
-                    (note-request "deposit" (aref *cargo* 0))
-                    (setf rc (send-capability *outstanding* self-actor))
-                    (when (= rc 4)
-                      (note-reject "unknown" (or (sketch-binding '?store) 0))
-                      (incf (getf *sketch* :retry-count))
-                      (setf (sketch-cursor) 'locate-source))
-                    (return))))
-            (evaluate-goal
-             (setf (sketch-cursor)
-                   (if (> carrying 0) 'request-return 'locate-source)))
-            (t
-             (setf verb "idle" rc 2)
-             (return))))
-        (if id
-            (%agent-log 1 (format nil "~A ~D ~D" verb rc id))
-            (%agent-log 1 (format nil "~A ~D" verb rc)))))))
+    (let ((admission (read-admission row)))
+      (when (or (eq admission :bad) (null admission))
+        (%agent-log 1 "self-missing")
+        (return-from harvest-think nil))
+      (drop-gone row admission)
+      (let ((ready (ready-bodies admission)))
+        (drain-echoes row)
+        (when (= 1 (sb-sys:with-pinned-objects (*objs*)
+                    (%view-objects-slot *think-slot* (sb-sys:vector-sap *objs*) 128
+                                   (sb-alien:addr count) (sb-alien:addr gen))))
+          (return-from harvest-think nil))
+        (sb-sys:with-pinned-objects (*cargo*)
+          (%view-cargo-slot *think-slot* (sb-sys:vector-sap *cargo*) 8
+                       (sb-alien:addr ccount) (sb-alien:addr gen)))
+        (when (null ready)
+          (return-from harvest-think nil))
+        (multiple-value-bind (deer-id deer-x deer-y hall-id hall-x hall-y)
+            (scene-targets (lisp-int count))
+          (run-ready row ready (lisp-int ccount)
+                     deer-id deer-x deer-y hall-id hall-x hall-y))))))
 
 (defun harvest-dispatch ()
   ;; No registered row means this think does not send.
@@ -555,16 +668,10 @@ alien definitions twice in this image loses an SBCL GC invariant.")
           (*objs* (harvest-row-objs row))
           (*cargo* (harvest-row-cargo row))
           (*seen* (harvest-row-seen row))
-          (*sketch* (harvest-row-sketch row))
-          (*last-applied* (harvest-row-last-applied row))
-          (*outstanding* (harvest-row-outstanding row))
-          (*request-seq* (harvest-row-request-seq row)))
-      (harvest-think)
+          (*last-applied* (harvest-row-last-applied row)))
+      (harvest-think row)
       (setf (harvest-row-seen row) *seen*
-            (harvest-row-sketch row) *sketch*
-            (harvest-row-last-applied row) *last-applied*
-            (harvest-row-outstanding row) *outstanding*
-            (harvest-row-request-seq row) *request-seq*))))
+            (harvest-row-last-applied row) *last-applied*))))
 
 (sb-alien:define-alien-routine ("agent_load_slot" %load-slot) sb-alien:int)
 (sb-alien:define-alien-routine ("agent_load_caste" %load-caste) sb-alien:int)

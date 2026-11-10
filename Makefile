@@ -31,18 +31,20 @@ EXPORTS := \
 	-Wl,--export-dynamic-symbol=agent_echo_take \
 	-Wl,--export-dynamic-symbol=agent_view_versions \
 	-Wl,--export-dynamic-symbol=agent_view_clock \
-	-Wl,--export-dynamic-symbol=agent_command_capability \
+	-Wl,--export-dynamic-symbol=agent_command_capability_actor \
 	-Wl,--export-dynamic-symbol=agent_log \
 	-Wl,--export-dynamic-symbol=agent_log_narrate \
 	-Wl,--export-dynamic-symbol=agent_script_path \
 	-Wl,--export-dynamic-symbol=agent_map_copy_slot \
 	-Wl,--export-dynamic-symbol=agent_view_objects_slot \
-	-Wl,--export-dynamic-symbol=agent_self_slot \
 	-Wl,--export-dynamic-symbol=agent_view_cargo_slot \
+	-Wl,--export-dynamic-symbol=agent_roster_count_slot \
+	-Wl,--export-dynamic-symbol=agent_roster_at_slot \
+	-Wl,--export-dynamic-symbol=agent_self_actor_slot \
 	-Wl,--export-dynamic-symbol=agent_command_move_to_token_slot \
 	-Wl,--export-dynamic-symbol=agent_command_harvest_token_slot \
 	-Wl,--export-dynamic-symbol=agent_command_deposit_token_slot \
-	-Wl,--export-dynamic-symbol=agent_command_capability_slot \
+	-Wl,--export-dynamic-symbol=agent_command_capability_actor_slot \
 	-Wl,--export-dynamic-symbol=agent_echo_take_slot \
 	-Wl,--export-dynamic-symbol=agent_view_versions_slot \
 	-Wl,--export-dynamic-symbol=agent_view_clock_slot \
@@ -72,7 +74,7 @@ WORKER_OBJS := \
 	build/lisp_plane.o \
 	build/log_line.o
 
-.PHONY: all clean ring-test ruleset-test slice
+.PHONY: all clean ring-test ruleset-test slice harvest-fasl harvest-install
 
 all: build/agenthost build/libruleset5.a build/agentworker build/agent.core build/view_fixture
 
@@ -174,8 +176,22 @@ ring-test: build/ring_test
 ruleset-test: build/ruleset_test
 	./build/ruleset_test
 
-slice: build/agenthost build/agentworker build/view_fixture build/agent.core
+slice: build/agenthost build/agentworker build/view_fixture build/agent.core lisp/scripts/harvest.fasl
 	./fixture/slice.sh
+
+lisp/scripts/harvest.fasl: lisp/scripts/harvest.lisp lisp/scripts/compile-harvest.lisp
+	SBCL_HOME=$(SBCL_HOME_DIR) $(SBCL_BIN) \
+		--noinform --disable-debugger --no-userinit --no-sysinit \
+		--non-interactive --load lisp/scripts/compile-harvest.lisp
+
+harvest-fasl: lisp/scripts/harvest.fasl
+
+# GAME is the directory under /home/gamed. Copies the source and the fasl
+# into that game's agent scripts directory, under the name harvest.
+harvest-install: lisp/scripts/harvest.fasl
+	@test -n "$(GAME)" || { echo "usage: make harvest-install GAME=<gamename>"; exit 1; }
+	cp lisp/scripts/harvest.lisp lisp/scripts/harvest.fasl \
+		/home/gamed/$(GAME)/agent/scripts/
 
 delta-test: build/delta_test
 	./build/delta_test

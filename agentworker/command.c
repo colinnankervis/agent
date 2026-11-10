@@ -184,6 +184,20 @@ static int find_self(const struct agent_observed *view, int32_t *x, int32_t *y) 
     return agent_roster_self(view, x, y, NULL);
 }
 
+static int find_actor_cell(const struct agent_observed *view, uint64_t actor_id, int32_t *x,
+                           int32_t *y) {
+    uint32_t i;
+    for (i = 0; i < view->object_count && i < PROTO_VIEW_MAX_OBJECTS; i++) {
+        if (view->objects[i].actor_id != actor_id) {
+            continue;
+        }
+        *x = view->objects[i].x;
+        *y = view->objects[i].y;
+        return 1;
+    }
+    return 0;
+}
+
 static int self_actor(uint64_t *actor) {
     struct agent_observed view;
     if (agent_view_copy(&view) != 0) {
@@ -319,8 +333,8 @@ int agent_command_deposit_token(uint64_t object_id, const char *token) {
     return rc == 0 ? 0 : 3;
 }
 
-int agent_command_capability(const char *text, const char *affordance,
-                             uint64_t target, const char *token) {
+int agent_command_capability_actor(uint64_t actor_id, const char *text, const char *affordance,
+                                   uint64_t target, const char *token) {
     int move = affordance != NULL && strcmp(affordance, "move-to") == 0;
     int harvest = affordance != NULL && strcmp(affordance, "harvest") == 0;
     int deposit = affordance != NULL && strcmp(affordance, "deposit") == 0;
@@ -328,12 +342,14 @@ int agent_command_capability(const char *text, const char *affordance,
     struct agent_observed view;
     struct proto_action step;
     const struct agent_ruleset *rules;
+    int32_t sx = 0;
+    int32_t sy = 0;
     size_t n;
     int rc;
     if (!move && !harvest && !deposit) {
         return 4;
     }
-    if (text == NULL || token == NULL) {
+    if (actor_id == 0 || text == NULL || token == NULL) {
         return bad;
     }
     n = strlen(text);
@@ -352,13 +368,14 @@ int agent_command_capability(const char *text, const char *affordance,
     if (!rules) {
         return bad;
     }
+    if (!find_actor_cell(&view, actor_id, &sx, &sy)) {
+        return bad;
+    }
     if (move) {
-        int32_t sx = 0;
-        int32_t sy = 0;
         int32_t tx = 0;
         int32_t ty = 0;
         struct proto_action probed;
-        if (!find_object(&view, target, &tx, &ty) || !find_self(&view, &sx, &sy)) {
+        if (!find_object(&view, target, &tx, &ty)) {
             return 2;
         }
         memset(&probed, 0, sizeof probed);
@@ -370,11 +387,14 @@ int agent_command_capability(const char *text, const char *affordance,
             return 2;
         }
     } else if (harvest) {
-        struct proto_action probed;
-        memset(&probed, 0, sizeof probed);
-        if (rules->fill_harvest(&view, target, &probed) != 0) {
+        int32_t tx = 0;
+        int32_t ty = 0;
+        if (!find_object(&view, target, &tx, &ty) ||
+            !agent_afford_has(actor_id, (uint16_t)PROTO_ACTION_HARVEST, target)) {
             return 4;
         }
+    } else if (!agent_cargo_is(actor_id)) {
+        return 4;
     } else {
         struct proto_action probed;
         memset(&probed, 0, sizeof probed);
@@ -383,9 +403,7 @@ int agent_command_capability(const char *text, const char *affordance,
         }
     }
     step.seq = 0;
-    if (!self_actor(&step.actor_id)) {
-        return 2;
-    }
+    step.actor_id = actor_id;
     step.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
     step.reserved1 = 0;
     rc = enqueue_text(&step, (const uint8_t *)text, (uint32_t)n);
@@ -410,8 +428,9 @@ int agent_command_deposit_token_slot(int slot, uint64_t object_id, const char *t
     return agent_command_deposit_token(object_id, token);
 }
 
-int agent_command_capability_slot(int slot, const char *text, const char *affordance,
-                                  uint64_t target, const char *token) {
+int agent_command_capability_actor_slot(int slot, uint64_t actor_id, const char *text,
+                                        const char *affordance, uint64_t target,
+                                        const char *token) {
     agent_alien_slot_set(slot);
-    return agent_command_capability(text, affordance, target, token);
+    return agent_command_capability_actor(actor_id, text, affordance, target, token);
 }

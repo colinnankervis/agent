@@ -380,20 +380,26 @@ int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code
 static int send_command(const struct agent_outbound *item) {
     if (item->capability) {
         struct proto_frame frame;
-        uint8_t msg[sizeof frame + PROTO_CAPABILITY_MAX];
+        struct proto_capability_actor_header header;
+        uint8_t msg[sizeof frame + sizeof header + PROTO_CAPABILITY_MAX];
         if (item->text_len == 0 || item->text_len > PROTO_CAPABILITY_MAX ||
             !proto_capability_bytes_ok(item->text, item->text_len)) {
             return -1;
         }
         memset(&frame, 0, sizeof frame);
+        memset(&header, 0, sizeof header);
         frame.magic = PROTO_VIEW_MAGIC;
         frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
         frame.type = (uint16_t)PROTO_VIEW_CAPABILITY;
-        frame.nbytes = item->text_len;
+        frame.nbytes = (uint32_t)sizeof header + item->text_len;
+        header.magic = PROTO_CAPABILITY_ACTOR_MAGIC;
+        header.reserved = 0;
+        header.actor_id = item->action.actor_id;
         remember_sent(&item->action);
         memcpy(msg, &frame, sizeof frame);
-        memcpy(msg + sizeof frame, item->text, item->text_len);
-        return send_all(msg, sizeof frame + item->text_len);
+        memcpy(msg + sizeof frame, &header, sizeof header);
+        memcpy(msg + sizeof frame + sizeof header, item->text, item->text_len);
+        return send_all(msg, sizeof frame + sizeof header + item->text_len);
     }
     {
         struct proto_frame frame;
@@ -959,6 +965,7 @@ static int drive(void) {
             if (cursor.p < rx_buf + rx_off || cursor.p > rx_buf + rx_len) {
                 return -1;
             }
+            agent_afford_stage_ready();
             rx_off = (size_t)(cursor.p - rx_buf);
             rx_state = ST_AFRAME;
             continue;

@@ -32,6 +32,144 @@ struct view_slot {
 static struct view_slot views[AGENT_SLOT_MAX];
 static pthread_once_t views_once = PTHREAD_ONCE_INIT;
 
+/* Per-actor affordances. The flat view list stays the earliest body.
+   live is what think and the probe read. The socket thread fills stage
+   and publish commits it with the generation. */
+struct actor_affords {
+    uint64_t actor_id;
+    uint32_t count;
+    struct agent_afford acts[PROTO_MAP5_AFFORD_ACTIONS];
+};
+
+struct afford_tab {
+    int n;
+    uint64_t cargo_account;
+    struct actor_affords row[PROTO_MAP5_AFFORD_ACTORS];
+};
+
+static struct afford_tab afford_live[AGENT_SLOT_MAX];
+static struct afford_tab afford_stage[AGENT_SLOT_MAX];
+static int afford_stage_ready[AGENT_SLOT_MAX];
+
+static void init_views(void);
+static void refresh_actions(struct agent_observed *view);
+
+static void afford_zero_unlocked(int slot) {
+    memset(&afford_live[slot], 0, sizeof afford_live[slot]);
+    memset(&afford_stage[slot], 0, sizeof afford_stage[slot]);
+    afford_stage_ready[slot] = 0;
+}
+
+static void afford_reset_slot(int slot) {
+    pthread_once(&views_once, init_views);
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        return;
+    }
+    pthread_mutex_lock(&views[slot].mu);
+    afford_zero_unlocked(slot);
+    pthread_mutex_unlock(&views[slot].mu);
+}
+
+static int tab_index(const struct afford_tab *tab, uint64_t actor_id) {
+    int i;
+    for (i = 0; i < tab->n; i++) {
+        if (tab->row[i].actor_id == actor_id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int tab_create(struct afford_tab *tab, uint64_t actor_id) {
+    int idx = tab_index(tab, actor_id);
+    if (idx >= 0) {
+        return idx;
+    }
+    if (tab->n >= (int)PROTO_MAP5_AFFORD_ACTORS) {
+        return -1;
+    }
+    idx = tab->n++;
+    memset(&tab->row[idx], 0, sizeof tab->row[idx]);
+    tab->row[idx].actor_id = actor_id;
+    return idx;
+}
+
+static void afford_begin(void) {
+    int slot = agent_current_slot();
+    memset(&afford_stage[slot], 0, sizeof afford_stage[slot]);
+    afford_stage_ready[slot] = 0;
+}
+
+static void afford_note(uint64_t actor_id, const struct agent_afford *act) {
+    int slot;
+    int idx;
+    struct actor_affords *row;
+    if (actor_id == 0 || act == NULL) {
+        return;
+    }
+    slot = agent_current_slot();
+    idx = tab_create(&afford_stage[slot], actor_id);
+    if (idx < 0) {
+        return;
+    }
+    row = &afford_stage[slot].row[idx];
+    if (row->count >= PROTO_MAP5_AFFORD_ACTIONS) {
+        return;
+    }
+    row->acts[row->count++] = *act;
+}
+
+static void afford_cargo(uint64_t account) {
+    int slot = agent_current_slot();
+    afford_stage[slot].cargo_account = account;
+}
+
+void agent_afford_stage_ready(void) {
+    afford_stage_ready[agent_current_slot()] = 1;
+}
+
+static void afford_on_death(int slot, uint64_t actor_id, int was_earliest) {
+    struct afford_tab *tab;
+    struct view_slot *view;
+    int idx;
+    if (slot < 0 || slot >= AGENT_SLOT_MAX || actor_id == 0) {
+        return;
+    }
+    pthread_once(&views_once, init_views);
+    view = &views[slot];
+    pthread_mutex_lock(&view->mu);
+    tab = &afford_live[slot];
+    idx = tab_index(tab, actor_id);
+    if (idx >= 0) {
+        int tail = tab->n - idx - 1;
+        if (tail > 0) {
+            memmove(&tab->row[idx], &tab->row[idx + 1], (size_t)tail * sizeof tab->row[0]);
+        }
+        tab->n--;
+        memset(&tab->row[tab->n], 0, sizeof tab->row[0]);
+    }
+    if (was_earliest && view->have) {
+        uint64_t early = 0;
+        int found = agent_roster_earliest(slot, &early);
+        int row = -1;
+        memset(view->pub.affords, 0, sizeof view->pub.affords);
+        view->pub.afford_count = 0;
+        if (found) {
+            row = tab_index(tab, early);
+        }
+        if (row >= 0 && tab->row[row].count > 0) {
+            uint32_t c = tab->row[row].count;
+            if (c > PROTO_MAP5_AFFORD_ACTIONS) {
+                c = PROTO_MAP5_AFFORD_ACTIONS;
+            }
+            memcpy(view->pub.affords, tab->row[row].acts, (size_t)c * sizeof view->pub.affords[0]);
+            view->pub.afford_count = c;
+        }
+        refresh_actions(&view->pub);
+    }
+    pthread_mutex_unlock(&view->mu);
+}
+
 struct agent_roster {
     int n;
     uint64_t actor[AGENT_ROSTER_CAP];
@@ -48,6 +186,7 @@ void agent_roster_reset(int slot) {
     pthread_mutex_lock(&roster_mu);
     rosters[slot].n = 0;
     pthread_mutex_unlock(&roster_mu);
+    afford_reset_slot(slot);
 }
 
 int agent_roster_apply(int slot, uint32_t op, uint64_t actor_id, uint64_t object_id) {
@@ -67,8 +206,14 @@ int agent_roster_apply(int slot, uint32_t op, uint64_t actor_id, uint64_t object
         }
     }
     if (op == PROTO_ROSTER_DEATH) {
+        int dropped = 0;
+        int was_earliest = 0;
+        uint64_t dropped_actor = 0;
         if (i < r->n) {
             int tail = r->n - i - 1;
+            was_earliest = i == 0;
+            dropped_actor = r->actor[i];
+            dropped = 1;
             if (tail > 0) {
                 memmove(&r->object[i], &r->object[i + 1], (size_t)tail * sizeof r->object[0]);
                 memmove(&r->actor[i], &r->actor[i + 1], (size_t)tail * sizeof r->actor[0]);
@@ -76,6 +221,9 @@ int agent_roster_apply(int slot, uint32_t op, uint64_t actor_id, uint64_t object
             r->n--;
         }
         pthread_mutex_unlock(&roster_mu);
+        if (dropped) {
+            afford_on_death(slot, dropped_actor, was_earliest);
+        }
         return 0;
     }
     if (i < r->n) {
@@ -204,6 +352,9 @@ void agent_ruleset_announce(void) {
         exit(1);
     }
     offer[0] = rules;
+    agent_ruleset5_on_afford_begin(afford_begin);
+    agent_ruleset5_on_afford(afford_note);
+    agent_ruleset5_on_cargo(afford_cargo);
     worker_note("ruleset: %s abi %u\n", rules->name, rules->version);
 }
 
@@ -242,18 +393,23 @@ int agent_view_publish(const struct agent_observed *view) {
     uint8_t next[4096];
     int32_t width = 0;
     int32_t height = 0;
+    int slot = agent_current_slot();
     if (!view) {
+        afford_stage_ready[slot] = 0;
         return -1;
     }
     rules = agent_ruleset_for(view->ruleset_id);
     if (!rules || rules->project(view, next, (int)sizeof next, &width, &height) != 0) {
+        afford_stage_ready[slot] = 0;
         return -1;
     }
     if (width < 1 || height < 1 || (int64_t)width * (int64_t)height > 4096) {
+        afford_stage_ready[slot] = 0;
         return -1;
     }
     pthread_mutex_lock(&map_mu);
     if (have_view && view->generation <= published_gen) {
+        afford_stage_ready[slot] = 0;
         pthread_mutex_unlock(&map_mu);
         return 0;
     }
@@ -263,6 +419,10 @@ int agent_view_publish(const struct agent_observed *view) {
     grid_h = height;
     published_gen = view->generation;
     have_view = 1;
+    if (afford_stage_ready[slot]) {
+        afford_live[slot] = afford_stage[slot];
+        afford_stage_ready[slot] = 0;
+    }
     pthread_mutex_unlock(&map_mu);
     return 0;
 }
@@ -530,19 +690,67 @@ static int find_object(const struct agent_observed *view, uint64_t object_id) {
     return -1;
 }
 
-static int find_afford(const struct agent_observed *view, uint16_t action_id) {
-    uint32_t i;
-    uint32_t n = view->afford_count;
+static void drop_slot(void *base, size_t stride, uint32_t index, uint32_t count);
 
-    if (n > PROTO_MAP5_AFFORD_ACTIONS) {
-        n = PROTO_MAP5_AFFORD_ACTIONS;
+static int afford_mutate(struct agent_afford *acts, uint32_t *count, uint32_t cap, uint16_t code,
+                         uint16_t action_id, uint16_t target_count, const uint8_t *target_bytes) {
+    int slot = -1;
+    uint32_t n = *count;
+    uint32_t i;
+
+    if (n > cap) {
+        n = cap;
     }
     for (i = 0; i < n; i++) {
-        if (view->affords[i].action_id == action_id) {
-            return (int)i;
+        if (acts[i].action_id == action_id) {
+            slot = (int)i;
+            break;
         }
     }
-    return -1;
+    if (code == PROTO_DELTA_AFFORD_REMOVE) {
+        if (slot < 0 || *count == 0) {
+            return -1;
+        }
+        drop_slot(acts, sizeof acts[0], (uint32_t)slot, *count);
+        (*count)--;
+        return 0;
+    }
+    if (code == PROTO_DELTA_AFFORD_REPLACE) {
+        if (slot < 0) {
+            return -1;
+        }
+    } else if (slot >= 0 || *count >= cap) {
+        return -1;
+    } else {
+        slot = (int)*count;
+        (*count)++;
+    }
+    memset(&acts[slot], 0, sizeof acts[slot]);
+    acts[slot].action_id = action_id;
+    acts[slot].target_count = target_count;
+    if (target_count != 0 && target_bytes != NULL) {
+        memcpy(acts[slot].targets, target_bytes,
+               (size_t)target_count * sizeof(struct proto_afford_target));
+    }
+    return 0;
+}
+
+static int afford_mutate_actor(struct afford_tab *tab, uint64_t actor_id, uint16_t code,
+                               uint16_t action_id, uint16_t target_count,
+                               const uint8_t *target_bytes) {
+    int idx = tab_index(tab, actor_id);
+
+    if (idx < 0) {
+        if (code != PROTO_DELTA_AFFORD_ADD) {
+            return -1;
+        }
+        idx = tab_create(tab, actor_id);
+        if (idx < 0) {
+            return -1;
+        }
+    }
+    return afford_mutate(tab->row[idx].acts, &tab->row[idx].count, PROTO_MAP5_AFFORD_ACTIONS, code,
+                         action_id, target_count, target_bytes);
 }
 
 static int find_cargo(const struct agent_observed *view, uint64_t object_id) {
@@ -589,8 +797,8 @@ static int take_object_body(const uint8_t *body, uint32_t n, struct proto_map_ob
     return 0;
 }
 
-static int apply_one(struct agent_observed *view, uint64_t account, uint16_t code,
-                     const uint8_t *body, uint32_t n) {
+static int apply_one(struct agent_observed *view, struct afford_tab *tab, uint64_t account,
+                     uint16_t code, const uint8_t *body, uint32_t n) {
     if (code == PROTO_DELTA_CELL_REPLACE || code == PROTO_DELTA_CELL_ADD) {
         struct proto_map_cell cell;
         int slot;
@@ -675,7 +883,6 @@ static int apply_one(struct agent_observed *view, uint64_t account, uint16_t cod
         uint16_t target_count = 0;
         uint16_t reserved0 = 0;
         uint32_t reserved = 0;
-        int slot;
 
         if (code == PROTO_DELTA_AFFORD_REMOVE) {
             if (n != 16u) {
@@ -706,31 +913,25 @@ static int apply_one(struct agent_observed *view, uint64_t account, uint16_t cod
         if (!agent_roster_has(agent_current_slot(), actor_id)) {
             return 0;
         }
-        slot = find_afford(view, action_id);
-        if (code == PROTO_DELTA_AFFORD_REMOVE) {
-            if (slot < 0 || view->afford_count == 0) {
+        {
+            int is_early = 0;
+            uint64_t early = 0;
+            const uint8_t *targets = NULL;
+
+            if (code != PROTO_DELTA_AFFORD_REMOVE) {
+                targets = body + 16;
+            }
+            if (agent_roster_earliest(agent_current_slot(), &early) && early == actor_id) {
+                is_early = 1;
+            }
+            if (is_early &&
+                afford_mutate(view->affords, &view->afford_count, PROTO_MAP5_AFFORD_ACTIONS, code,
+                              action_id, target_count, targets) != 0) {
                 return -1;
             }
-            drop_slot(view->affords, sizeof view->affords[0], (uint32_t)slot, view->afford_count);
-            view->afford_count--;
-            return 0;
-        }
-        if (code == PROTO_DELTA_AFFORD_REPLACE) {
-            if (slot < 0) {
+            if (afford_mutate_actor(tab, actor_id, code, action_id, target_count, targets) != 0) {
                 return -1;
             }
-        } else if (slot >= 0 || view->afford_count >= PROTO_MAP5_AFFORD_ACTIONS) {
-            return -1;
-        } else {
-            slot = (int)view->afford_count;
-            view->afford_count++;
-        }
-        memset(&view->affords[slot], 0, sizeof view->affords[slot]);
-        view->affords[slot].action_id = action_id;
-        view->affords[slot].target_count = target_count;
-        if (target_count != 0) {
-            memcpy(view->affords[slot].targets, body + 16,
-                   (size_t)target_count * sizeof(struct proto_afford_target));
         }
         return 0;
     }
@@ -843,9 +1044,11 @@ static void refresh_actions(struct agent_observed *view) {
 int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *ops,
                            uint32_t op_bytes) {
     struct agent_observed scratch;
+    struct afford_tab tab;
     uint64_t account;
     uint32_t off = 0;
     uint32_t i;
+    int slot = agent_current_slot();
 
     if (!delta || (op_bytes != 0 && !ops)) {
         return 1;
@@ -862,6 +1065,7 @@ int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *
         return 1;
     }
     scratch = published;
+    tab = afford_live[slot];
     pthread_mutex_unlock(&map_mu);
     for (i = 0; i < delta->op_count; i++) {
         struct proto_delta_op op;
@@ -874,7 +1078,7 @@ int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *
         if (op.reserved != 0 || op.nbytes > op_bytes - off) {
             return 1;
         }
-        if (apply_one(&scratch, account, op.code, ops + off, op.nbytes) != 0) {
+        if (apply_one(&scratch, &tab, account, op.code, ops + off, op.nbytes) != 0) {
             return 1;
         }
         off += op.nbytes;
@@ -888,7 +1092,10 @@ int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *
     scratch.flags = delta->flags & ((uint32_t)PROTO_VIEW_PAUSED | (uint32_t)PROTO_VIEW_PAUSE_GM);
     scratch.world_version = delta->world_version;
     scratch.agent_version = delta->agent_version;
+    afford_stage[slot] = tab;
+    afford_stage_ready[slot] = 1;
     if (agent_view_publish(&scratch) != 0) {
+        afford_stage_ready[slot] = 0;
         return 1;
     }
     return 0;
@@ -908,6 +1115,7 @@ void agent_view_reset_slot(int slot) {
     view->h = 0;
     view->gen = 0;
     view->have = 0;
+    afford_zero_unlocked(slot);
     pthread_mutex_unlock(&view->mu);
     pthread_mutex_lock(&view->acc_mu);
     view->account = 0;
@@ -927,10 +1135,118 @@ int agent_view_objects_slot(int slot, struct agent_object *dst, int cap,
     return agent_view_objects(dst, cap, count, generation);
 }
 
-int agent_self_slot(int slot, int32_t *x, int32_t *y, uint64_t *actor_id,
-                    int32_t *carrying, uint32_t *generation) {
+int agent_roster_count_slot(int slot, int32_t *count) {
+    if (count == NULL || slot < 0 || slot >= AGENT_SLOT_MAX) {
+        return 1;
+    }
     agent_alien_slot_set(slot);
-    return agent_self(x, y, actor_id, carrying, generation);
+    pthread_mutex_lock(&roster_mu);
+    *count = rosters[slot].n;
+    pthread_mutex_unlock(&roster_mu);
+    return 0;
+}
+
+int agent_roster_at_slot(int slot, int32_t index, uint64_t *actor_id, uint64_t *object_id) {
+    if (actor_id == NULL || object_id == NULL || slot < 0 || slot >= AGENT_SLOT_MAX || index < 0) {
+        return 1;
+    }
+    agent_alien_slot_set(slot);
+    pthread_mutex_lock(&roster_mu);
+    if (index >= rosters[slot].n) {
+        pthread_mutex_unlock(&roster_mu);
+        return 1;
+    }
+    *actor_id = rosters[slot].actor[index];
+    *object_id = rosters[slot].object[index];
+    pthread_mutex_unlock(&roster_mu);
+    return 0;
+}
+
+int agent_self_actor_slot(int slot, uint64_t actor_id, int32_t *x, int32_t *y, int32_t *carrying,
+                          uint32_t *generation) {
+    struct view_slot *view;
+    uint32_t i;
+    int found = 0;
+
+    if (x == NULL || y == NULL || carrying == NULL || generation == NULL || slot < 0 ||
+        slot >= AGENT_SLOT_MAX || actor_id == 0) {
+        return 1;
+    }
+    agent_alien_slot_set(slot);
+    pthread_once(&views_once, init_views);
+    view = &views[slot];
+    pthread_mutex_lock(&view->mu);
+    if (!view->have) {
+        pthread_mutex_unlock(&view->mu);
+        return 1;
+    }
+    for (i = 0; i < view->pub.object_count && i < PROTO_VIEW_MAX_OBJECTS; i++) {
+        if (view->pub.objects[i].actor_id != actor_id) {
+            continue;
+        }
+        *x = view->pub.objects[i].x;
+        *y = view->pub.objects[i].y;
+        found = 1;
+        break;
+    }
+    if (!found) {
+        pthread_mutex_unlock(&view->mu);
+        return 1;
+    }
+    if (actor_id == afford_live[slot].cargo_account && afford_live[slot].cargo_account != 0) {
+        *carrying = view->pub.cargo_count > 0x7fffffffU ? 0x7fffffff : (int32_t)view->pub.cargo_count;
+    } else {
+        *carrying = 0;
+    }
+    *generation = (uint32_t)view->gen;
+    pthread_mutex_unlock(&view->mu);
+    return 0;
+}
+
+int agent_afford_has(uint64_t actor, uint16_t action, uint64_t target) {
+    struct afford_tab *tab;
+    int slot;
+    int i;
+    int found = 0;
+
+    pthread_once(&views_once, init_views);
+    slot = agent_current_slot();
+    pthread_mutex_lock(&views[slot].mu);
+    tab = &afford_live[slot];
+    for (i = 0; i < tab->n; i++) {
+        uint32_t a;
+        if (tab->row[i].actor_id != actor) {
+            continue;
+        }
+        for (a = 0; a < tab->row[i].count && a < PROTO_MAP5_AFFORD_ACTIONS; a++) {
+            uint16_t t;
+            if (tab->row[i].acts[a].action_id != action) {
+                continue;
+            }
+            for (t = 0; t < tab->row[i].acts[a].target_count && t < PROTO_MAP5_AFFORD_TARGETS; t++) {
+                if (tab->row[i].acts[a].targets[t].entity_id == target) {
+                    found = 1;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&views[slot].mu);
+    return found;
+}
+
+int agent_cargo_is(uint64_t actor_id) {
+    int slot;
+    int yes = 0;
+
+    if (actor_id == 0) {
+        return 0;
+    }
+    pthread_once(&views_once, init_views);
+    slot = agent_current_slot();
+    pthread_mutex_lock(&views[slot].mu);
+    yes = afford_live[slot].cargo_account != 0 && afford_live[slot].cargo_account == actor_id;
+    pthread_mutex_unlock(&views[slot].mu);
+    return yes;
 }
 
 int agent_view_cargo_slot(int slot, uint64_t *object_ids, int cap,
