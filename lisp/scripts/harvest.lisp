@@ -9,8 +9,8 @@ A second load of this file must not compile them again. Compiling the
 alien definitions twice in this image loses an SBCL GC invariant.")
 
 (defun install-harvest-defs ()
-  ;; The fasl is the program. make harvest-fasl builds it. This image
-  ;; only loads the sibling file.
+  ;; The fasl is the program. make fasl SCRIPT=harvest builds it. This
+  ;; image only loads the sibling file.
   (let ((fasl (make-pathname :type "fasl" :defaults *load-pathname*)))
     (unless (probe-file fasl)
       (error "compiled harvest was not beside the script (~A)" fasl))
@@ -20,7 +20,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
   (setf *harvest-defs* t)
   (install-harvest-defs))
 
-#|HARVEST-BODY
+#|SCRIPT-BODY
 (defvar *grid* (make-array 100 :element-type '(unsigned-byte 8) :initial-element 0))
 (defvar *objs* (make-array (* 128 32) :element-type '(unsigned-byte 8) :initial-element 0))
 (defvar *cargo* (make-array 8 :element-type '(unsigned-byte 64) :initial-element 0))
@@ -686,7 +686,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (copy-seq (sb-alien:cast buf sb-alien:c-string))
         "")))
 
-HARVEST-BODY|#
+SCRIPT-BODY|#
 (let ((slot (%load-slot))
       (caste (%load-caste))
       (identity (load-identity-string)))

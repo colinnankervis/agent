@@ -74,7 +74,7 @@ WORKER_OBJS := \
 	build/lisp_plane.o \
 	build/log_line.o
 
-.PHONY: all clean ring-test ruleset-test slice harvest-fasl harvest-install
+.PHONY: all clean ring-test ruleset-test slice fasl lisp-install
 
 all: build/agenthost build/libruleset5.a build/agentworker build/agent.core build/view_fixture
 
@@ -179,18 +179,27 @@ ruleset-test: build/ruleset_test
 slice: build/agenthost build/agentworker build/view_fixture build/agent.core lisp/scripts/harvest.fasl
 	./fixture/slice.sh
 
-lisp/scripts/harvest.fasl: lisp/scripts/harvest.lisp lisp/scripts/compile-harvest.lisp
+# SCRIPT is the file name under lisp/scripts, without a suffix.
+# make fasl SCRIPT=harvest writes lisp/scripts/harvest.fasl.
+fasl:
+	@test -n "$(SCRIPT)" || { echo "usage: make fasl SCRIPT=<name>"; exit 1; }
+	@printf '%s\n' "$(SCRIPT)" | grep -Eq '^[A-Za-z][A-Za-z0-9_-]*$$' || { echo "usage: make fasl SCRIPT=<name>"; exit 1; }
+	@$(MAKE) lisp/scripts/$(SCRIPT).fasl
+
+lisp/scripts/%.fasl: lisp/scripts/%.lisp lisp/scripts/compile-script.lisp
 	SBCL_HOME=$(SBCL_HOME_DIR) $(SBCL_BIN) \
 		--noinform --disable-debugger --no-userinit --no-sysinit \
-		--non-interactive --load lisp/scripts/compile-harvest.lisp
+		--non-interactive --load lisp/scripts/compile-script.lisp \
+		--eval '(agent-lisp:compile-script "$*")'
 
-harvest-fasl: lisp/scripts/harvest.fasl
-
-# GAME is the directory under /home/gamed. Copies the source and the fasl
-# into that game's agent scripts directory, under the name harvest.
-harvest-install: lisp/scripts/harvest.fasl
-	@test -n "$(GAME)" || { echo "usage: make harvest-install GAME=<gamename>"; exit 1; }
-	cp lisp/scripts/harvest.lisp lisp/scripts/harvest.fasl \
+# GAME is one directory under /home/gamed. Copies the source and the fasl
+# into that game's agent scripts directory, under the script name.
+lisp-install:
+	@test -n "$(SCRIPT)" && test -n "$(GAME)" || { echo "usage: make lisp-install SCRIPT=<name> GAME=<gamename>"; exit 1; }
+	@printf '%s\n' "$(SCRIPT)" | grep -Eq '^[A-Za-z][A-Za-z0-9_-]*$$' || { echo "usage: make lisp-install SCRIPT=<name> GAME=<gamename>"; exit 1; }
+	@printf '%s\n' "$(GAME)" | grep -Eq '^[A-Za-z][A-Za-z0-9_-]*$$' || { echo "usage: make lisp-install SCRIPT=<name> GAME=<gamename>"; exit 1; }
+	@$(MAKE) lisp/scripts/$(SCRIPT).fasl
+	cp lisp/scripts/$(SCRIPT).lisp lisp/scripts/$(SCRIPT).fasl \
 		/home/gamed/$(GAME)/agent/scripts/
 
 delta-test: build/delta_test
