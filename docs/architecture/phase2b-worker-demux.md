@@ -62,7 +62,7 @@ drop <key> <caste_type>-<ordinal>
 
 `loadagent`, `loadfamily`, `unloadagent`, and `unloadfamily` are not commands.
 
-The host resolves the key and takes the lowest empty slot. A bare load inserts when that script has no unplaced row, and reattaches the row when it is the only unplaced one. `new` always inserts. An ordinal reattaches that unplaced display. The worker then loads `scripts/<script>.lisp` and logs in type 2. A type 3 frame is refused. After HELLO the worker sends the caste id as type 15. The reply reports placement, routing id, and display name.
+The host resolves the key and takes the lowest empty slot. A bare load inserts when that script has no unplaced row, and reattaches the row when it is the only unplaced one. Two or more unplaced rows are status 4 `ambiguous`. `new` always inserts. An ordinal reattaches that unplaced display. The worker opens `scripts/<script>.lisp`, which loads the sibling fasl, and logs in type 2. A type 3 frame is refused. After HELLO the worker sends the caste id as type 15. The reply reports placement, routing id, and display name.
 
 A failed load deletes a caste row only when that load inserted it. A reattach that fails keeps the row and clears the placement. A second load of a script that is already live is another caste and another socket when nothing of that script is unplaced. Sockets of that key share `PROTO_AGENT_ACTOR_BASE` plus `agent.id`.
 
@@ -80,9 +80,9 @@ The C layer owns the connection and the live unit roster. The roster is the unit
 
 Birth and death are type 16. The world snapshot stays the whole map. Commands, results, affordances, and cargo for a unit stay on the socket that admitted that actor. Demux inside the connection is the unit `actor_id`. Type 15 is 8 bytes. Type 16 is 24 bytes.
 
-A unit birth delivers `actor_id` and this slot's routing id. The C layer adds the roster entry before the first entity view of that body. Death drops that entry. The script stays loaded at zero. `spawnunit` is not built. It takes `caste.id`.
+A unit birth delivers `actor_id` and this slot's routing id. The C layer adds the roster entry before the first entity view of that body. Death drops that entry. The script stays loaded at zero. `spawnunit` is action 20 and takes `caste.id`. See `agent-spawn.md`.
 
-Lisp for a particular genome is out of this cut. So is the per-slot package work. `harvest.lisp` as it stands expects the body that today's `ENTER` creates. A successful load is not that script finding a self.
+The per-slot package work is not in this tree. `harvest.lisp` loads a fasl compiled outside the worker and registers `*agent-think*`. Login does not `ENTER` and does not create a body. The script pilots the actors that type 16 admits.
 
 ## Done
 
@@ -92,4 +92,4 @@ Lisp for a particular genome is out of this cut. So is the per-slot package work
 - Spawn updates the roster before the first entity view. Death updates it and leaves the connection up.
 - No Lisp thread per caste, and no second worker binary.
 
-Wire layouts stay in phase 2a and are TBD.
+Type 15 is 8 bytes and type 16 is 24 bytes. A caste capability is CAP1 plus the s-expression. Those layouts are `view/view.h` and `phase2a-family-protocol.md`.

@@ -17,13 +17,13 @@ workers 1
 slots 2
 ```
 
-That starts `worker1` with slots 0 and 1 empty. `load testagent1 harvest` loads the script. The key file is `/home/gamed/<gamename>/agent/<key>.key`. The script file is `scripts/<script>.lisp`. `loadagent`, `loadfamily`, `unloadagent`, and `unloadfamily` are not commands.
+That starts `worker1` with slots 0 and 1 empty. `load testagent1 harvest` loads the script when `harvest` has no unplaced caste, and reattaches the one unplaced row when that is the only one. Two unplaced rows are status 4 `ambiguous`. The key file is `/home/gamed/<gamename>/agent/<key>.key`. The worker opens `scripts/<script>.lisp`, which loads the sibling fasl. Both files are required. `loadagent`, `loadfamily`, `unloadagent`, and `unloadfamily` are not commands.
 
 `workers` is 1..16. `slots` is 1..8. A value outside that range is rejected. One key without the other is rejected. A repeated key is rejected. `pool` is parsed and sizes nothing. `worker agent <name>`, `worker family <name>`, a `limits` line, and a `worker <name> slot0 ...` line are rejected.
 
 ## Scripts and threads
 
-The same script file may be loaded in more than one slot. Each load is another caste and another type 2 login. A type 3 frame is refused. The host assigns `caste.id`. That id is the routing integer. The worker slot is not that id. Phase 1 does not give each script its own Lisp thread. The C layer owns the socket threads, one per slot, created before the image. Thinks use the pool the worker already has.
+The same script file may be loaded in more than one slot. A load of a script that is already placed is another caste and another type 2 login. A bare load does not create that second caste while an unplaced row of the script remains. A type 3 frame is refused. The host assigns `caste.id`. That id is the routing integer. The worker slot is not that id. Phase 1 does not give each script its own Lisp thread. The C layer owns the socket threads, one per slot, created before the image. Thinks use the pool the worker already has.
 
 ## Opcodes and status
 

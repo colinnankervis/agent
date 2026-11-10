@@ -20,19 +20,21 @@ Examples:
 ```
 slots worker1
 load testagent1 harvest
-load testagent1 harvest
+load testagent1 harvest new
+load testagent1 harvest 1
 unload testagent1 harvest-1
 ```
 
-The second load is `harvest-2`. The host chooses the worker and the slot. `<script>` is the file `scripts/<script>.lisp`. Every ready connection stays open to births. The roster starts empty. The system frame is always present. The reply names the placement, `caste.id`, and the display name.
+The host takes the lowest empty slot. It does not take a worker name on `load`. `<script>` is `scripts/<script>.lisp`, and that file loads the sibling `<script>.fasl`. Both files are in the game's `agent/scripts/` directory. `make fasl SCRIPT=<name>` builds the fasl. `make lisp-install SCRIPT=<name> GAME=<gamename>` copies both. Every ready connection stays open to births. The roster starts empty. The reply names the placement, `caste.id`, and the display name.
 
 `spawnunit <caste_id> <x> <y>` is a view command, not this channel. It is action 20. It goes to the simulation. `<caste_id>` is `caste.id`. See `agent-spawn.md`.
 
 ## Behavior
 
 - `slots` prints every grid row, including empty ones.
-- `load` is login type 2. Each load is another connection on that agent key and another caste.
-- The same script twice is two ordinals. Ordinal is one more than the maximum ordinal still stored for that agent and `caste_type`.
+- `load` is login type 2. A load of a script that is already placed is another connection and another caste.
+- A bare `load <key> <script>` inserts when that script has no unplaced `caste` row, and reattaches the row when it is the only unplaced one. Two or more unplaced rows are status 4 `ambiguous`. The host does not pick an ordinal. `load ... <ordinal>` reattaches that unplaced display. `load ... new` always inserts the next ordinal.
+- Ordinal is one more than the maximum ordinal still stored for that agent and `caste_type`. Unload keeps those rows, so a restart does not clear an ambiguous bare load.
 - The display split is the last `-` whose suffix is a decimal integer >= 1 with no leading zero.
 - Login does not `ENTER`. The roster starts at zero. `spawnunit` is what creates a body.
 - Unload clears the slot and closes that connection. It keeps the `caste` row. `drop` deletes the row. The grid row stays. The unit roster is not a MySQL delete. Bodies keep their `caste_id` across unload, and a reload of that id re-admits them.

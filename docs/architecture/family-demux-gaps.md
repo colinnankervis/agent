@@ -16,11 +16,14 @@ does not mean the connection is a one-body agent.
 
 ## 2. View filtering
 
-Communication delivers entity views for the unit `actor_id`s on
-the connection that `caste.id` selected. The worker demuxes by
-`actor_id`. Every connection receives the system frame. Entity
-views are one per live unit. A ready connection stays open to
-births.
+`caste.id` selects the connection. That connection publishes one
+view. The snapshot tail is `admitted[0]` when the roster is not
+empty, otherwise the HELLO account. Communication keeps
+affordances for every admitted unit. A non-earliest update is
+recorded in the worker's per-actor table only. The earliest actor
+updates the flat list and the table. The legal-action observer
+and the one cargo pack stay on `admitted[0]`. Units have no ECS
+inventory pack. A ready connection stays open to births.
 
 ## 3. Roster mapping
 
@@ -50,22 +53,34 @@ The load line is `load <key> <script>`, `load <key> <script>
 `drop <key> <caste_type>-<ordinal>` deletes it. Type 2 does not
 `ENTER`. A type 3 frame is refused. There is one worker binary.
 After HELLO the worker sends type 15 (`caste_id`, reserved 0).
-Birth and death are type 16. `caste.id` is not inside `LGN1`.
+Birth and death are type 16. Type 15 is 8 bytes. Type 16 is 24
+bytes. `caste.id` is not inside `LGN1`. A bare load with two or
+more unplaced rows of that script is status 4 `ambiguous`. The
+worker opens `scripts/<script>.lisp`, and that file loads the
+sibling fasl. Both files are required.
 
 ## 5. Return path
 
-RESULT and REJECT for a body carry the unit `actor_id`. The
-worker matches the inbound result to the outstanding request of
-that `actor_id` (resume-token plus `actor_id`). A result for an
-`actor_id` the worker does not own is ignored.
+RESULT and REJECT echo the resume-token. The worker matches that
+token. The echo record does not store `actor_id`. Harvest puts
+the body id in the token. A token has to be unique per body.
 
 ## 6. Capability-request identity
 
-`:agent-id` is the authenticated agent account. It is not the
-body.
+On a caste socket the payload is a CAP1 header (magic, reserved
+0, `actor_id`, 16 bytes) and then the s-expression.
+Communication rejects any other shape on that socket. The header
+actor must be admitted and non-zero. The annex given to the
+simulation is the s-expression alone. The simulation applies the
+action as the header actor.
 
-`:actor-id` is the body this request is for, when the request is
-about a body. The system frame omits it. Do not overload
-`:agent-id` to mean the body. `proto_comp_identity.family_id`
-stays 0. `caste_id` on that record is `caste.id`. Script login
-does not `ENTER`.
+The harvest s-expression stores that body id in `:agent-id`. It
+has no `:actor-id` field. Communication does not parse the
+s-expression. `proto_comp_identity.family_id` stays 0.
+`caste_id` on that record is `caste.id`. Script login does not
+`ENTER`.
+
+One session has one capability annex. The simulation applies one
+action from that session per tick. The script sends one
+capability per published generation and round-robins the ready
+bodies.

@@ -12,11 +12,11 @@ The unit `actor_id` is `PROTO_UNIT_ACTOR_BASE` (`1<<33`) plus the object id. It 
 
 ## Scaling
 
-Any number of UNIX hosts may run agents. The public face is one TCP connection per loaded script. `caste_id` selects that connection, and the admitted unit `actor_id` selects the body on it. Family UDS is withdrawn.
+Any number of UNIX hosts may run agents. The public face is one TCP connection per loaded script. `caste.id` selects that connection. The connection publishes one view. A caste capability's CAP1 header selects the body. Family UDS is withdrawn.
 
 ## UDS
 
-Withdrawn. Do not add a UDS desire path or a message service.
+Withdrawn. Do not add a UDS desire path or a message service. The paragraphs under this heading are the withdrawn sketch. They are not the worker.
 
 Only workers of the same family use UDS. An agentworker hosting a multi-agent family belongs to that family. Singletons do not use UDS. Different families (folk, nations, teams) interact only through the simulation.
 
@@ -34,9 +34,7 @@ Withdrawn. Player commands stay on the player socket. There is no desire push an
 
 ## Open
 
-- UDS naming/discovery choice.
-- Ordering and loss semantics on UDS and on the message ring.
-- Exact extra log fields (if any) beyond `agent_log` + `simulation_log` for the culture and genome clocks.
+- Culture and genome clocks are not this cut. Extra log fields for them are not in `agent_log`.
 
 ## Done
 

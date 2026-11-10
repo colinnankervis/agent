@@ -1,41 +1,40 @@
 # Regression floor: generation check and request-full stub
 
-Companion to `regression-floor.md`. This file is the implementation brief for the third of the three agent-side steps. Do this after the request record and narrating lines are green.
+Companion to `regression-floor.md`. The steps below are already in `harvest.lisp`. The goal states the running rule.
 
 ## Goal
 
-Stamp the existing generation on every request, ignore a RESULT whose generation is older than the one the request was issued against, and implement the full-vs-delta policy as a stub. No new wire types. The harvest loop must stay green.
+The running script stamps the generation on the request. It does not drop a RESULT because that generation is older than `*outstanding*`. Outstanding is not a generation gate and is not a send gate. Map copy returning 1 skips the think. `apply-view` skips the think when the generation is older than `*last-applied*`. A generation greater than or equal to `*last-applied*` is kept. Equality has to be kept: treating equality as stale skips every think after the first. No new wire types.
 
 ## Versioning (minimal)
 
-- Treat the `generation` returned by `agent_map_copy` / `*seen*` as the stand-in for world-version.
-- Keep a simple per-agent counter (e.g. `*agent-version*`) that you bump when you observe your own inventory or position change.
-- Stamp both on the request record from the previous step.
+- `*seen*` is the generation from map copy. `apply-view` compares it with `*last-applied*`.
+- The request stamps `:world-version` and `:agent-version` from the slot view. There is no Lisp counter that bumps `*agent-version*`.
+- Harvest stores the body id in `:agent-id` of that same request.
 
 ```lisp
 (defvar *last-applied* nil)
 (defvar *agent-version* 0)
 ```
 
-When a RESULT arrives (or when you re-scan and the target is gone):
+When a RESULT arrives, match it by resume-token. Do not compare its generation with `*outstanding*`.
 
-- If the RESULT’s generation is older than the generation stored in `*outstanding*`, treat it as stale and ignore it.
-- Otherwise apply it and advance or rebind as before.
-
-## Full-vs-delta rule (policy only)
-
-The current protocol sends only full snapshots. Implement the policy anyway:
+The running `apply-view` is:
 
 ```lisp
 (defun apply-view (gen)
-  (if (or (null *last-applied*) (= gen *last-applied*))
+  (if (or (null *last-applied*) (>= gen *last-applied*))
       (progn (setf *last-applied* gen) t)
       (progn
         (%agent-log 1 "request-full")
         nil)))
 ```
 
-Call `apply-view` after a successful map copy. If it returns nil, log “request-full” and skip the rest of the think. For the puppet this almost never fires; the rule is what matters.
+## Full-vs-delta rule (policy only)
+
+The current protocol sends only full snapshots. Implement the policy anyway:
+
+Call `apply-view` after a map copy that returned 0. If it returns nil, the think stops. The log line is `request-full`.
 
 Do not invent a delta parser. Do not change the C view path.
 
@@ -43,7 +42,7 @@ Do not invent a delta parser. Do not change the C view path.
 
 - Single-agent test still completes the gather loop and still recovers from a disappearing deer or hall.
 - Two-clone test: two runs (or two agents) with the same seed and command log produce matching simulation event logs and matching `agent_log` rows (ordered by `sim_tick`, `generation`, `id`).
-- A deliberately stale generation is ignored (or the request-full path is exercised in a unit-style check).
+- A generation older than `*last-applied*` logs `request-full` and skips the think. A RESULT is not dropped because its generation is older than `*outstanding*`.
 
 If the unit stops depositing, revert this change before continuing.
 
