@@ -6,7 +6,7 @@ Companion to protocol docs/architecture/map6.md.
 
 The agent’s perception of the ruleset is called the readout. The singleton agent C-layer keeps one sparse local map (the readout) and one merge routine. A lone agent is the degenerate case of one publisher (its own 9×9). The same path accepts additional publishers later (family actors or teammate views from the message-host).
 
-The readout is a non-authoritative cache. The server-side belief map under `/home/gamed/<gamename>/agents/<agentname>/<mapname>.str` (or families/) is the source of truth and is loaded on login when present.
+The readout is a non-authoritative cache. The server-side belief map under `/home/gamed/<gamename>/agents/<agentname>/<mapname>.str` (or `families/`) is the source of truth and is loaded on login when present. The `families/` path and the family fields in STR, MAP, and OBJ stay until the MAP6 pass removes them.
 
 ## Merge
 

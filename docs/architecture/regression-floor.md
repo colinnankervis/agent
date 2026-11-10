@@ -4,14 +4,13 @@ The current `lisp/scripts/harvest.lisp` is the behavioral regression floor:
 it completes move → harvest → deposit, survives a deer or hall disappearing,
 responds to newly added entities, and is deterministic on the same map.
 
-This file is the overview. The three implementation briefs are:
+This file is the overview. The three briefs record how the floor was built:
 
 - `regression-floor-sketch.md` — sketch record and cursor dispatch
 - `regression-floor-request.md` — request record and narrating lines
 - `regression-floor-generation.md` — generation check and request-full stub
 
-Do them in that order. The harvest loop must stay green after each step.
-No new wire types. No BDI. No nets.
+`lisp/scripts/harvest.lisp` is the running script. Where a brief disagrees with that file, the file wins. The body is the fasl between the `SCRIPT-BODY` markers. No new wire types. No BDI. No nets.
 
 The `agent_log` columns (`sketch_id`, `cursor`, `revision`, `resume_token`,
 `reject_reason`, `affordance_id`, `request_seq`) are now present.
