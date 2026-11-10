@@ -1,11 +1,27 @@
 /* ruleset5 policy for the agent worker.
    Geometry, walkability, designations, and the one-step search live
-   here. The framework does not name them. Helpers are static. The
-   only global is agent_ruleset5_export. */
+   here. The framework does not name them. Helpers are static.
+   agent_ruleset5_export and the note hooks are the globals. */
 #include "ruleset5.h"
 #include "rulesets/ruleset5.h"
 
 #include <string.h>
+
+static void (*afford_begin_fn)(void);
+static void (*afford_note_fn)(uint64_t actor_id, const struct agent_afford *act);
+static void (*cargo_note_fn)(uint64_t account);
+
+void agent_ruleset5_on_afford_begin(void (*fn)(void)) {
+    afford_begin_fn = fn;
+}
+
+void agent_ruleset5_on_afford(void (*fn)(uint64_t actor_id, const struct agent_afford *act)) {
+    afford_note_fn = fn;
+}
+
+void agent_ruleset5_on_cargo(void (*fn)(uint64_t account)) {
+    cargo_note_fn = fn;
+}
 
 #define GRID 10
 
@@ -104,6 +120,9 @@ static int ruleset5_read_tail(struct agent_cursor *in, struct agent_observed *vi
     if (affords.reserved != 0 || affords.actor_count > PROTO_MAP5_AFFORD_ACTORS) {
         return -1;
     }
+    if (afford_begin_fn != NULL) {
+        afford_begin_fn();
+    }
     for (i = 0; i < affords.actor_count; i++) {
         struct proto_view_afford_actor actor;
         uint32_t a;
@@ -132,19 +151,27 @@ static int ruleset5_read_tail(struct agent_cursor *in, struct agent_observed *vi
                 take(in, targets, (size_t)act.target_count * sizeof targets[0]) != 0) {
                 return 1;
             }
-            if (!mine) {
-                continue;
+            {
+                struct agent_afford noted;
+                memset(&noted, 0, sizeof noted);
+                noted.action_id = act.action_id;
+                noted.target_count = act.target_count;
+                if (act.target_count != 0) {
+                    memcpy(noted.targets, targets,
+                           (size_t)act.target_count * sizeof targets[0]);
+                }
+                if (afford_note_fn != NULL) {
+                    afford_note_fn(actor.actor_id, &noted);
+                }
+                if (!mine) {
+                    continue;
+                }
+                if (view->afford_count >= PROTO_MAP5_AFFORD_ACTIONS) {
+                    return -1;
+                }
+                view->affords[view->afford_count] = noted;
+                view->afford_count++;
             }
-            if (view->afford_count >= PROTO_MAP5_AFFORD_ACTIONS) {
-                return -1;
-            }
-            view->affords[view->afford_count].action_id = act.action_id;
-            view->affords[view->afford_count].target_count = act.target_count;
-            if (act.target_count != 0) {
-                memcpy(view->affords[view->afford_count].targets, targets,
-                       (size_t)act.target_count * sizeof targets[0]);
-            }
-            view->afford_count++;
         }
     }
     memset(&cargo, 0, sizeof cargo);
@@ -153,6 +180,9 @@ static int ruleset5_read_tail(struct agent_cursor *in, struct agent_observed *vi
     }
     if (cargo.account_id == 0 || cargo.account_id != account) {
         return -1;
+    }
+    if (cargo_note_fn != NULL) {
+        cargo_note_fn(cargo.account_id);
     }
     if (cargo.cap != PROTO_MAP5_CARGO_CAP || cargo.count > PROTO_MAP5_CARGO_CAP) {
         return -1;

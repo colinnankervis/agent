@@ -394,8 +394,8 @@ static int run_delta(int fd, uint64_t account) {
             continue;
         }
         if (frame.type == PROTO_VIEW_CAPABILITY && frame.nbytes >= 1 &&
-            frame.nbytes <= PROTO_CAPABILITY_MAX) {
-            uint8_t body[PROTO_CAPABILITY_MAX];
+            frame.nbytes <= PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX) {
+            uint8_t body[PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX];
             if (read_full(fd, body, frame.nbytes) != 0) {
                 return -1;
             }
@@ -672,8 +672,21 @@ static int handle_capability(int fd, const uint8_t *text, uint32_t n, uint64_t a
     char token[65];
     uint64_t target = 0;
     struct proto_action note;
+    struct proto_capability_actor_header header;
     int nx;
     int ny;
+    if (n < (uint32_t)sizeof header) {
+        fprintf(stderr, "fixture: bad capability\n");
+        return -1;
+    }
+    memset(&header, 0, sizeof header);
+    memcpy(&header, text, sizeof header);
+    if (header.magic != PROTO_CAPABILITY_ACTOR_MAGIC || header.reserved != 0) {
+        fprintf(stderr, "fixture: bad capability\n");
+        return -1;
+    }
+    text += sizeof header;
+    n -= (uint32_t)sizeof header;
     if (cap_fields(text, n, afford, sizeof afford, &target, token, sizeof token) != 0) {
         fprintf(stderr, "fixture: bad capability\n");
         return -1;
@@ -906,12 +919,12 @@ static int run_two(int lfd) {
                 continue;
             }
             if (frame.type != PROTO_VIEW_CAPABILITY || frame.nbytes == 0 ||
-                frame.nbytes > PROTO_CAPABILITY_MAX) {
+                frame.nbytes > PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX) {
                 fprintf(stderr, "fixture: unexpected type %u\n", frame.type);
                 return 1;
             }
             {
-                uint8_t body[PROTO_CAPABILITY_MAX];
+                uint8_t body[PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX];
                 if (read_full(peers[i].fd, body, frame.nbytes) != 0) {
                     return 1;
                 }
@@ -1036,12 +1049,12 @@ int main(int argc, char **argv) {
             continue;
         }
         if (frame.type != PROTO_VIEW_CAPABILITY || frame.nbytes == 0 ||
-            frame.nbytes > PROTO_CAPABILITY_MAX) {
+            frame.nbytes > PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX) {
             fprintf(stderr, "fixture: unexpected type %u\n", frame.type);
             return 1;
         }
         {
-            uint8_t body[PROTO_CAPABILITY_MAX];
+            uint8_t body[PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX];
             if (read_full(fd, body, frame.nbytes) != 0) {
                 return 1;
             }

@@ -45,9 +45,11 @@ int agent_command_deposit_token(uint64_t object_id, const char *token);
 
 /* 0 queued. move-to also returns 1 already in range and 2 no route.
    harvest and deposit return 4 when not afforded. 3 the ring is full.
-   On success the only socket write is PROTO_VIEW_CAPABILITY. */
-int agent_command_capability(const char *text, const char *affordance,
-                             uint64_t target, const char *token);
+   On success the only socket write is PROTO_VIEW_CAPABILITY.
+   actor_id is the body the header names. */
+int agent_command_capability_actor(uint64_t actor_id, const char *text,
+                                   const char *affordance, uint64_t target,
+                                   const char *token);
 
 /* 1 copied an echoed RESULT or REJECT. 0 if none is waiting.
    kind 1 is RESULT and code is result_code.
@@ -85,15 +87,25 @@ int agent_map_copy_slot(int slot, uint8_t *dst, int dst_len,
                         uint32_t *generation);
 int agent_view_objects_slot(int slot, struct agent_object *dst, int cap,
                             int32_t *count, uint32_t *generation);
-int agent_self_slot(int slot, int32_t *x, int32_t *y, uint64_t *actor_id,
-                    int32_t *carrying, uint32_t *generation);
 int agent_view_cargo_slot(int slot, uint64_t *object_ids, int cap,
                           int32_t *count, uint32_t *generation);
+/* 0 wrote *count. 1 the slot or the pointer is unusable. */
+int agent_roster_count_slot(int slot, int32_t *count);
+/* 0 wrote the admission-order entry at index. 1 the index is past the end
+   or a pointer is missing. */
+int agent_roster_at_slot(int slot, int32_t index, uint64_t *actor_id,
+                         uint64_t *object_id);
+/* 0 filled x, y, carrying, generation for actor_id. carrying is the
+   published pack count when actor_id is the cargo account, otherwise 0.
+   1 no view, or that actor is not an object. */
+int agent_self_actor_slot(int slot, uint64_t actor_id, int32_t *x, int32_t *y,
+                          int32_t *carrying, uint32_t *generation);
 int agent_command_move_to_token_slot(int slot, uint64_t object_id, const char *token);
 int agent_command_harvest_token_slot(int slot, uint64_t object_id, const char *token);
 int agent_command_deposit_token_slot(int slot, uint64_t object_id, const char *token);
-int agent_command_capability_slot(int slot, const char *text, const char *affordance,
-                                  uint64_t target, const char *token);
+int agent_command_capability_actor_slot(int slot, uint64_t actor_id, const char *text,
+                                        const char *affordance, uint64_t target,
+                                        const char *token);
 int agent_echo_take_slot(int slot, char *dst, int dst_len, int *token_len,
                          int *kind, int *code,
                          uint64_t *world_version, uint64_t *agent_version);

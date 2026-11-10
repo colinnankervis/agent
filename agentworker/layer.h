@@ -71,6 +71,13 @@ int agent_roster_earliest(int slot, uint64_t *actor_id);
 /* 1 when an admitted actor is in the view. Writes that actor and its cell. */
 int agent_roster_self(const struct agent_observed *view, int32_t *x, int32_t *y,
                       uint64_t *actor_id);
+/* 1 when actor's published afford row lists action on target. */
+int agent_afford_has(uint64_t actor, uint16_t action, uint64_t target);
+/* 1 when actor is the cargo account stored from the last accepted tail. */
+int agent_cargo_is(uint64_t actor_id);
+/* The socket thread calls this after read_tail returns 0. Publish commits
+   that stage with the view, or discards it when the generation is older. */
+void agent_afford_stage_ready(void);
 
 /* 0 stored or an older generation was ignored. -1 the view is unusable. */
 int agent_view_publish(const struct agent_observed *view);

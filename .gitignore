@@ -1,3 +1,5 @@
 /build/
 # Local toolchain (SBCL runtime). Rebuilt by scripts/.
 .local/
+# SBCL fasl. make harvest-fasl rebuilds it for this SBCL.
+*.fasl
