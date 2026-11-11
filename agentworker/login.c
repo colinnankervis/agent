@@ -103,7 +103,8 @@ struct conn_gate {
     int io_hold_on;
     const struct agent_ruleset *io_active_rules;
     uint32_t io_act_count;
-    uint8_t io_delta_buf[sizeof(struct proto_view_delta) + PROTO_DELTA_MAX];
+    uint8_t io_delta_buf[sizeof(struct proto_view_delta) + sizeof(struct proto_view6_window) +
+                         PROTO_DELTA_MAX];
     size_t io_delta_fill;
     size_t io_delta_need;
     uint32_t io_bundle_remain;
@@ -785,6 +786,43 @@ static int finish_snapshot(void) {
     return 0;
 }
 
+/* Window, then 81 MAP6 cells. Stored cells are the 16-byte records. */
+static int fill_view6_cells(struct agent_observed *view, const uint8_t *p, const uint8_t *end,
+                            const uint8_t **out) {
+    struct proto_view6_window win;
+    struct proto_map6_cell raw[PROTO_VIEW6_CELLS];
+    uint32_t i;
+
+    if (view->cell_count != PROTO_VIEW6_CELLS) {
+        return -1;
+    }
+    if ((size_t)(end - p) < sizeof win + sizeof raw) {
+        return -1;
+    }
+    memcpy(&win, p, sizeof win);
+    p += sizeof win;
+    if (win.reserved0 != 0 || win.reserved1 != 0) {
+        return -1;
+    }
+    memcpy(raw, p, sizeof raw);
+    p += sizeof raw;
+    for (i = 0; i < PROTO_VIEW6_CELLS; i++) {
+        memset(&view->cells[i], 0, sizeof view->cells[i]);
+        view->cells[i].x = raw[i].x;
+        view->cells[i].y = raw[i].y;
+        view->cells[i].material_id = raw[i].terrain_id;
+        view->cells[i].flags = raw[i].flags;
+        view->cell_watermark[i] = raw[i].watermark;
+    }
+    view->have_window = 1;
+    view->origin_x = win.origin_x;
+    view->origin_y = win.origin_y;
+    view->publisher = win.publisher;
+    view->world_gen = win.world_gen;
+    *out = p;
+    return 0;
+}
+
 /* A bundle entry is one snapshot or one delta. The bytes are already
    in the buffer. 0 stored the back. -2 the actor is not on this
    socket. -1 the entry does not apply. */
@@ -817,13 +855,19 @@ static int store_bundle_snapshot(const uint8_t *p, uint32_t n) {
     rx_view.agent_version = snap.agent_version;
     rx_view.cell_count = snap.cell_count;
     rx_view.object_count = snap.object_count;
-    id_bytes = (size_t)snap.cell_count * sizeof(struct proto_map_cell);
-    if ((size_t)(end - p) < id_bytes) {
-        return -1;
-    }
-    if (id_bytes != 0) {
-        memcpy(rx_view.cells, p, id_bytes);
-        p += id_bytes;
+    if (snap.ruleset_id == 6u) {
+        if (fill_view6_cells(&rx_view, p, end, &p) != 0) {
+            return -1;
+        }
+    } else {
+        id_bytes = (size_t)snap.cell_count * sizeof(struct proto_map_cell);
+        if ((size_t)(end - p) < id_bytes) {
+            return -1;
+        }
+        if (id_bytes != 0) {
+            memcpy(rx_view.cells, p, id_bytes);
+            p += id_bytes;
+        }
     }
     id_bytes = (size_t)snap.object_count * sizeof(struct proto_map_object);
     if ((size_t)(end - p) < id_bytes) {
@@ -834,7 +878,7 @@ static int store_bundle_snapshot(const uint8_t *p, uint32_t n) {
         p += id_bytes;
     }
     rules = agent_ruleset_for(snap.ruleset_id);
-    if (snap.ruleset_id == 5u) {
+    if (snap.ruleset_id == 5u || snap.ruleset_id == 6u) {
         if (!rules) {
             return -1;
         }
@@ -893,7 +937,12 @@ static int store_bundle_delta(const uint8_t *p, uint32_t n) {
     }
     memcpy(&hdr, p, sizeof hdr);
     op_bytes = n - (uint32_t)sizeof hdr;
-    if (op_bytes > PROTO_DELTA_MAX) {
+    if (hdr.ruleset_id == 6u) {
+        if (op_bytes < sizeof(struct proto_view6_window) ||
+            op_bytes - (uint32_t)sizeof(struct proto_view6_window) > PROTO_DELTA_MAX) {
+            return -1;
+        }
+    } else if (op_bytes > PROTO_DELTA_MAX) {
         return -1;
     }
     return agent_view_bundle_delta(bundle_actor, &hdr, p + sizeof hdr, op_bytes);
@@ -995,7 +1044,7 @@ static int drive(void) {
             }
             if (frame.type == PROTO_VIEW_DELTA) {
                 if (frame.nbytes < sizeof(struct proto_view_delta) ||
-                    frame.nbytes > sizeof(struct proto_view_delta) + PROTO_DELTA_MAX) {
+                    frame.nbytes > sizeof delta_buf) {
                     return -1;
                 }
                 delta_need = frame.nbytes;
@@ -1127,12 +1176,32 @@ static int drive(void) {
             continue;
         }
         if (rx_state == ST_CELLS) {
-            size_t n = (size_t)rx_snap.cell_count * sizeof(struct proto_map_cell);
-            if (!have_bytes(n)) {
-                return 0;
-            }
-            if (n != 0 && !pull(rx_view.cells, n)) {
-                return 0;
+            if (rx_snap.ruleset_id == 6u) {
+                uint8_t raw[sizeof(struct proto_view6_window) +
+                            PROTO_VIEW6_CELLS * sizeof(struct proto_map6_cell)];
+                const uint8_t *next = NULL;
+                size_t n = sizeof raw;
+
+                if (rx_snap.cell_count != PROTO_VIEW6_CELLS) {
+                    return -1;
+                }
+                if (!have_bytes(n)) {
+                    return 0;
+                }
+                if (!pull(raw, n)) {
+                    return 0;
+                }
+                if (fill_view6_cells(&rx_view, raw, raw + n, &next) != 0 || next != raw + n) {
+                    return -1;
+                }
+            } else {
+                size_t n = (size_t)rx_snap.cell_count * sizeof(struct proto_map_cell);
+                if (!have_bytes(n)) {
+                    return 0;
+                }
+                if (n != 0 && !pull(rx_view.cells, n)) {
+                    return 0;
+                }
             }
             rx_state = ST_OBJECTS;
             continue;
