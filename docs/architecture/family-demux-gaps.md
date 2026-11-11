@@ -22,8 +22,10 @@ empty, otherwise the HELLO account. Communication keeps
 affordances for every admitted unit. A non-earliest update is
 recorded in the worker's per-actor table only. The earliest actor
 updates the flat list and the table. The legal-action observer
-and the one cargo pack stay on `admitted[0]`. Units have no ECS
-inventory pack. A ready connection stays open to births.
+and the one cargo pack stay on `admitted[0]`. That frame is the
+earliest body's pack. Other admitted packs stay on the worker's
+per-actor rows. Carrying for a body is that row's count. A ready
+connection stays open to births.
 
 ## 3. Roster mapping
 

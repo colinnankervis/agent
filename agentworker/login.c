@@ -41,7 +41,10 @@ enum {
     ST_AFRAME,
     ST_AIDS,
     ST_DELTA,
-    ST_ROSTER
+    ST_ROSTER,
+    ST_BUNDLE,
+    ST_BENTRY,
+    ST_BPAY
 };
 
 #define SENT_CAP 32u
@@ -103,6 +106,11 @@ struct conn_gate {
     uint8_t io_delta_buf[sizeof(struct proto_view_delta) + PROTO_DELTA_MAX];
     size_t io_delta_fill;
     size_t io_delta_need;
+    uint32_t io_bundle_remain;
+    uint32_t io_bundle_left;
+    uint32_t io_bundle_need;
+    uint64_t io_bundle_actor;
+    uint16_t io_bundle_kind;
     pthread_mutex_t echo_mu;
     struct sent_token sent_tok[SENT_CAP];
     uint32_t sent_i;
@@ -149,6 +157,11 @@ static struct conn_gate *io_gate(void) {
 #define delta_buf (io_gate()->io_delta_buf)
 #define delta_fill (io_gate()->io_delta_fill)
 #define delta_need (io_gate()->io_delta_need)
+#define bundle_remain (io_gate()->io_bundle_remain)
+#define bundle_left (io_gate()->io_bundle_left)
+#define bundle_need (io_gate()->io_bundle_need)
+#define bundle_actor (io_gate()->io_bundle_actor)
+#define bundle_kind (io_gate()->io_bundle_kind)
 
 static void publish_fd(void) {
     __atomic_store_n(&io_gate()->fd_pub, sock, __ATOMIC_RELEASE);
@@ -378,6 +391,29 @@ int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code
 }
 
 static int send_command(const struct agent_outbound *item) {
+    if (item->commands) {
+        const uint8_t *bytes = NULL;
+        const struct proto_action *acts = NULL;
+        uint32_t nbytes = 0;
+        uint32_t nact = 0;
+        uint32_t i;
+        struct proto_frame frame;
+        if (!agent_command_bundle(&bytes, &nbytes, &acts, &nact) || bytes == NULL) {
+            return -1;
+        }
+        for (i = 0; i < nact; i++) {
+            remember_sent(&acts[i]);
+        }
+        memset(&frame, 0, sizeof frame);
+        frame.magic = PROTO_VIEW_MAGIC;
+        frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+        frame.type = (uint16_t)PROTO_VIEW_COMMANDS;
+        frame.nbytes = nbytes;
+        if (send_all(&frame, sizeof frame) != 0) {
+            return -1;
+        }
+        return nbytes == 0 ? 0 : send_all(bytes, nbytes);
+    }
     if (item->capability) {
         struct proto_frame frame;
         struct proto_capability_actor_header header;
@@ -749,6 +785,166 @@ static int finish_snapshot(void) {
     return 0;
 }
 
+/* A bundle entry is one snapshot or one delta. The bytes are already
+   in the buffer. 0 stored the back. -2 the actor is not on this
+   socket. -1 the entry does not apply. */
+static int store_bundle_snapshot(const uint8_t *p, uint32_t n) {
+    const uint8_t *end = p + n;
+    struct proto_view_snapshot snap;
+    struct proto_view_actions acts;
+    struct agent_cursor cursor;
+    const struct agent_ruleset *rules;
+    size_t id_bytes;
+    size_t pad;
+    uint32_t i;
+    int rc;
+
+    memset(&rx_view, 0, sizeof rx_view);
+    if ((size_t)(end - p) < sizeof snap) {
+        return -1;
+    }
+    memcpy(&snap, p, sizeof snap);
+    p += sizeof snap;
+    if (snap.reserved != 0 || (snap.flags & PROTO_VIEW_MORE) != 0 ||
+        snap.cell_count > PROTO_VIEW_MAX_CELLS || snap.object_count > PROTO_VIEW_MAX_OBJECTS) {
+        return -1;
+    }
+    rx_view.generation = snap.generation;
+    rx_view.ruleset_id = snap.ruleset_id;
+    rx_view.flags = snap.flags;
+    rx_view.sim_tick = snap.sim_tick;
+    rx_view.world_version = snap.world_version;
+    rx_view.agent_version = snap.agent_version;
+    rx_view.cell_count = snap.cell_count;
+    rx_view.object_count = snap.object_count;
+    id_bytes = (size_t)snap.cell_count * sizeof(struct proto_map_cell);
+    if ((size_t)(end - p) < id_bytes) {
+        return -1;
+    }
+    if (id_bytes != 0) {
+        memcpy(rx_view.cells, p, id_bytes);
+        p += id_bytes;
+    }
+    id_bytes = (size_t)snap.object_count * sizeof(struct proto_map_object);
+    if ((size_t)(end - p) < id_bytes) {
+        return -1;
+    }
+    if (id_bytes != 0) {
+        memcpy(rx_view.objects, p, id_bytes);
+        p += id_bytes;
+    }
+    rules = agent_ruleset_for(snap.ruleset_id);
+    if (snap.ruleset_id == 5u) {
+        if (!rules) {
+            return -1;
+        }
+        cursor.p = p;
+        cursor.end = end;
+        rc = rules->read_tail(&cursor, &rx_view, bundle_actor);
+        if (rc != 0 || cursor.p < p || cursor.p > end) {
+            return -1;
+        }
+        p = cursor.p;
+    } else if (snap.ruleset_id != 0 && !rules) {
+        return -1;
+    }
+    if ((size_t)(end - p) < sizeof acts) {
+        return -1;
+    }
+    memcpy(&acts, p, sizeof acts);
+    p += sizeof acts;
+    if (acts.reserved != 0 || acts.count > PROTO_VIEW_MAX_ACTIONS) {
+        return -1;
+    }
+    id_bytes = (size_t)acts.count * sizeof(uint16_t);
+    pad = (4u - (id_bytes % 4u)) % 4u;
+    if ((size_t)(end - p) < id_bytes + pad) {
+        return -1;
+    }
+    for (i = 0; i < acts.count; i++) {
+        uint16_t id;
+        memcpy(&id, p, sizeof id);
+        p += sizeof id;
+        rx_view.actions[i] = id;
+    }
+    p += pad;
+    if (p != end) {
+        return -1;
+    }
+    rx_view.action_count = acts.count;
+    if (rules && !rules->fits(&rx_view)) {
+        return -1;
+    }
+    if (rules && active_rules && active_rules->id != rules->id) {
+        return -1;
+    }
+    if (rules) {
+        active_rules = rules;
+    }
+    return agent_view_bundle_snapshot(bundle_actor, &rx_view);
+}
+
+static int store_bundle_delta(const uint8_t *p, uint32_t n) {
+    struct proto_view_delta hdr;
+    uint32_t op_bytes;
+
+    if (n < sizeof hdr) {
+        return -1;
+    }
+    memcpy(&hdr, p, sizeof hdr);
+    op_bytes = n - (uint32_t)sizeof hdr;
+    if (op_bytes > PROTO_DELTA_MAX) {
+        return -1;
+    }
+    return agent_view_bundle_delta(bundle_actor, &hdr, p + sizeof hdr, op_bytes);
+}
+
+static int store_bundle_payload(const uint8_t *p, uint32_t n) {
+    if (bundle_kind == (uint16_t)PROTO_VIEW_SNAPSHOT) {
+        return store_bundle_snapshot(p, n);
+    }
+    if (bundle_kind == (uint16_t)PROTO_VIEW_DELTA) {
+        return store_bundle_delta(p, n);
+    }
+    return -1;
+}
+
+/* The entry did not apply. Drop the backs, skip the rest of this
+   frame, and ask for a snapshot. The socket stays up. */
+static int bundle_refuse(void) {
+    agent_view_bundle_abort();
+    skip_left = bundle_remain;
+    bundle_remain = 0;
+    bundle_left = 0;
+    rx_state = ST_SKIP;
+    if (request_full() != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int bundle_entry_done(void) {
+    if (bundle_left == 0) {
+        return -1;
+    }
+    bundle_left--;
+    if (bundle_left > 0) {
+        rx_state = ST_BENTRY;
+        return 0;
+    }
+    if (bundle_remain != 0) {
+        agent_view_bundle_abort();
+        return -1;
+    }
+    rx_state = ST_FRAME;
+    if (agent_view_bundle_commit() != 0) {
+        if (request_full() != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int drive(void) {
     for (;;) {
         if (rx_state == ST_FRAME) {
@@ -783,6 +979,18 @@ static int drive(void) {
                     return -1;
                 }
                 rx_state = ST_SNAP;
+                continue;
+            }
+            if (frame.type == PROTO_VIEW_BUNDLE) {
+                if (frame.nbytes < sizeof(struct proto_view_bundle)) {
+                    return -1;
+                }
+                bundle_remain = frame.nbytes;
+                bundle_left = 0;
+                bundle_need = 0;
+                bundle_actor = 0;
+                bundle_kind = 0;
+                rx_state = ST_BUNDLE;
                 continue;
             }
             if (frame.type == PROTO_VIEW_DELTA) {
@@ -875,7 +1083,8 @@ static int drive(void) {
                 rej.reason == PROTO_VIEW_REJECT_STALE ||
                 rej.reason == PROTO_VIEW_REJECT_EXPIRED ||
                 rej.reason == PROTO_VIEW_REJECT_BAD_SCHEMA ||
-                rej.reason == PROTO_VIEW_REJECT_UNKNOWN) {
+                rej.reason == PROTO_VIEW_REJECT_UNKNOWN ||
+                rej.reason == PROTO_VIEW_REJECT_BUSY) {
                 if (rej.reason == PROTO_VIEW_REJECT_NOT_ALLOWED) {
                     worker_note("view: reject not allowed\n");
                 }
@@ -1043,6 +1252,90 @@ static int drive(void) {
             rx_state = ST_FRAME;
             continue;
         }
+        if (rx_state == ST_BUNDLE) {
+            struct proto_view_bundle bundle;
+            if (!pull(&bundle, sizeof bundle)) {
+                return 0;
+            }
+            if (bundle_remain < sizeof bundle || bundle.reserved != 0 ||
+                bundle.count > PROTO_ACTOR_CAP) {
+                return -1;
+            }
+            bundle_remain -= (uint32_t)sizeof bundle;
+            if (agent_view_bundle_begin(bundle.generation, bundle.count) != 0) {
+                return -1;
+            }
+            if (bundle.count == 0) {
+                if (bundle_remain != 0) {
+                    agent_view_bundle_abort();
+                    return -1;
+                }
+                rx_state = ST_FRAME;
+                if (agent_view_bundle_commit() != 0 && request_full() != 0) {
+                    return -1;
+                }
+                continue;
+            }
+            bundle_left = bundle.count;
+            rx_state = ST_BENTRY;
+            continue;
+        }
+        if (rx_state == ST_BENTRY) {
+            struct proto_view_bundle_entry ent;
+            if (bundle_remain < sizeof ent) {
+                agent_view_bundle_abort();
+                return -1;
+            }
+            if (!pull(&ent, sizeof ent)) {
+                return 0;
+            }
+            bundle_remain -= (uint32_t)sizeof ent;
+            if (ent.reserved != 0 || ent.actor_id == 0 ||
+                (ent.kind != (uint16_t)PROTO_VIEW_SNAPSHOT &&
+                 ent.kind != (uint16_t)PROTO_VIEW_DELTA) ||
+                ent.nbytes > bundle_remain) {
+                agent_view_bundle_abort();
+                return -1;
+            }
+            bundle_actor = ent.actor_id;
+            bundle_kind = ent.kind;
+            bundle_need = ent.nbytes;
+            rx_state = ST_BPAY;
+            continue;
+        }
+        if (rx_state == ST_BPAY) {
+            int rc;
+            if (bundle_need > RX_CAP) {
+                if (bundle_refuse() != 0) {
+                    return -1;
+                }
+                continue;
+            }
+            if (!have_bytes(bundle_need)) {
+                return 0;
+            }
+            rc = store_bundle_payload(rx_buf + rx_off, bundle_need);
+            rx_off += bundle_need;
+            bundle_remain -= bundle_need;
+            if (rc != 0) {
+                agent_view_bundle_abort();
+                if (rc == -2) {
+                    return -1;
+                }
+                skip_left = bundle_remain;
+                bundle_remain = 0;
+                bundle_left = 0;
+                rx_state = ST_SKIP;
+                if (request_full() != 0) {
+                    return -1;
+                }
+                continue;
+            }
+            if (bundle_entry_done() != 0) {
+                return -1;
+            }
+            continue;
+        }
         return -1;
     }
 }
@@ -1086,6 +1379,11 @@ static void reset_io(void) {
     act_count = 0;
     delta_fill = 0;
     delta_need = 0;
+    bundle_remain = 0;
+    bundle_left = 0;
+    bundle_need = 0;
+    bundle_actor = 0;
+    bundle_kind = 0;
     memset(&rx_frame, 0, sizeof rx_frame);
     memset(&rx_snap, 0, sizeof rx_snap);
 }
