@@ -27,7 +27,7 @@ unload testagent1 harvest-1
 
 The host takes the lowest empty slot. It does not take a worker name on `load`. `<script>` is `scripts/<script>.lisp`, and that file loads the sibling `<script>.fasl`. Both files are in the game's `agent/scripts/` directory. `make fasl SCRIPT=<name>` builds the fasl. `make lisp-install SCRIPT=<name> GAME=<gamename>` copies both. Every ready connection stays open to births. The roster starts empty. The reply names the placement, `caste.id`, and the display name.
 
-`spawnunit <caste_id> <x> <y>` is a view command, not this channel. It is action 20. It goes to the simulation. `<caste_id>` is `caste.id`. See `agent-spawn.md`.
+`spawnunit <caste_id> <x> <y>` is a view command, not this channel. It is action 20. It goes to the simulation. `<caste_id>` is `caste.id`. `spawnunit <display_name>` is the same action after the client resolves that stored name and the game master confirms the cursor cell. See `agent-spawn.md`.
 
 ## Behavior
 
@@ -43,7 +43,7 @@ The host takes the lowest empty slot. It does not take a worker name on `load`. 
 
 ## Running client
 
-The client parses `slots <worker>`, `load`, `load ... <ordinal>`, `load ... new`, `unload <key> <caste_type>-<ordinal>`, `drop`, and `spawnunit <caste_id> <x> <y>`. A fourth load token other than `new` or a decimal ordinal sends nothing. The old five-token `load <worker> <slot> <selector> <caste_id>` sends nothing. Load does not `ENTER`. `spawnunit` is queued as a play command on the entered game-master session.
+The client parses `slots <worker>`, `load`, `load ... <ordinal>`, `load ... new`, `unload <key> <caste_type>-<ordinal>`, `drop`, `spawnunit <caste_id> <x> <y>`, and `spawnunit <display_name>`. Unload and drop name the stored display. A fourth load token other than `new` or a decimal ordinal sends nothing. The old five-token `load <worker> <slot> <selector> <caste_id>` sends nothing. Load does not `ENTER`. `spawnunit <caste_id> <x> <y>` is queued at once. `spawnunit <display_name>` opens the cursor and sends `caste.id` when the game master confirms the cell.
 
 ## Path
 
