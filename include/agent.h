@@ -91,12 +91,12 @@ int agent_view_cargo_slot(int slot, uint64_t *object_ids, int cap,
                           int32_t *count, uint32_t *generation);
 /* 0 wrote *count. 1 the slot or the pointer is unusable. */
 int agent_roster_count_slot(int slot, int32_t *count);
-/* 0 wrote the admission-order entry at index. 1 the index is past the end
-   or a pointer is missing. */
+/* 0 wrote the body in that stable slot. 1 the slot is empty, the index
+   is past the table, or a pointer is missing. Empty slots are not packed. */
 int agent_roster_at_slot(int slot, int32_t index, uint64_t *actor_id,
                          uint64_t *object_id);
-/* 0 filled x, y, carrying, generation for actor_id. carrying is the
-   published pack count when actor_id is the cargo account, otherwise 0.
+/* 0 filled x, y, carrying, generation for actor_id. carrying is that
+   actor's row count, or 0 when the actor has no row.
    1 no view, or that actor is not an object. */
 int agent_self_actor_slot(int slot, uint64_t actor_id, int32_t *x, int32_t *y,
                           int32_t *carrying, uint32_t *generation);
@@ -111,6 +111,24 @@ int agent_echo_take_slot(int slot, char *dst, int dst_len, int *token_len,
                          uint64_t *world_version, uint64_t *agent_version);
 void agent_view_versions_slot(int slot, uint64_t *world_version, uint64_t *agent_version);
 void agent_view_clock_slot(int slot, uint64_t *sim_tick, uint64_t *generation);
+
+/* That body's front. 0 copied. 1 no front, or the generation is unchanged
+   for the map copy. */
+int agent_map_copy_actor_slot(int slot, uint64_t actor_id, uint8_t *dst, int dst_len,
+                              int32_t *width, int32_t *height, uint32_t *generation);
+int agent_view_objects_actor_slot(int slot, uint64_t actor_id, struct agent_object *dst, int cap,
+                                  int32_t *count, uint32_t *generation);
+int agent_view_cargo_actor_slot(int slot, uint64_t actor_id, uint64_t *object_ids, int cap,
+                                int32_t *count, uint32_t *generation);
+void agent_view_versions_actor_slot(int slot, uint64_t actor_id, uint64_t *world_version,
+                                    uint64_t *agent_version);
+void agent_view_clock_actor_slot(int slot, uint64_t actor_id, uint64_t *sim_tick,
+                                 uint64_t *generation);
+/* Seal staged capability commands into one PROTO_VIEW_COMMANDS item.
+   0 sealed, including an empty stage. 3 the outbound ring is full.
+   The slot form selects the think's connection. */
+int agent_command_flush(void);
+int agent_command_flush_slot(int slot);
 
 /* Set on lisp-main before a script load. Not used on the tick path. */
 int agent_load_slot(void);

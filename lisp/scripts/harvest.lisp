@@ -1,6 +1,6 @@
-;;;; Deer and hall. One command per published generation, round-robin
-;;;; across admitted bodies. Designations 10 and 20 are the ruleset5
-;;;; names for this scene. The path is the C-layer's.
+;;;; Deer and hall. One command per actor per generation. Every ready
+;;;; body is visited. Designations 10 and 20 are the ruleset5 names for
+;;;; this scene. The path is the C-layer's.
 (in-package #:agent-lisp)
 
 (defvar *harvest-defs* nil
@@ -84,19 +84,18 @@ alien definitions twice in this image loses an SBCL GC invariant.")
   actor
   sketch
   outstanding
-  request-seq)
+  request-seq
+  grid
+  objs
+  cargo
+  seen)
 
 (defstruct harvest-row
   slot
   caste
   identity
-  grid
-  objs
-  cargo
-  seen
   last-applied
-  bodies
-  turn)
+  bodies)
 
 (defun fresh-sketch ()
   (list :sketch-id "haul/gather-and-deliver"
@@ -116,13 +115,8 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                :slot slot
                :caste caste
                :identity identity
-               :grid (make-array 100 :element-type '(unsigned-byte 8) :initial-element 0)
-               :objs (make-array (* 128 32) :element-type '(unsigned-byte 8) :initial-element 0)
-               :cargo (make-array 8 :element-type '(unsigned-byte 64) :initial-element 0)
-               :seen 0
                :last-applied nil
-               :bodies (make-hash-table :test 'eql)
-               :turn 0)))))
+               :bodies (make-hash-table :test 'eql))))))
 
 (defun ensure-body (row actor)
   (or (gethash actor (harvest-row-bodies row))
@@ -131,7 +125,14 @@ alien definitions twice in this image loses an SBCL GC invariant.")
               (make-harvest-body :actor actor
                                  :sketch (fresh-sketch)
                                  :outstanding nil
-                                 :request-seq 0)))))
+                                 :request-seq 0
+                                 :grid (make-array 100 :element-type '(unsigned-byte 8)
+                                                   :initial-element 0)
+                                 :objs (make-array (* 128 32) :element-type '(unsigned-byte 8)
+                                                   :initial-element 0)
+                                 :cargo (make-array 8 :element-type '(unsigned-byte 64)
+                                                    :initial-element 0)
+                                 :seen 0)))))
 
 (defun drop-gone (row admission)
   (let ((drop nil))
@@ -240,6 +241,40 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (slot sb-alien:int)
         (sim-tick (* (sb-alien:unsigned 64)))
         (generation (* (sb-alien:unsigned 64))))
+      (sb-alien:define-alien-routine ("agent_map_copy_actor_slot" %map-copy-actor-slot) sb-alien:int
+        (slot sb-alien:int)
+        (actor-id (sb-alien:unsigned 64))
+        (dst (* sb-alien:unsigned-char))
+        (dst-len sb-alien:int)
+        (width (* sb-alien:int))
+        (height (* sb-alien:int))
+        (generation (* (sb-alien:unsigned 32))))
+      (sb-alien:define-alien-routine ("agent_view_objects_actor_slot" %view-objects-actor-slot) sb-alien:int
+        (slot sb-alien:int)
+        (actor-id (sb-alien:unsigned 64))
+        (dst (* sb-alien:unsigned-char))
+        (cap sb-alien:int)
+        (count (* sb-alien:int))
+        (generation (* (sb-alien:unsigned 32))))
+      (sb-alien:define-alien-routine ("agent_view_cargo_actor_slot" %view-cargo-actor-slot) sb-alien:int
+        (slot sb-alien:int)
+        (actor-id (sb-alien:unsigned 64))
+        (object-ids (* (sb-alien:unsigned 64)))
+        (cap sb-alien:int)
+        (count (* sb-alien:int))
+        (generation (* (sb-alien:unsigned 32))))
+      (sb-alien:define-alien-routine ("agent_view_versions_actor_slot" %view-versions-actor-slot) sb-alien:void
+        (slot sb-alien:int)
+        (actor-id (sb-alien:unsigned 64))
+        (world-version (* (sb-alien:unsigned 64)))
+        (agent-version (* (sb-alien:unsigned 64))))
+      (sb-alien:define-alien-routine ("agent_view_clock_actor_slot" %view-clock-actor-slot) sb-alien:void
+        (slot sb-alien:int)
+        (actor-id (sb-alien:unsigned 64))
+        (sim-tick (* (sb-alien:unsigned 64)))
+        (generation (* (sb-alien:unsigned 64))))
+      (sb-alien:define-alien-routine ("agent_command_flush_slot" %command-flush-slot) sb-alien:int
+        (slot sb-alien:int))
       (sb-alien:define-alien-routine ("agent_command_capability_actor_slot" %command-capability-actor-slot) sb-alien:int
         (slot sb-alien:int)
         (actor-id (sb-alien:unsigned 64))
@@ -264,7 +299,8 @@ alien definitions twice in this image loses an SBCL GC invariant.")
   (on-heap
     (sb-alien:with-alien ((world (sb-alien:unsigned 64) 0)
                           (agent (sb-alien:unsigned 64) 0))
-      (%view-versions-slot *think-slot* (sb-alien:addr world) (sb-alien:addr agent))
+      (%view-versions-actor-slot *think-slot* *body-actor*
+                                (sb-alien:addr world) (sb-alien:addr agent))
       (list :capability capability
             :target target
             :generation *seen*
@@ -302,8 +338,10 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                         (generation (sb-alien:unsigned 64) 0)
                         (world (sb-alien:unsigned 64) 0)
                         (agent (sb-alien:unsigned 64) 0))
-    (%view-clock-slot *think-slot* (sb-alien:addr tick) (sb-alien:addr generation))
-    (%view-versions-slot *think-slot* (sb-alien:addr world) (sb-alien:addr agent))
+    (%view-clock-actor-slot *think-slot* *body-actor*
+                            (sb-alien:addr tick) (sb-alien:addr generation))
+    (%view-versions-actor-slot *think-slot* *body-actor*
+                               (sb-alien:addr world) (sb-alien:addr agent))
     (let ((tick tick)
           (world world)
           (agent agent)
@@ -380,23 +418,23 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                      (<= token-len 64)
                      (or (= kind 1) (= kind 2)))
             (let ((echo (map 'string #'code-char (subseq buf 0 token-len))))
-              (maphash
-               (lambda (actor body)
-                 (declare (ignore actor))
-                 (let* ((out (harvest-body-outstanding body))
-                        (want (and out (getf out :resume-token))))
-                   (when (and (stringp want) (string= echo want))
-                     (cond ((= kind 1)
-                            (let ((ow (or (getf out :world-version) 0))
-                                  (oa (or (getf out :agent-version) 0)))
-                              (when (or (< world ow) (< agent oa))
-                                nil)))
-                           ((and (= kind 2) (= code 6))
-                            nil)
-                           (t
-                            nil))
-                     (return-from drain-echoes nil))))
-               (harvest-row-bodies row)))))))))
+              (block matched
+                (maphash
+                 (lambda (actor body)
+                   (declare (ignore actor))
+                   (let* ((out (harvest-body-outstanding body))
+                          (want (and out (getf out :resume-token))))
+                     (when (and (stringp want) (string= echo want))
+                       ;; A RESULT older than the request is ignored.
+                       ;; Any other echo frees that actor to send again.
+                       (let* ((ow (or (getf out :world-version) 0))
+                              (oa (or (getf out :agent-version) 0))
+                              (stale (and (= kind 1)
+                                          (or (< world ow) (< agent oa)))))
+                         (unless stale
+                           (setf (harvest-body-outstanding body) nil)))
+                       (return-from matched nil))))
+                 (harvest-row-bodies row))))))))))
 
 (defun le-bytes (buf index nbytes)
   (let ((n 0))
@@ -471,7 +509,6 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (note-request "harvest" deer-id)
                 (setf rc (send-capability *outstanding* *body-actor*))
                 (cond ((= rc 0)
-                       (note-done)
                        (setf (sketch-cursor) 'request-return))
                       ((= rc 4)
                        (note-reject "unknown" (or (sketch-binding '?source) 0))
@@ -557,15 +594,9 @@ alien definitions twice in this image loses an SBCL GC invariant.")
   (the integer (+ (the integer value) 0)))
 
 (defun read-admission (row)
-  (let ((roster-n nil)
-        (admission nil))
-    (sb-alien:with-alien ((n sb-alien:int 0))
-      (if (= 1 (%roster-count-slot *think-slot* (sb-alien:addr n)))
-          (setf roster-n :bad)
-          (setf roster-n (lisp-int n))))
-    (when (eq roster-n :bad)
-      (return-from read-admission :bad))
-    (dotimes (i roster-n)
+  ;; Slots are stable. A hole returns 1 and is not a living body.
+  (let ((admission nil))
+    (dotimes (i 16)
       (sb-alien:with-alien ((actor (sb-alien:unsigned 64) 0)
                             (object (sb-alien:unsigned 64) 0))
         (when (zerop (%roster-at-slot *think-slot* i
@@ -576,20 +607,15 @@ alien definitions twice in this image loses an SBCL GC invariant.")
             (push id admission)))))
     (nreverse admission)))
 
-(defun ready-bodies (admission)
-  (let ((ready nil))
-    (dolist (actor admission)
-      (sb-alien:with-alien ((sx sb-alien:int 0)
-                            (sy sb-alien:int 0)
-                            (carrying sb-alien:int 0)
-                            (agen (sb-alien:unsigned 32) 0))
-        (when (zerop (%self-actor-slot *think-slot* actor
-                                       (sb-alien:addr sx)
-                                       (sb-alien:addr sy)
-                                       (sb-alien:addr carrying)
-                                       (sb-alien:addr agen)))
-          (push (list actor (lisp-int sx) (lisp-int sy) (lisp-int carrying)) ready))))
-    (nreverse ready)))
+(defun actor-at (count actor)
+  (let ((sx nil)
+        (sy nil))
+    (dotimes (i count)
+      (multiple-value-bind (id x y designation act) (object-at i)
+        (declare (ignore id designation))
+        (when (eql act actor)
+          (setf sx x sy y))))
+    (values sx sy)))
 
 (defun scene-targets (count)
   (let ((deer-id nil)
@@ -607,71 +633,71 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                (setf hall-id id hall-x x hall-y y)))))
     (values deer-id deer-x deer-y hall-id hall-x hall-y)))
 
-(defun run-ready (row ready ccount deer-id deer-x deer-y hall-id hall-x hall-y)
-  (let ((nready (length ready)))
-    (if (= nready 1)
-        (destructuring-bind (actor sx sy carrying) (first ready)
-          (call-body row actor sx sy carrying t ccount
-                     deer-id deer-x deer-y hall-id hall-x hall-y))
-        (let ((start (mod (harvest-row-turn row) nready)))
-          (loop for k below nready
-                for idx = (mod (+ start k) nready)
-                for entry = (nth idx ready)
-                do (destructuring-bind (actor sx sy carrying) entry
-                     (when (call-body row actor sx sy carrying nil ccount
-                                      deer-id deer-x deer-y hall-id hall-x hall-y)
-                       (setf (harvest-row-turn row) (mod (1+ idx) nready))
-                       (return))))))))
+(defun think-body (row actor)
+  (let* ((body (ensure-body row actor))
+         (*grid* (harvest-body-grid body))
+         (*objs* (harvest-body-objs body))
+         (*cargo* (harvest-body-cargo body))
+         (*seen* (harvest-body-seen body)))
+    (unwind-protect
+        (sb-alien:with-alien ((w sb-alien:int 0)
+                              (h sb-alien:int 0)
+                              (gen (sb-alien:unsigned 32) 0)
+                              (count sb-alien:int 0)
+                              (ccount sb-alien:int 0))
+          (setf gen *seen*)
+          (let ((rc (sb-sys:with-pinned-objects (*grid*)
+                      (%map-copy-actor-slot *think-slot* actor
+                                            (sb-sys:vector-sap *grid*) (length *grid*)
+                                            (sb-alien:addr w) (sb-alien:addr h)
+                                            (sb-alien:addr gen)))))
+            (when (= rc 1)
+              (return-from think-body nil))
+            (setf *seen* (lisp-int gen)))
+          (unless (apply-view *seen*)
+            (return-from think-body nil))
+          ;; One command stays in flight until its echo matches.
+          (when (harvest-body-outstanding body)
+            (return-from think-body nil))
+          (when (= 1 (sb-sys:with-pinned-objects (*objs*)
+                      (%view-objects-actor-slot *think-slot* actor
+                                                (sb-sys:vector-sap *objs*) 128
+                                                (sb-alien:addr count)
+                                                (sb-alien:addr gen))))
+            (return-from think-body nil))
+          (sb-sys:with-pinned-objects (*cargo*)
+            (%view-cargo-actor-slot *think-slot* actor
+                                    (sb-sys:vector-sap *cargo*) 8
+                                    (sb-alien:addr ccount)
+                                    (sb-alien:addr gen)))
+          (multiple-value-bind (sx sy) (actor-at (lisp-int count) actor)
+            (when (null sx)
+              (return-from think-body nil))
+            (multiple-value-bind (deer-id deer-x deer-y hall-id hall-x hall-y)
+                (scene-targets (lisp-int count))
+              (call-body row actor sx sy (lisp-int ccount) nil (lisp-int ccount)
+                         deer-id deer-x deer-y hall-id hall-x hall-y))))
+      (setf (harvest-body-seen body) *seen*))))
 
 (defun harvest-think (row)
-  (sb-alien:with-alien ((w sb-alien:int 0)
-                        (h sb-alien:int 0)
-                        (gen (sb-alien:unsigned 32) 0)
-                        (count sb-alien:int 0)
-                        (ccount sb-alien:int 0))
-    (setf gen *seen*)
-    (let ((rc (sb-sys:with-pinned-objects (*grid*)
-                (%map-copy-slot *think-slot* (sb-sys:vector-sap *grid*) (length *grid*)
-                           (sb-alien:addr w) (sb-alien:addr h) (sb-alien:addr gen)))))
-      (when (= rc 1)
-        (return-from harvest-think nil))
-      (setf *seen* (lisp-int gen)))
-    (unless (apply-view *seen*)
+  (let ((admission (read-admission row)))
+    (when (null admission)
+      (%agent-log 1 "self-missing")
       (return-from harvest-think nil))
-    (let ((admission (read-admission row)))
-      (when (or (eq admission :bad) (null admission))
-        (%agent-log 1 "self-missing")
-        (return-from harvest-think nil))
-      (drop-gone row admission)
-      (let ((ready (ready-bodies admission)))
-        (drain-echoes row)
-        (when (= 1 (sb-sys:with-pinned-objects (*objs*)
-                    (%view-objects-slot *think-slot* (sb-sys:vector-sap *objs*) 128
-                                   (sb-alien:addr count) (sb-alien:addr gen))))
-          (return-from harvest-think nil))
-        (sb-sys:with-pinned-objects (*cargo*)
-          (%view-cargo-slot *think-slot* (sb-sys:vector-sap *cargo*) 8
-                       (sb-alien:addr ccount) (sb-alien:addr gen)))
-        (when (null ready)
-          (return-from harvest-think nil))
-        (multiple-value-bind (deer-id deer-x deer-y hall-id hall-x hall-y)
-            (scene-targets (lisp-int count))
-          (run-ready row ready (lisp-int ccount)
-                     deer-id deer-x deer-y hall-id hall-x hall-y))))))
+    (drop-gone row admission)
+    (drain-echoes row)
+    (dolist (actor admission)
+      (think-body row actor))))
 
 (defun harvest-dispatch ()
-  ;; No registered row means this think does not send.
+  ;; No registered row means this think stages nothing. Flush still
+  ;; runs so a staged command cannot sit across thinks.
   (let ((row (find-row *think-slot* *think-caste*)))
-    (unless row
-      (return-from harvest-dispatch nil))
-    (let ((*grid* (harvest-row-grid row))
-          (*objs* (harvest-row-objs row))
-          (*cargo* (harvest-row-cargo row))
-          (*seen* (harvest-row-seen row))
-          (*last-applied* (harvest-row-last-applied row)))
-      (harvest-think row)
-      (setf (harvest-row-seen row) *seen*
-            (harvest-row-last-applied row) *last-applied*))))
+    (when row
+      (let ((*last-applied* (harvest-row-last-applied row)))
+        (harvest-think row)
+        (setf (harvest-row-last-applied row) *last-applied*))))
+  (%command-flush-slot *think-slot*))
 
 (sb-alien:define-alien-routine ("agent_load_slot" %load-slot) sb-alien:int)
 (sb-alien:define-alien-routine ("agent_load_caste" %load-caste) sb-alien:int)

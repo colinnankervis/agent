@@ -3,6 +3,8 @@
    owns the fd and is the only sender. */
 #include "layer.h"
 
+#include "view/view.h"
+
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -11,10 +13,30 @@
 #include <unistd.h>
 
 #define CMD_CAP 32
+#define CMD_BUNDLE_MAX \
+    ((uint32_t)sizeof(struct proto_view_commands) + \
+     PROTO_ACTOR_CAP * ((uint32_t)sizeof(struct proto_view_command_entry) + PROTO_CAPABILITY_MAX))
+
+struct staged_cap {
+    int on;
+    struct proto_action action;
+    uint32_t text_len;
+    uint8_t text[PROTO_CAPABILITY_MAX];
+};
+
+struct bundle_hold {
+    uint32_t n;
+    uint32_t nact;
+    struct proto_action act[PROTO_ACTOR_CAP];
+    uint8_t bytes[CMD_BUNDLE_MAX];
+};
 
 struct cmd_slot {
     pthread_mutex_t mu;
     struct agent_outbound items[CMD_CAP];
+    struct bundle_hold hold[CMD_CAP];
+    struct bundle_hold last;
+    struct staged_cap stage[PROTO_ACTOR_CAP];
     uint32_t head;
     uint32_t count;
 };
@@ -124,6 +146,8 @@ void agent_command_reset_slot(int slot) {
     cmd->head = 0;
     cmd->count = 0;
     memset(cmd->items, 0, sizeof cmd->items);
+    memset(cmd->stage, 0, sizeof cmd->stage);
+    memset(&cmd->last, 0, sizeof cmd->last);
     pthread_mutex_unlock(&cmd->mu);
 }
 
@@ -137,17 +161,106 @@ int agent_command_enqueue(const struct proto_action *action) {
     return enqueue_outbound(&item);
 }
 
-static int enqueue_text(const struct proto_action *action, const uint8_t *text, uint32_t n) {
-    struct agent_outbound item;
+static int stage_capability(const struct proto_action *action, const uint8_t *text, uint32_t n) {
+    struct cmd_slot *cmd = cmd_now();
+    int i;
+    int free_i = -1;
+
     if (!action || text == NULL || n == 0 || n > PROTO_CAPABILITY_MAX) {
         return 3;
     }
+    pthread_mutex_lock(&cmd->mu);
+    for (i = 0; i < (int)PROTO_ACTOR_CAP; i++) {
+        if (cmd->stage[i].on && cmd->stage[i].action.actor_id == action->actor_id) {
+            pthread_mutex_unlock(&cmd->mu);
+            return 1;
+        }
+        if (!cmd->stage[i].on && free_i < 0) {
+            free_i = i;
+        }
+    }
+    if (free_i < 0) {
+        pthread_mutex_unlock(&cmd->mu);
+        return 3;
+    }
+    memset(&cmd->stage[free_i], 0, sizeof cmd->stage[free_i]);
+    cmd->stage[free_i].on = 1;
+    cmd->stage[free_i].action = *action;
+    cmd->stage[free_i].text_len = n;
+    memcpy(cmd->stage[free_i].text, text, n);
+    pthread_mutex_unlock(&cmd->mu);
+    return 0;
+}
+
+int agent_command_flush(void) {
+    struct cmd_slot *cmd = cmd_now();
+    struct proto_view_commands hdr;
+    struct agent_outbound item;
+    uint8_t payload[CMD_BUNDLE_MAX];
+    struct proto_action acts[PROTO_ACTOR_CAP];
+    uint32_t nact = 0;
+    uint32_t n = 0;
+    uint32_t idx;
+    uint64_t one = 1;
+    int i;
+
+    memset(&hdr, 0, sizeof hdr);
+    memset(payload, 0, sizeof payload);
+    memset(acts, 0, sizeof acts);
+    pthread_mutex_lock(&cmd->mu);
+    for (i = 0; i < (int)PROTO_ACTOR_CAP; i++) {
+        if (cmd->stage[i].on) {
+            hdr.count++;
+        }
+    }
+    if (hdr.count == 0) {
+        pthread_mutex_unlock(&cmd->mu);
+        return 0;
+    }
+    if (cmd->count >= CMD_CAP) {
+        pthread_mutex_unlock(&cmd->mu);
+        return 3;
+    }
+    memcpy(payload, &hdr, sizeof hdr);
+    n = (uint32_t)sizeof hdr;
+    for (i = 0; i < (int)PROTO_ACTOR_CAP; i++) {
+        struct proto_view_command_entry ent;
+        if (!cmd->stage[i].on) {
+            continue;
+        }
+        memset(&ent, 0, sizeof ent);
+        ent.nbytes = cmd->stage[i].text_len;
+        ent.header.magic = PROTO_CAPABILITY_ACTOR_MAGIC;
+        ent.header.actor_id = cmd->stage[i].action.actor_id;
+        if (n + (uint32_t)sizeof ent + cmd->stage[i].text_len > CMD_BUNDLE_MAX) {
+            pthread_mutex_unlock(&cmd->mu);
+            return 3;
+        }
+        memcpy(payload + n, &ent, sizeof ent);
+        n += (uint32_t)sizeof ent;
+        memcpy(payload + n, cmd->stage[i].text, cmd->stage[i].text_len);
+        n += cmd->stage[i].text_len;
+        acts[nact++] = cmd->stage[i].action;
+        cmd->stage[i].on = 0;
+    }
+    idx = (cmd->head + cmd->count) % CMD_CAP;
+    memset(&cmd->hold[idx], 0, sizeof cmd->hold[idx]);
+    cmd->hold[idx].n = n;
+    cmd->hold[idx].nact = nact;
+    memcpy(cmd->hold[idx].bytes, payload, n);
+    memcpy(cmd->hold[idx].act, acts, (size_t)nact * sizeof acts[0]);
     memset(&item, 0, sizeof item);
-    item.capability = 1;
-    item.action = *action;
-    item.text_len = n;
-    memcpy(item.text, text, n);
-    return enqueue_outbound(&item);
+    item.commands = 1;
+    cmd->items[idx] = item;
+    cmd->count++;
+    pthread_mutex_unlock(&cmd->mu);
+    if (agent_command_fd() >= 0) {
+        ssize_t wr = write(agent_command_fd(), &one, sizeof one);
+        if (wr < 0 && errno != EAGAIN) {
+            return 0;
+        }
+    }
+    return 0;
 }
 
 int agent_command_pop(struct agent_outbound *out) {
@@ -160,9 +273,25 @@ int agent_command_pop(struct agent_outbound *out) {
         return 0;
     }
     *out = queue[q_head];
+    if (out->commands) {
+        cmd_now()->last = cmd_now()->hold[q_head];
+    }
     q_head = (q_head + 1) % CMD_CAP;
     q_count--;
     pthread_mutex_unlock(&send_mu);
+    return 1;
+}
+
+int agent_command_bundle(const uint8_t **bytes, uint32_t *nbytes, const struct proto_action **acts,
+                         uint32_t *nact) {
+    struct cmd_slot *cmd = cmd_now();
+    if (bytes == NULL || nbytes == NULL || acts == NULL || nact == NULL || cmd->last.n == 0) {
+        return 0;
+    }
+    *bytes = cmd->last.bytes;
+    *nbytes = cmd->last.n;
+    *acts = cmd->last.act;
+    *nact = cmd->last.nact;
     return 1;
 }
 
@@ -361,7 +490,7 @@ int agent_command_capability_actor(uint64_t actor_id, const char *text, const ch
     if (!fill_token(&step, token)) {
         return bad;
     }
-    if (agent_view_copy(&view) != 0) {
+    if (agent_view_copy_actor(actor_id, &view) != 0) {
         return bad;
     }
     rules = agent_ruleset_for(view.ruleset_id);
@@ -406,11 +535,16 @@ int agent_command_capability_actor(uint64_t actor_id, const char *text, const ch
     step.actor_id = actor_id;
     step.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
     step.reserved1 = 0;
-    rc = enqueue_text(&step, (const uint8_t *)text, (uint32_t)n);
-    if (rc == 3) {
-        return 3;
+    rc = stage_capability(&step, (const uint8_t *)text, (uint32_t)n);
+    if (rc == 1 || rc == 3) {
+        return rc;
     }
     return rc == 0 ? 0 : bad;
+}
+
+int agent_command_flush_slot(int slot) {
+    agent_alien_slot_set(slot);
+    return agent_command_flush();
 }
 
 int agent_command_move_to_token_slot(int slot, uint64_t object_id, const char *token) {

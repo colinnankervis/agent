@@ -60,8 +60,9 @@ int agent_script_prepare(const char *selector);
 void agent_session_set_account(uint64_t account);
 uint64_t agent_session_account(void);
 
-/* Roster filled only from PROTO_VIEW_ROSTER. Cap is the publish cap. */
-#define AGENT_ROSTER_CAP 256
+/* Roster filled only from PROTO_VIEW_ROSTER. PROTO_ACTOR_CAP stable
+   slots. A birth takes the lowest free slot. A death clears it. */
+#define AGENT_ROSTER_CAP PROTO_ACTOR_CAP
 void agent_roster_reset(int slot);
 /* 0 applied. -1 the slot or the op is unusable. A full roster ignores a birth. */
 int agent_roster_apply(int slot, uint32_t op, uint64_t actor_id, uint64_t object_id);
@@ -73,7 +74,7 @@ int agent_roster_self(const struct agent_observed *view, int32_t *x, int32_t *y,
                       uint64_t *actor_id);
 /* 1 when actor's published afford row lists action on target. */
 int agent_afford_has(uint64_t actor, uint16_t action, uint64_t target);
-/* 1 when actor is the cargo account stored from the last accepted tail. */
+/* 1 when that actor's cargo row count is greater than 0. */
 int agent_cargo_is(uint64_t actor_id);
 /* The socket thread calls this after read_tail returns 0. Publish commits
    that stage with the view, or discards it when the generation is older. */
@@ -81,6 +82,17 @@ void agent_afford_stage_ready(void);
 
 /* 0 stored or an older generation was ignored. -1 the view is unusable. */
 int agent_view_publish(const struct agent_observed *view);
+/* One bundle. begin, then one call per entry, then commit.
+   commit copies the backs onto the fronts and advances the generation.
+   A failed entry leaves the fronts. -2 means that actor has no slot. */
+int agent_view_bundle_begin(uint64_t generation, uint32_t count);
+int agent_view_bundle_snapshot(uint64_t actor_id, const struct agent_observed *view);
+int agent_view_bundle_delta(uint64_t actor_id, const struct proto_view_delta *delta,
+                            const uint8_t *ops, uint32_t op_bytes);
+int agent_view_bundle_commit(void);
+void agent_view_bundle_abort(void);
+/* 0 copied that body's front. 1 no front for that actor. */
+int agent_view_copy_actor(uint64_t actor_id, struct agent_observed *dst);
 /* 0 copied the published view. 1 nothing published yet. */
 int agent_view_copy(struct agent_observed *dst);
 /* 0 applied onto the published view. 1 left that view unchanged. */
@@ -111,10 +123,14 @@ int agent_command_fd(void);
    resume_token is what remember_sent records. */
 struct agent_outbound {
     int capability;
+    int commands; /* 1: pop left a PROTO_VIEW_COMMANDS payload in the slot */
     struct proto_action action;
     uint32_t text_len;
     uint8_t text[PROTO_CAPABILITY_MAX];
 };
+/* Socket thread, after popping a commands item. 1 filled the pointers. */
+int agent_command_bundle(const uint8_t **bytes, uint32_t *nbytes,
+                         const struct proto_action **acts, uint32_t *nact);
 /* 1 wrote one item and removed it. 0 the queue is empty. */
 int agent_command_pop(struct agent_outbound *out);
 
