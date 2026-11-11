@@ -5,6 +5,7 @@
 #include "layer.h"
 #include "log_line.h"
 #include "ruleset5.h"
+#include "ruleset6.h"
 
 #include <pthread.h>
 #include <stddef.h>
@@ -15,7 +16,7 @@
 _Static_assert(sizeof(struct agent_object) == 32, "agent object is 32 bytes");
 _Static_assert(offsetof(struct agent_object, actor_id) == 24, "actor_id at 24");
 
-static const struct agent_ruleset *offer[1];
+static const struct agent_ruleset *offer[2];
 
 struct body_buf {
     uint64_t actor_id;
@@ -458,19 +459,29 @@ static struct view_slot *view_now(void) {
 #define have_view (view_now()->have)
 #define session_account (view_now()->account)
 
+static int rules_ok(const struct agent_ruleset *rules) {
+    return rules && rules->version == AGENT_RULESET_VERSION && rules->name &&
+           rules->fits && rules->read_tail && rules->project && rules->next_step &&
+           rules->fill_harvest && rules->fill_deposit;
+}
+
 void agent_ruleset_announce(void) {
-    const struct agent_ruleset *rules = agent_ruleset5_export();
-    if (!rules || rules->version != AGENT_RULESET_VERSION || !rules->name ||
-        !rules->fits || !rules->read_tail || !rules->project || !rules->next_step ||
-        !rules->fill_harvest || !rules->fill_deposit) {
+    const struct agent_ruleset *rules5 = agent_ruleset5_export();
+    const struct agent_ruleset *rules6 = agent_ruleset6_export();
+    if (!rules_ok(rules5) || !rules_ok(rules6)) {
         worker_note("ruleset export refused\n");
         exit(1);
     }
-    offer[0] = rules;
+    offer[0] = rules5;
+    offer[1] = rules6;
     agent_ruleset5_on_afford_begin(afford_begin);
     agent_ruleset5_on_afford(afford_note);
     agent_ruleset5_on_cargo(afford_cargo);
-    worker_note("ruleset: %s abi %u\n", rules->name, rules->version);
+    agent_ruleset6_on_afford_begin(afford_begin);
+    agent_ruleset6_on_afford(afford_note);
+    agent_ruleset6_on_cargo(afford_cargo);
+    worker_note("ruleset: %s abi %u\n", rules5->name, rules5->version);
+    worker_note("ruleset: %s abi %u\n", rules6->name, rules6->version);
 }
 
 const struct agent_ruleset *agent_ruleset_for(uint32_t id) {
@@ -997,23 +1008,43 @@ static int apply_one(struct agent_observed *view, struct afford_tab *tab, uint64
                      uint16_t code, const uint8_t *body, uint32_t n, uint64_t only_actor) {
     if (code == PROTO_DELTA_CELL_REPLACE || code == PROTO_DELTA_CELL_ADD) {
         struct proto_map_cell cell;
+        uint64_t wm = 0;
         int slot;
+        int map6 = view->ruleset_id == 6u;
 
-        if (n != sizeof cell) {
+        memset(&cell, 0, sizeof cell);
+        if (map6) {
+            struct proto_map6_cell raw;
+
+            if (n != sizeof raw) {
+                return -1;
+            }
+            memcpy(&raw, body, sizeof raw);
+            cell.x = raw.x;
+            cell.y = raw.y;
+            cell.material_id = raw.terrain_id;
+            cell.flags = raw.flags;
+            wm = raw.watermark;
+        } else if (n != sizeof cell) {
             return -1;
+        } else {
+            memcpy(&cell, body, sizeof cell);
         }
-        memcpy(&cell, body, sizeof cell);
         slot = find_cell(view, cell.x, cell.y);
         if (code == PROTO_DELTA_CELL_REPLACE) {
             if (slot < 0) {
                 return -1;
             }
             view->cells[slot] = cell;
+            if (map6) {
+                view->cell_watermark[slot] = wm;
+            }
             return 0;
         }
         if (slot >= 0 || view->cell_count >= PROTO_VIEW_MAX_CELLS) {
             return -1;
         }
+        view->cell_watermark[view->cell_count] = wm;
         view->cells[view->cell_count++] = cell;
         return 0;
     }
@@ -1031,6 +1062,10 @@ static int apply_one(struct agent_observed *view, struct afford_tab *tab, uint64
         if (slot < 0 || view->cell_count == 0) {
             return -1;
         }
+        if (view->ruleset_id == 6u) {
+            drop_slot(view->cell_watermark, sizeof view->cell_watermark[0], (uint32_t)slot,
+                      view->cell_count);
+        }
         drop_slot(view->cells, sizeof view->cells[0], (uint32_t)slot, view->cell_count);
         view->cell_count--;
         return 0;
@@ -1043,13 +1078,15 @@ static int apply_one(struct agent_observed *view, struct afford_tab *tab, uint64
             return -1;
         }
         slot = find_object(view, obj.object_id);
-        if (code == PROTO_DELTA_OBJECT_REPLACE) {
-            if (slot < 0) {
-                return -1;
-            }
+        if (code == PROTO_DELTA_OBJECT_REPLACE && slot >= 0) {
             view->objects[slot] = obj;
             return 0;
         }
+        if (code == PROTO_DELTA_OBJECT_REPLACE && view->ruleset_id != 6u) {
+            return -1;
+        }
+        /* Ruleset 6 replace of an id this window does not have is
+           the body stepping back into view. */
         if (slot >= 0 || view->object_count >= PROTO_VIEW_MAX_OBJECTS) {
             return -1;
         }
@@ -1065,7 +1102,13 @@ static int apply_one(struct agent_observed *view, struct afford_tab *tab, uint64
         }
         memcpy(&object_id, body, sizeof object_id);
         slot = find_object(view, object_id);
-        if (slot < 0 || view->object_count == 0) {
+        if (slot < 0) {
+            if (view->ruleset_id == 6u) {
+                return 0;
+            }
+            return -1;
+        }
+        if (view->object_count == 0) {
             return -1;
         }
         drop_slot(view->objects, sizeof view->objects[0], (uint32_t)slot, view->object_count);
@@ -1270,6 +1313,34 @@ static void refresh_actions(struct agent_observed *view) {
     view->action_count = n;
 }
 
+static uint32_t delta_op_limit(uint32_t ruleset_id) {
+    if (ruleset_id == 6u) {
+        return PROTO_DELTA_MAX + (uint32_t)sizeof(struct proto_view6_window);
+    }
+    return PROTO_DELTA_MAX;
+}
+
+/* 0 the ops now start at the first op. 1 the window does not match. */
+static int strip_view6(const struct agent_observed *view, const struct proto_view_delta *delta,
+                       const uint8_t **ops, uint32_t *op_bytes) {
+    struct proto_view6_window win;
+    if (delta->ruleset_id != 6u) {
+        return 0;
+    }
+    if (*ops == NULL || *op_bytes < sizeof win) {
+        return 1;
+    }
+    memcpy(&win, *ops, sizeof win);
+    if (win.reserved0 != 0 || win.reserved1 != 0 || !view->have_window ||
+        win.origin_x != view->origin_x || win.origin_y != view->origin_y ||
+        win.world_gen != view->world_gen || delta->ruleset_id != view->ruleset_id) {
+        return 1;
+    }
+    *ops += sizeof win;
+    *op_bytes -= (uint32_t)sizeof win;
+    return 0;
+}
+
 int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *ops,
                            uint32_t op_bytes) {
     struct agent_observed scratch;
@@ -1282,7 +1353,7 @@ int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *
     if (!delta || (op_bytes != 0 && !ops)) {
         return 1;
     }
-    if (op_bytes > PROTO_DELTA_MAX) {
+    if (op_bytes > delta_op_limit(delta->ruleset_id)) {
         return 1;
     }
     account = agent_session_account();
@@ -1296,6 +1367,9 @@ int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *
     scratch = published;
     tab = afford_live[slot];
     pthread_mutex_unlock(&map_mu);
+    if (strip_view6(&scratch, delta, &ops, &op_bytes) != 0) {
+        return 1;
+    }
     for (i = 0; i < delta->op_count; i++) {
         struct proto_delta_op op;
 
@@ -1670,7 +1744,8 @@ int agent_view_bundle_delta(uint64_t actor_id, const struct proto_view_delta *de
     uint32_t off = 0;
     uint32_t i;
 
-    if (delta == NULL || actor_id == 0 || (op_bytes != 0 && ops == NULL) || op_bytes > PROTO_DELTA_MAX) {
+    if (delta == NULL || actor_id == 0 || (op_bytes != 0 && ops == NULL) ||
+        op_bytes > delta_op_limit(delta->ruleset_id)) {
         return -1;
     }
     pthread_once(&views_once, init_views);
@@ -1696,6 +1771,12 @@ int agent_view_bundle_delta(uint64_t actor_id, const struct proto_view_delta *de
     }
     scratch = body->front;
     pthread_mutex_unlock(&view->mu);
+    if (strip_view6(&scratch, delta, &ops, &op_bytes) != 0) {
+        pthread_mutex_lock(&view->mu);
+        view->bundle_fail = 1;
+        pthread_mutex_unlock(&view->mu);
+        return -1;
+    }
     memset(&tab, 0, sizeof tab);
     for (i = 0; i < delta->op_count; i++) {
         struct proto_delta_op op;

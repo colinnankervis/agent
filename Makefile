@@ -2,7 +2,7 @@
 # link a ruleset and does not link SBCL.
 CC := cc
 CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread
-INCLUDES := -Iinclude -Iagenthost -Iagentworker -Irulesets/ruleset5 -I../protocol
+INCLUDES := -Iinclude -Iagenthost -Iagentworker -Irulesets/ruleset5 -Irulesets/ruleset6 -I../protocol
 MYSQL_CFLAGS := $(shell pkg-config --cflags libmariadb)
 MYSQL_LIBS := $(shell pkg-config --libs libmariadb)
 
@@ -99,6 +99,12 @@ build/ruleset5.o: rulesets/ruleset5/ruleset5.c rulesets/ruleset5/ruleset5.h rule
 build/libruleset5.a: build/ruleset5.o
 	ar rcs $@ build/ruleset5.o
 
+build/ruleset6.o: rulesets/ruleset6/ruleset6.c rulesets/ruleset6/ruleset6.h rulesets/ruleset6/ruleset_contract.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ rulesets/ruleset6/ruleset6.c
+
+build/libruleset6.a: build/ruleset6.o
+	ar rcs $@ build/ruleset6.o
+
 build/lisp_worker.o: agentworker/lisp_worker.c | build
 	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ agentworker/lisp_worker.c
 
@@ -108,7 +114,7 @@ build/lisp_runtime.o: agentworker/lisp_runtime.c | build
 build/login.o: agentworker/login.c agentworker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/login.c
 
-build/map.o: agentworker/map.c agentworker/layer.h rulesets/ruleset5/ruleset5.h | build
+build/map.o: agentworker/map.c agentworker/layer.h rulesets/ruleset5/ruleset5.h rulesets/ruleset6/ruleset6.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/map.c
 
 build/command.o: agentworker/command.c agentworker/layer.h rulesets/ruleset5/ruleset_contract.h | build
@@ -142,8 +148,8 @@ build/agent.core: lisp/image.lisp | build
 		--load lisp/image.lisp \
 		--eval '(agent-lisp:save-image "build/agent.core")'
 
-build/agentworker: $(WORKER_OBJS) build/sbcl-nomain.o build/agent.core build/libruleset5.a
-	$(CC) $(CFLAGS) -o $@ $(WORKER_OBJS) build/sbcl-nomain.o build/libruleset5.a \
+build/agentworker: $(WORKER_OBJS) build/sbcl-nomain.o build/agent.core build/libruleset5.a build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ $(WORKER_OBJS) build/sbcl-nomain.o build/libruleset5.a build/libruleset6.a \
 		$(MYSQL_LIBS) -ldl -lm $(EXPORTS)
 
 build/view_fixture.o: fixture/view_fixture.c | build
@@ -167,8 +173,8 @@ build/ruleset_test: build/ruleset_test.o build/libruleset5.a
 build/delta_test.o: fixture/delta_test.c agentworker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/delta_test.c
 
-build/delta_test: build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset5.a
-	$(CC) $(CFLAGS) -o $@ build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset5.a
+build/delta_test: build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
 
 ring-test: build/ring_test
 	./build/ring_test
