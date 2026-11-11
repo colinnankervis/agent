@@ -8,7 +8,13 @@ There is not one Lisp thread per caste. The same script may run in more than one
 
 ## What the host stores
 
-The host is the only writer. `gamed_agent` gains `INSERT`, `UPDATE`, and `DELETE` on these tables. `gameweb` may `SELECT` them for a later card and does not write them. `gamed_comm` does not read them at login. There is no `family` table and no `family_actor`. There is no migration script. The operator cleans the live database.
+The host is the only writer. `gamed_agent` gains `INSERT`, `UPDATE`, and `DELETE` on these tables. `gameweb` may `SELECT` them for a later card and does not write them. `gamed_comm` does not read them at login. There is no `family` table and no `family_actor`. There is no migration script. The operator cleans the live database, or adds the generated column by hand:
+
+```sql
+ALTER TABLE caste
+  ADD COLUMN display_name VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin
+    GENERATED ALWAYS AS (CONCAT(caste_type, '-', ordinal)) STORED;
+```
 
 `caste` is one loaded script of an agent. One row is one caste, not one body. How many rows is how many times `load` runs. There is no `many` column and no one-caste enforcement.
 
@@ -18,6 +24,8 @@ CREATE TABLE caste (
   agent_id    BIGINT UNSIGNED NOT NULL,
   caste_type  VARCHAR(32) NOT NULL,
   ordinal     INT UNSIGNED NOT NULL,
+  display_name VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin
+    GENERATED ALWAYS AS (CONCAT(caste_type, '-', ordinal)) STORED,
   created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                          ON UPDATE CURRENT_TIMESTAMP,
@@ -28,7 +36,7 @@ CREATE TABLE caste (
 )
 ```
 
-`ordinal` is one more than the maximum `ordinal` still stored for that agent and `caste_type`. The first is 1. The same script twice is two ordinals, for example `harvest-1` and `harvest-2`. The display name is `<caste_type>-<ordinal>`. It is not stored. The unload split is the last `-` whose suffix is a decimal integer >= 1 with no leading zero. Deleting the agent cascades the rows, and the host still drops those sockets.
+`ordinal` is one more than the maximum `ordinal` still stored for that agent and `caste_type`. The first is 1. The same script twice is two ordinals, for example `harvest-1` and `harvest-2`. `display_name` is that string, stored by MariaDB as `CONCAT(caste_type, '-', ordinal)`. The host reads it on insert, reattach, and restore. It does not write the column, and a reattach does not recompute it. The unload split is the last `-` whose suffix is a decimal integer >= 1 with no leading zero. Deleting the agent cascades the rows, and the host still drops those sockets.
 
 `caste.id` is the only routing id. The worker slot is a reusable grid cell and is not that id. `agent.id` and `caste.id` can numerically collide. That collision does not select a socket.
 

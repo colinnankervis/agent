@@ -981,14 +981,27 @@ static int grid_delete_caste(uint64_t id) {
     return 0;
 }
 
+/* 0 when the stored display name fits sl->display. */
+static int take_display(char *dst, size_t cap, const char *src, unsigned long len,
+                        my_bool is_null, my_bool err) {
+    if (dst == NULL || cap < 2 || is_null || err || src == NULL || len == 0 || len > 63 ||
+        len >= cap) {
+        return -1;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+    return 0;
+}
+
 static int grid_fill_caste(const char *worker, int slot, uint64_t agent_id,
                            const char *script, uint64_t *caste_id,
-                           unsigned *ordinal_out) {
+                           unsigned *ordinal_out, char *display, size_t display_cap) {
     static const char qmax[] =
         "SELECT CAST(COALESCE(MAX(ordinal), 0) AS UNSIGNED) FROM caste "
         "WHERE agent_id=? AND caste_type=?";
     static const char qins[] =
         "INSERT INTO caste (agent_id, caste_type, ordinal) VALUES (?, ?, ?)";
+    static const char qname[] = "SELECT display_name FROM caste WHERE id=?";
     static const char qupd[] =
         "UPDATE worker_slot SET caste_id=?, script=? "
         "WHERE worker_name=? AND slot=? AND caste_id IS NULL AND script IS NULL";
@@ -1000,6 +1013,8 @@ static int grid_fill_caste(const char *worker, int slot, uint64_t agent_id,
     uint64_t new_id = 0;
     unsigned ordinal = 0;
     unsigned char slot_u;
+    char name[65];
+    unsigned long name_len = 0;
     my_bool is_null = 0;
     my_bool err = 0;
     int fetch;
@@ -1054,6 +1069,35 @@ static int grid_fill_caste(const char *worker, int slot, uint64_t agent_id,
         note("caste: id does not fit\n");
         goto fail;
     }
+    st = grid_prepare(qname);
+    if (!st) {
+        goto fail;
+    }
+    memset(b, 0, sizeof b);
+    memset(&out, 0, sizeof out);
+    memset(name, 0, sizeof name);
+    is_null = 0;
+    err = 0;
+    name_len = 0;
+    bind_u64(&b[0], &new_id);
+    out.buffer_type = MYSQL_TYPE_STRING;
+    out.buffer = name;
+    out.buffer_length = sizeof name;
+    out.length = &name_len;
+    out.is_null = &is_null;
+    out.error = &err;
+    if (mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0 ||
+        mysql_stmt_bind_result(st, &out) != 0 || mysql_stmt_store_result(st) != 0) {
+        note("caste: %s\n", mysql_stmt_error(st));
+        goto fail;
+    }
+    fetch = mysql_stmt_fetch(st);
+    mysql_stmt_close(st);
+    st = NULL;
+    if (fetch != 0 || take_display(display, display_cap, name, name_len, is_null, err) != 0) {
+        note("caste: display name\n");
+        goto fail;
+    }
     st = grid_prepare(qupd);
     if (!st) {
         goto fail;
@@ -1093,22 +1137,24 @@ fail:
     return -1;
 }
 
-/* 0, 1, or 2 (two or more). -1 on error. The one-row case fills id and ordinal. */
+/* 0, 1, or 2 (two or more). -1 on error. The one-row case fills id, ordinal, and display. */
 static int grid_unplaced(uint64_t agent_id, const char *script, uint64_t *id_out,
-                         unsigned *ordinal_out) {
+                         unsigned *ordinal_out, char *display, size_t display_cap) {
     static const char sql[] =
-        "SELECT c.id, c.ordinal FROM caste c "
+        "SELECT c.id, c.ordinal, c.display_name FROM caste c "
         "WHERE c.agent_id=? AND c.caste_type=? "
         "AND NOT EXISTS (SELECT 1 FROM worker_slot w WHERE w.caste_id=c.id) "
         "ORDER BY c.ordinal LIMIT 2";
     MYSQL_STMT *st;
     MYSQL_BIND in[2];
-    MYSQL_BIND out[2];
+    MYSQL_BIND out[3];
     unsigned long slen = 0;
+    unsigned long name_len = 0;
     uint64_t id = 0;
     uint32_t ordinal = 0;
-    my_bool nulls[2];
-    my_bool errs[2];
+    char name[65];
+    my_bool nulls[3];
+    my_bool errs[3];
     int count = 0;
     int fetch;
     st = grid_prepare(sql);
@@ -1119,6 +1165,7 @@ static int grid_unplaced(uint64_t agent_id, const char *script, uint64_t *id_out
     memset(out, 0, sizeof out);
     memset(nulls, 0, sizeof nulls);
     memset(errs, 0, sizeof errs);
+    memset(name, 0, sizeof name);
     bind_u64(&in[0], &agent_id);
     bind_str(&in[1], script, &slen);
     out[0].buffer_type = MYSQL_TYPE_LONGLONG;
@@ -1131,6 +1178,12 @@ static int grid_unplaced(uint64_t agent_id, const char *script, uint64_t *id_out
     out[1].is_unsigned = 1;
     out[1].is_null = &nulls[1];
     out[1].error = &errs[1];
+    out[2].buffer_type = MYSQL_TYPE_STRING;
+    out[2].buffer = name;
+    out[2].buffer_length = sizeof name;
+    out[2].length = &name_len;
+    out[2].is_null = &nulls[2];
+    out[2].error = &errs[2];
     if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_execute(st) != 0 ||
         mysql_stmt_bind_result(st, out) != 0 || mysql_stmt_store_result(st) != 0) {
         note("caste: %s\n", mysql_stmt_error(st));
@@ -1138,7 +1191,8 @@ static int grid_unplaced(uint64_t agent_id, const char *script, uint64_t *id_out
         return -1;
     }
     while ((fetch = mysql_stmt_fetch(st)) == 0) {
-        if (nulls[0] || nulls[1] || errs[0] || errs[1] || id == 0 || ordinal < 1u) {
+        if (nulls[0] || nulls[1] || errs[0] || errs[1] || id == 0 || ordinal < 1u ||
+            take_display(display, display_cap, name, name_len, nulls[2], errs[2]) != 0) {
             mysql_stmt_close(st);
             note("caste: unplaced row\n");
             return -1;
@@ -1148,6 +1202,8 @@ static int grid_unplaced(uint64_t agent_id, const char *script, uint64_t *id_out
             *ordinal_out = ordinal;
         }
         count++;
+        name_len = 0;
+        memset(name, 0, sizeof name);
     }
     mysql_stmt_close(st);
     if (fetch != MYSQL_NO_DATA) {
@@ -1157,21 +1213,25 @@ static int grid_unplaced(uint64_t agent_id, const char *script, uint64_t *id_out
     return count;
 }
 
-/* 0 unplaced, 1 placed in some worker_slot, 2 no such caste, -1 error. */
+/* 0 unplaced, 1 placed in some worker_slot, 2 no such caste, -1 error.
+ * A found row also fills display.
+ */
 static int grid_caste_place(uint64_t agent_id, const char *script, unsigned ordinal,
-                            uint64_t *id_out) {
+                            uint64_t *id_out, char *display, size_t display_cap) {
     static const char sql[] =
-        "SELECT c.id, (SELECT COUNT(*) FROM worker_slot w WHERE w.caste_id=c.id) "
-        "FROM caste c WHERE c.agent_id=? AND c.caste_type=? AND c.ordinal=?";
+        "SELECT c.id, (SELECT COUNT(*) FROM worker_slot w WHERE w.caste_id=c.id), "
+        "c.display_name FROM caste c WHERE c.agent_id=? AND c.caste_type=? AND c.ordinal=?";
     MYSQL_STMT *st;
     MYSQL_BIND in[3];
-    MYSQL_BIND out[2];
+    MYSQL_BIND out[3];
     unsigned long slen = 0;
+    unsigned long name_len = 0;
     uint64_t id = 0;
     uint64_t placed = 0;
     uint32_t ord = ordinal;
-    my_bool nulls[2];
-    my_bool errs[2];
+    char name[65];
+    my_bool nulls[3];
+    my_bool errs[3];
     int fetch;
     st = grid_prepare(sql);
     if (!st) {
@@ -1181,6 +1241,7 @@ static int grid_caste_place(uint64_t agent_id, const char *script, unsigned ordi
     memset(out, 0, sizeof out);
     memset(nulls, 0, sizeof nulls);
     memset(errs, 0, sizeof errs);
+    memset(name, 0, sizeof name);
     bind_u64(&in[0], &agent_id);
     bind_str(&in[1], script, &slen);
     in[2].buffer_type = MYSQL_TYPE_LONG;
@@ -1196,6 +1257,12 @@ static int grid_caste_place(uint64_t agent_id, const char *script, unsigned ordi
     out[1].is_unsigned = 1;
     out[1].is_null = &nulls[1];
     out[1].error = &errs[1];
+    out[2].buffer_type = MYSQL_TYPE_STRING;
+    out[2].buffer = name;
+    out[2].buffer_length = sizeof name;
+    out[2].length = &name_len;
+    out[2].is_null = &nulls[2];
+    out[2].error = &errs[2];
     if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_execute(st) != 0 ||
         mysql_stmt_bind_result(st, out) != 0 || mysql_stmt_store_result(st) != 0) {
         note("caste: %s\n", mysql_stmt_error(st));
@@ -1208,7 +1275,8 @@ static int grid_caste_place(uint64_t agent_id, const char *script, unsigned ordi
         return 2;
     }
     if (fetch != 0 || nulls[0] || nulls[1] || errs[0] || errs[1] || id == 0 ||
-        id > (uint64_t)INT32_MAX) {
+        id > (uint64_t)INT32_MAX ||
+        take_display(display, display_cap, name, name_len, nulls[2], errs[2]) != 0) {
         note("caste: place lookup\n");
         return -1;
     }
@@ -1303,21 +1371,24 @@ static int grid_insert_missing(void) {
 }
 
 static int grid_caste_info(uint64_t id, char *type, size_t type_cap, unsigned *ordinal,
-                           char *owner, size_t owner_cap, uint64_t *agent_id) {
+                           char *owner, size_t owner_cap, uint64_t *agent_id, char *display,
+                           size_t display_cap) {
     static const char sql[] =
-        "SELECT c.caste_type, c.ordinal, a.agent_name, c.agent_id FROM caste c "
-        "JOIN agent a ON a.id = c.agent_id WHERE c.id=?";
+        "SELECT c.caste_type, c.ordinal, a.agent_name, c.agent_id, c.display_name "
+        "FROM caste c JOIN agent a ON a.id = c.agent_id WHERE c.id=?";
     MYSQL_STMT *st;
     MYSQL_BIND in;
-    MYSQL_BIND out[4];
+    MYSQL_BIND out[5];
     char type_buf[33];
     char owner_buf[33];
+    char name[65];
     unsigned long type_len = 0;
     unsigned long owner_len = 0;
+    unsigned long name_len = 0;
     unsigned ord = 0;
     uint64_t owner_id = 0;
-    my_bool nulls[4];
-    my_bool errs[4];
+    my_bool nulls[5];
+    my_bool errs[5];
     int fetch;
     st = grid_prepare(sql);
     if (!st) {
@@ -1327,6 +1398,7 @@ static int grid_caste_info(uint64_t id, char *type, size_t type_cap, unsigned *o
     memset(out, 0, sizeof out);
     memset(type_buf, 0, sizeof type_buf);
     memset(owner_buf, 0, sizeof owner_buf);
+    memset(name, 0, sizeof name);
     memset(nulls, 0, sizeof nulls);
     memset(errs, 0, sizeof errs);
     bind_u64(&in, &id);
@@ -1352,6 +1424,12 @@ static int grid_caste_info(uint64_t id, char *type, size_t type_cap, unsigned *o
     out[3].is_unsigned = 1;
     out[3].is_null = &nulls[3];
     out[3].error = &errs[3];
+    out[4].buffer_type = MYSQL_TYPE_STRING;
+    out[4].buffer = name;
+    out[4].buffer_length = sizeof name;
+    out[4].length = &name_len;
+    out[4].is_null = &nulls[4];
+    out[4].error = &errs[4];
     if (mysql_stmt_bind_param(st, &in) != 0 || mysql_stmt_execute(st) != 0 ||
         mysql_stmt_bind_result(st, out) != 0 || mysql_stmt_store_result(st) != 0) {
         note("caste: %s\n", mysql_stmt_error(st));
@@ -1366,7 +1444,8 @@ static int grid_caste_info(uint64_t id, char *type, size_t type_cap, unsigned *o
     if (fetch != 0 || nulls[0] || nulls[1] || nulls[2] || nulls[3] ||
         errs[0] || errs[1] || errs[2] || errs[3] ||
         type_len == 0 || type_len > 31 || owner_len == 0 || owner_len > 31 ||
-        ord < 1u || owner_id == 0) {
+        ord < 1u || owner_id == 0 ||
+        take_display(display, display_cap, name, name_len, nulls[4], errs[4]) != 0) {
         return -1;
     }
     type_buf[type_len] = '\0';
@@ -1381,7 +1460,7 @@ static int grid_caste_info(uint64_t id, char *type, size_t type_cap, unsigned *o
 static void grid_take(struct worker_spec *w, struct slot_spec *sl,
                       const char *key, const char *script, const char *caste_type,
                       unsigned ordinal, uint64_t agent_row, uint64_t caste_row,
-                      int plane_b, int fresh) {
+                      int plane_b, int fresh, const char *stored_display) {
     sl->kind = PROTO_LOGIN_AGENT;
     sl->ordinal = ordinal;
     sl->agent_row = agent_row;
@@ -1392,7 +1471,9 @@ static void grid_take(struct worker_spec *w, struct slot_spec *sl,
     copy_str(sl->key_name, sizeof sl->key_name, key);
     copy_str(sl->selector, sizeof sl->selector, script);
     sl->display[0] = '\0';
-    if (ordinal >= 1u && caste_type != NULL && caste_type[0] != '\0') {
+    if (stored_display != NULL && stored_display[0] != '\0') {
+        copy_str(sl->display, sizeof sl->display, stored_display);
+    } else if (ordinal >= 1u && caste_type != NULL && caste_type[0] != '\0') {
         snprintf(sl->display, sizeof sl->display, "%s-%u", caste_type, ordinal);
     }
     (void)w;
@@ -1453,6 +1534,7 @@ static int grid_restore(void) {
         struct slot_spec *sl;
         char type[32];
         char owner[32];
+        char display[64];
         unsigned ordinal = 0;
         uint64_t agent_id = 0;
         int ck;
@@ -1486,14 +1568,20 @@ static int grid_restore(void) {
             continue;
         }
         script[script_len] = '\0';
-        ck = grid_caste_info(caste_id, type, sizeof type, &ordinal, owner, sizeof owner, &agent_id);
-        if (ck != 0) {
+        ck = grid_caste_info(caste_id, type, sizeof type, &ordinal, owner, sizeof owner, &agent_id,
+                             display, sizeof display);
+        if (ck < 0) {
+            note("caste: %s slot %u display\n", worker, slot_u);
+            mysql_stmt_close(st);
+            return -1;
+        }
+        if (ck > 0) {
             note("caste: %s slot %u missing caste\n", worker, slot_u);
             grid_clear_slot(worker, slot_u);
             continue;
         }
         grid_take(&specs[index], sl, owner, script, type, ordinal, agent_id, caste_id,
-                  (int)caste_id, 0);
+                  (int)caste_id, 0, display);
     }
     mysql_stmt_close(st);
     return 0;
@@ -1982,6 +2070,7 @@ static void gm_load(int fd, uint16_t op, const char *key, const char *script, un
     uint64_t agent_id = 0;
     uint64_t caste_id = 0;
     unsigned ordinal = 0;
+    char display[64];
     struct slot_spec *sl;
     if (gm_park_fd >= 0) {
         snprintf(text, sizeof text, "load %s %s status 4 busy", key, script);
@@ -1995,6 +2084,7 @@ static void gm_load(int fd, uint16_t op, const char *key, const char *script, un
     copy_str(gm_park_script, sizeof gm_park_script, script);
     gm_park_display[0] = '\0';
     gm_park_row = 0;
+    display[0] = '\0';
     if (!have_db && (force_new || want >= 1u)) {
         gm_status_line(text, sizeof text, 3, NULL);
         gm_reply_close(fd, op, 3, text);
@@ -2027,7 +2117,7 @@ static void gm_load(int fd, uint16_t op, const char *key, const char *script, un
         if (force_new) {
             fresh = 1;
         } else if (want >= 1u) {
-            int place = grid_caste_place(agent_id, script, want, &caste_id);
+            int place = grid_caste_place(agent_id, script, want, &caste_id, display, sizeof display);
             if (place < 0) {
                 gm_status_line(text, sizeof text, 4, "database");
                 gm_reply_close(fd, op, 4, text);
@@ -2045,7 +2135,7 @@ static void gm_load(int fd, uint16_t op, const char *key, const char *script, un
             }
             ordinal = want;
         } else {
-            unplaced = grid_unplaced(agent_id, script, &caste_id, &ordinal);
+            unplaced = grid_unplaced(agent_id, script, &caste_id, &ordinal, display, sizeof display);
             if (unplaced < 0) {
                 gm_status_line(text, sizeof text, 4, "database");
                 gm_reply_close(fd, op, 4, text);
@@ -2073,7 +2163,7 @@ static void gm_load(int fd, uint16_t op, const char *key, const char *script, un
     if (have_db) {
         if (fresh) {
             if (grid_fill_caste(specs[index].name, sl->slot, agent_id, script, &caste_id,
-                                &ordinal) != 0) {
+                                &ordinal, display, sizeof display) != 0) {
                 gm_status_line(text, sizeof text, 4, "database");
                 gm_reply_close(fd, op, 4, text);
                 return;
@@ -2083,15 +2173,20 @@ static void gm_load(int fd, uint16_t op, const char *key, const char *script, un
             gm_reply_close(fd, op, 4, text);
             return;
         }
+        if (display[0] == '\0') {
+            gm_status_line(text, sizeof text, 4, "database");
+            gm_reply_close(fd, op, 4, text);
+            return;
+        }
         grid_take(&specs[index], sl, key, script, script, ordinal, agent_id, caste_id,
-                  (int)caste_id, fresh);
+                  (int)caste_id, fresh, display);
     } else {
         if (memory_ordinal(key, script, &ordinal) != 0) {
             gm_status_line(text, sizeof text, 3, NULL);
             gm_reply_close(fd, op, 3, text);
             return;
         }
-        grid_take(&specs[index], sl, key, script, script, ordinal, 0, 0, 0, 0);
+        grid_take(&specs[index], sl, key, script, script, ordinal, 0, 0, 0, 0, NULL);
         sl->db_placed = 0;
     }
     if (send_slot_op(index, si, PLANE_OP_LOAD) != 0) {
@@ -2247,7 +2342,11 @@ static void gm_drop(int fd, const char *key, const char *script, unsigned ordina
             return;
         }
     }
-    place = grid_caste_place(agent_id, script, ordinal, &caste_id);
+    {
+        char stored[64];
+
+        place = grid_caste_place(agent_id, script, ordinal, &caste_id, stored, sizeof stored);
+    }
     if (place < 0) {
         gm_status_line(text, sizeof text, 4, "database");
         gm_reply_close(fd, (uint16_t)PROTO_GM_DROP, 4, text);
