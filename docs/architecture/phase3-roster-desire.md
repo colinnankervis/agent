@@ -16,7 +16,7 @@ Any number of UNIX hosts may run agents. The public face is one TCP connection p
 
 ## UDS
 
-Withdrawn. Do not add a UDS desire path or a message service. The paragraphs under this heading are the withdrawn sketch. They are not the worker.
+Withdrawn. Do not add a UDS desire path or a message service. The paragraphs under this heading are the withdrawn sketch. They are not the worker. A family is not an account. Castes of one agent already share that worker.
 
 Only workers of the same family use UDS. An agentworker hosting a multi-agent family belongs to that family. Singletons do not use UDS. Different families (folk, nations, teams) interact only through the simulation.
 

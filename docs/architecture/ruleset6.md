@@ -1,9 +1,6 @@
 # Ruleset 6 (agent readout)
 
-Readout contract lives in agent/rulesets/ruleset6/.
-One readout (sparse MAP6) per instantiated caste (caste.id).
-On startup issues system-channel belief-map request; success is logged to agent_log.
-Merges per-actor viewports (publisher tag = actor_id) into the single readout.
-Lisp queries the readout; no rendering.
-In-memory only; never flushed by the agent.
-Display name used for paths is the persisted column written at load time.
+Readout contract lives in `agent/rulesets/ruleset6/`.
+Lisp queries the per-actor 9×9. There is no rendering. The worker does not flush that window.
+
+A belief-map request on the system channel is not built. One sparse map per caste, and the paths that would use the persisted display name, belong to that later phase.
