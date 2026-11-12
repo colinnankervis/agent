@@ -24,6 +24,8 @@ The UNIX programs are the mechanism: the processes, the rings, the socket, and t
 
 `fill_harvest` sends `PROTO_ACTION_HARVEST` with `x` 0, `y` 0, and `target_id` set to the affordance entity. `fill_deposit` sends `PROTO_ACTION_DEPOSIT` with `x` 0, `y` 0, and `target_id` set to the cargo id. Designation 10 is the deer and designation 20 is the hall. The server predicates are `ruleset/docs/architecture/ruleset6.md`.
 
+`read_tail` consumes the name table, the affordance sets, and the cargo section. A carried item keeps its designation beside the object id. A piece of meat has no cell, so that designation is what a deposit line stores in `agent_log.target_kind`.
+
 ## ruleset5
 
 `agent_ruleset5_export` returns the readout for snapshot id 5. This is the old picture. The grid is 10 by 10. `project` writes `material_id` into that grid. Terrain bytes are not interpreted by the framework.
