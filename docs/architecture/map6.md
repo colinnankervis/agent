@@ -4,18 +4,18 @@ Companion to protocol docs/architecture/map6.md.
 
 ## Readout
 
-The agent’s perception of the ruleset is called the readout. The singleton agent C-layer keeps one sparse local map (the readout) and one merge routine. A lone agent is the degenerate case of one publisher (its own 9×9). The same path accepts additional publishers later (family actors or teammate views from the message-host).
+The agent’s perception of the ruleset is called the readout. Each admitted actor has its own 9×9, copied from that actor's view. Coordinates stay in world coordinates. A Ruleset 6 `OBJECT_REPLACE` of an id that front does not have is an appearance. The worker does not load a belief-map file and does not flush the window.
 
-The readout is a non-authoritative cache. The server-side belief map under `/home/gamed/<gamename>/agents/<agentname>/<mapname>.str` (or `families/`) is the source of truth and is loaded on login when present. The `families/` path and the family fields in STR, MAP, and OBJ stay until the MAP6 pass removes them.
+The next belief-map file is `communication/docs/architecture/map6.md`, under `comm/agents`. The worker does not load it. `family_id` on the identity record stays 0. There is no `families/` directory.
 
 ## Merge
 
-Incoming snapshots carry origin/offset, publisher tag, geometry id, and per-cell generation watermark. The C-layer places cells and objects at world coordinates, updates watermarks, and derives the live 9×9 window on the fly from the entity’s current position. Everything outside the window is remembered. Lisp queries the readout for pathfinding and search; no rendering occurs.
+Incoming snapshots carry origin, publisher, `world_gen`, and per-cell watermarks. Lisp queries that actor's window. There is no rendering. Cells outside the sent window are not remembered.
 
 ## Persistence
 
-When flush=on a background thread may write the local cache; it is never read back as authority. When flush=off the readout is RAM-only for the session.
+Not built. The worker does not write a local map cache. The readout lasts for the session. World flush is the simulation, in `ruleset/docs/architecture/ruleset6.md`.
 
 ## Deltas
 
-Apply a delta against the sparse map only when base_world_version matches the last applied version for that geometry. Otherwise request full.
+A Ruleset 6 delta applies when the origin and `world_gen` match the held window and `base_world_version` matches. Any other case, including `PROTO_VIEW_MORE`, leaves the readout unchanged and the worker requests a full snapshot. There is no second map.

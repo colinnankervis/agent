@@ -86,7 +86,7 @@ Loading is not in the tick. The evolution task, when it exists, writes a file un
 
 The C layer owns the connection and the live unit roster. The roster is the unit `actor_id`s admitted by type 16 frames. Its size starts at zero. Login does not `ENTER`. A ready connection stays open to births. `spawnunit` is what creates a body.
 
-Birth and death are type 16. The world snapshot stays the whole map. Commands, results, affordances, and cargo for a unit stay on the socket that admitted that actor. Demux inside the connection is the unit `actor_id`. Type 15 is 8 bytes. Type 16 is 24 bytes.
+Birth and death are type 16. The observation is that actor's centered 9×9. The published world image stays in the simulation. Commands, results, affordances, and cargo for a unit stay on the socket that admitted that actor. Demux inside the connection is the unit `actor_id`. Type 15 is 8 bytes. Type 16 is 24 bytes.
 
 A unit birth delivers `actor_id` and this slot's routing id. The C layer adds the roster entry before the first entity view of that body. Death drops that entry. The script stays loaded at zero. `spawnunit` is action 20 and takes `caste.id`. See `agent-spawn.md`.
 

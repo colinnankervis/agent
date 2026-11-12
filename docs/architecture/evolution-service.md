@@ -4,7 +4,7 @@ Companion to `evolution.md`. Much later than Phases 1–3.
 
 ## Placement
 
-One evolution thread per family, started with the agenthost. It has access to the wire ring and can write opcodes to the workers.
+One evolution thread per caste, started with the agenthost. It has access to the wire ring and can write opcodes to the workers. There is no family.
 
 ## Inputs
 
