@@ -37,4 +37,4 @@ Lives in the agenthost. Offline or shadow. Never mutates a live agent's
 topology mid-action. Pulls fitness rows from agent_log and simulation_log,
 asks a worker for weights (control opcode or alien buffer), runs the
 pass, pushes the new genome for the next spawn. No shared memory with
-simulation. Agenthost may run on a different host from sim/comm.
+simulation. Agenthost may run on a different host from the core_daemons.

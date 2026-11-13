@@ -3,8 +3,7 @@ AI agent
 
 The plane host and the worker live in the agent repository. When
 `agent=yes` gamed spawns `agenthost` and reaps it. That
-child does not map the shared memory of a simulation and communication
-pair.
+child does not map the shared memory of the core_daemons.
 
 `agentworker` reaches a game as a client of that game's communication
 daemon. It is not a child of communication. The plane host is a child
@@ -14,10 +13,10 @@ row and writes
 The file is three lines:
 
     key=<64 lowercase hex digits of the raw 32 bytes>
-    host=<core.hosts.address of the pair host>
+    host=<core.hosts.address of the core_daemons host>
     port=<published port>
 
-`host` is `core.hosts.address` for `catalog.host_id`, the pair host.
+`host` is `core.hosts.address` for `catalog.host_id`, the core_daemons host.
 `port` is the game's published port. The game keeps
 that port across stop, failure, and a later start, so the file
 stays the address the communication daemon will bind. Key files
