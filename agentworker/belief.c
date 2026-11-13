@@ -869,3 +869,25 @@ int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t
 	*y = best_y;
 	return 0;
 }
+
+int belief_cache_forget(struct belief_cache *map, uint64_t object_id)
+{
+	uint32_t i;
+
+	if (map == NULL)
+		return 0;
+	pthread_mutex_lock((pthread_mutex_t *)&map->mu);
+	i = 0;
+	while (i < map->object_count) {
+		if (map->objects[i].object_id != object_id) {
+			i++;
+			continue;
+		}
+		map->object_count--;
+		map->objects[i] = map->objects[map->object_count];
+		map->name_len[i] = map->name_len[map->object_count];
+		memcpy(map->name[i], map->name[map->object_count], sizeof map->name[i]);
+	}
+	pthread_mutex_unlock((pthread_mutex_t *)&map->mu);
+	return 0;
+}

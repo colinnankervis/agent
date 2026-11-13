@@ -74,6 +74,9 @@ char belief_player_glyph(uint64_t object_id);
 int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t from_x,
 			 int32_t from_y, uint64_t *object_id, int32_t *x, int32_t *y);
 
+/* 0 always. A missing cache or a missing id drops nothing. */
+int belief_cache_forget(struct belief_cache *map, uint64_t object_id);
+
 /* One connection. Phase starts unknown. open moves it to loading.
  * saw_other moves unknown to clear. The first complete image moves
  * loading to ready. fail and reset wake a waiter.

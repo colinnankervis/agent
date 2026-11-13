@@ -152,6 +152,7 @@ int main(void)
 	expect(agent_view_publish(&view) == 0, "publish viewport");
 	expect(agent_roster_apply(0, PROTO_ROSTER_BIRTH, 5, 100) == 0, "admit self");
 
+	expect(agent_belief_forget_slot(0, 11) == 0, "forget with no cache");
 	expect(agent_acquire_target(10, &id, &x, &y) == 1, "no deer in the 9x9");
 	expect_hit(agent_acquire_target, 7, 10, 2, 1, "near target from the viewport");
 	expect(agent_find_nearest(10, 1, 1, &id, &x, &y) == 1, "no deer from a cell");
@@ -195,8 +196,13 @@ int main(void)
 	rc = agent_find_nearest(12, 1, 1, &id, &x, &y);
 	expect(rc == 0 && id == 30 && x == 8 && y == 8, "merged body");
 	expect_hit(agent_acquire_target, 10, 11, 15, 10, "outside body survives the merge");
+	expect(agent_belief_forget_slot(0, 11) == 0, "forget the outside deer");
+	expect(agent_acquire_target(10, &id, &x, &y) == 1, "forgotten deer is gone");
+	rc = agent_find_nearest_slot(0, 7, 1, 1, &id, &x, &y);
+	expect(rc == 0 && id == 10 && x == 2 && y == 1, "slot search still sees the near body");
 
 	agent_belief_saw_other(1);
+	expect(agent_belief_forget_slot(1, 11) == 0, "forget on a clear flag");
 	expect(agent_belief_wait(1) == 0, "flag clear does not wait");
 	expect(agent_belief_open(1) == -1, "flag clear allocates nothing");
 	expect(agent_belief_take_map(1) == 0, "flag clear discards a map frame");

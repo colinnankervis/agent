@@ -145,6 +145,11 @@ int agent_take_clear(int *slot);
 int agent_acquire_target(uint32_t designation, uint64_t *object_id, int32_t *x, int32_t *y);
 int agent_find_nearest(uint32_t designation, int32_t from_x, int32_t from_y, uint64_t *object_id,
                        int32_t *x, int32_t *y);
+/* The slot forms select the think's connection. forget returns 0
+   when the cache is absent or the id is already gone. */
+int agent_find_nearest_slot(int slot, uint32_t designation, int32_t from_x, int32_t from_y,
+                            uint64_t *object_id, int32_t *x, int32_t *y);
+int agent_belief_forget_slot(int slot, uint64_t object_id);
 
 #ifdef __cplusplus
 }
