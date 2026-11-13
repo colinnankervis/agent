@@ -2,6 +2,7 @@
    parses the view stream, and publishes map snapshots. It does not
    enter Lisp, MariaDB, or the ring. */
 #include "agent.h"
+#include "belief.h"
 #include "layer.h"
 #include "log_line.h"
 
@@ -44,7 +45,9 @@ enum {
     ST_ROSTER,
     ST_BUNDLE,
     ST_BENTRY,
-    ST_BPAY
+    ST_BPAY,
+    ST_ACCOUNT,
+    ST_MAP
 };
 
 #define SENT_CAP 32u
@@ -112,6 +115,10 @@ struct conn_gate {
     uint32_t io_bundle_need;
     uint64_t io_bundle_actor;
     uint16_t io_bundle_kind;
+    uint8_t *io_map_buf;
+    size_t io_map_fill;
+    size_t io_map_need;
+    uint16_t io_map_kind;
     pthread_mutex_t echo_mu;
     struct sent_token sent_tok[SENT_CAP];
     uint32_t sent_i;
@@ -163,6 +170,10 @@ static struct conn_gate *io_gate(void) {
 #define bundle_need (io_gate()->io_bundle_need)
 #define bundle_actor (io_gate()->io_bundle_actor)
 #define bundle_kind (io_gate()->io_bundle_kind)
+#define map_buf (io_gate()->io_map_buf)
+#define map_fill (io_gate()->io_map_fill)
+#define map_need (io_gate()->io_map_need)
+#define map_kind (io_gate()->io_map_kind)
 
 static void publish_fd(void) {
     __atomic_store_n(&io_gate()->fd_pub, sock, __ATOMIC_RELEASE);
@@ -716,6 +727,104 @@ static int send_caste(void) {
     return send_all(msg, sizeof msg);
 }
 
+/* req NULL asks for the whole image. The record has no actor_id. */
+static int send_map_request(const struct proto_view_map_request *req) {
+    struct proto_frame frame;
+    uint8_t msg[sizeof frame + sizeof *req];
+
+    memset(&frame, 0, sizeof frame);
+    memset(msg, 0, sizeof msg);
+    frame.magic = PROTO_VIEW_MAGIC;
+    frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+    frame.type = (uint16_t)PROTO_VIEW_MAP_REQUEST;
+    if (req == NULL) {
+        frame.nbytes = 0;
+        return send_all(&frame, sizeof frame);
+    }
+    frame.nbytes = (uint32_t)sizeof *req;
+    memcpy(msg, &frame, sizeof frame);
+    memcpy(msg + sizeof frame, req, sizeof *req);
+    return send_all(msg, sizeof msg);
+}
+
+static int belief_failed(void) {
+    fprintf(stderr, "belief map load failed\n");
+    agent_log(1, "belief map load failed");
+    agent_belief_fail(agent_current_slot());
+    return -1;
+}
+
+/* 0 stored or there was nothing to store. -1 the refresh could not
+ * be sent. A world_gen mismatch asks once and leaves the cache.
+ */
+static int absorb_observed(const struct agent_observed *view) {
+    int slot = agent_current_slot();
+    int rc;
+
+    if (!agent_belief_ready(slot)) {
+        return 0;
+    }
+    rc = agent_belief_merge_observed(slot, view);
+    if (rc > 0) {
+        return 0;
+    }
+    if (rc == 0) {
+        agent_belief_clear_refresh(slot);
+        return 0;
+    }
+    if (agent_belief_note_refresh(slot) != 0) {
+        return 0;
+    }
+    {
+        struct proto_view_map_request req;
+
+        if (agent_belief_request(slot, &req) != 0 || send_map_request(&req) != 0) {
+            return belief_failed();
+        }
+    }
+    return 0;
+}
+
+static int absorb_fronts(void) {
+    int slot = agent_current_slot();
+    int i;
+    int stored = 0;
+    int bad = 0;
+
+    if (!agent_belief_ready(slot)) {
+        return 0;
+    }
+    for (i = 0; i < (int)PROTO_ACTOR_CAP; i++) {
+        struct agent_observed view;
+        int rc;
+
+        if (agent_view_front_at(i, &view) != 0) {
+            continue;
+        }
+        rc = agent_belief_merge_observed(slot, &view);
+        if (rc == 0) {
+            stored = 1;
+        } else if (rc < 0) {
+            bad = 1;
+        }
+    }
+    if (bad) {
+        struct proto_view_map_request req;
+
+        if (agent_belief_note_refresh(slot) != 0) {
+            return 0;
+        }
+        if (agent_belief_request(slot, &req) != 0 || send_map_request(&req) != 0) {
+            return belief_failed();
+        }
+        return 0;
+    }
+    if (stored) {
+        agent_belief_clear_refresh(slot);
+    }
+    return 0;
+}
+
 static int finish_snapshot(void) {
     struct agent_observed done;
     const struct agent_ruleset *rules;
@@ -781,6 +890,9 @@ static int finish_snapshot(void) {
         return -1;
     }
     if (agent_view_publish(&done) != 0) {
+        return -1;
+    }
+    if (absorb_observed(&done) != 0) {
         return -1;
     }
     return 0;
@@ -990,6 +1102,8 @@ static int bundle_entry_done(void) {
         if (request_full() != 0) {
             return -1;
         }
+    } else if (absorb_fronts() != 0) {
+        return -1;
     }
     return 0;
 }
@@ -1022,6 +1136,44 @@ static int drive(void) {
             }
             if (!hello_flag) {
                 return -1;
+            }
+            if (frame.type != (uint16_t)PROTO_VIEW_ACCOUNT &&
+                frame.type != (uint16_t)PROTO_VIEW_MAP_IMAGE &&
+                frame.type != (uint16_t)PROTO_VIEW_MAP_DELTA) {
+                agent_belief_saw_other(agent_current_slot());
+            }
+            if (frame.type == (uint16_t)PROTO_VIEW_ACCOUNT) {
+                if (frame.nbytes != sizeof(struct proto_view_account)) {
+                    return -1;
+                }
+                rx_state = ST_ACCOUNT;
+                continue;
+            }
+            if (frame.type == (uint16_t)PROTO_VIEW_MAP_IMAGE ||
+                frame.type == (uint16_t)PROTO_VIEW_MAP_DELTA) {
+                int take = agent_belief_take_map(agent_current_slot());
+
+                if (take < 0) {
+                    return belief_failed();
+                }
+                if (take == 0) {
+                    skip_left = frame.nbytes;
+                    rx_state = ST_SKIP;
+                    continue;
+                }
+                if (frame.nbytes > 256u * 1024u) {
+                    return belief_failed();
+                }
+                free(map_buf);
+                map_buf = malloc(frame.nbytes == 0 ? 1u : frame.nbytes);
+                if (map_buf == NULL) {
+                    return belief_failed();
+                }
+                map_need = frame.nbytes;
+                map_fill = 0;
+                map_kind = frame.type;
+                rx_state = ST_MAP;
+                continue;
             }
             if (frame.type == PROTO_VIEW_SNAPSHOT) {
                 if (frame.nbytes != sizeof(struct proto_view_snapshot)) {
@@ -1118,6 +1270,64 @@ static int drive(void) {
                 worker_note("login: hello refused\n");
                 login_said = 1;
                 return -1;
+            }
+            rx_state = ST_FRAME;
+            continue;
+        }
+        if (rx_state == ST_ACCOUNT) {
+            struct proto_view_account body;
+            int opened;
+
+            if (!pull(&body, sizeof body)) {
+                return 0;
+            }
+            if (body.belief_map != 1 || body.reserved0 != 0 || body.reserved1 != 0 ||
+                body.reserved2 != 0) {
+                return belief_failed();
+            }
+            opened = agent_belief_open(agent_current_slot());
+            if (opened < 0) {
+                return belief_failed();
+            }
+            if (opened == 1 && send_map_request(NULL) != 0) {
+                return belief_failed();
+            }
+            rx_state = ST_FRAME;
+            continue;
+        }
+        if (rx_state == ST_MAP) {
+            size_t avail = rx_len - rx_off;
+            size_t take = map_need - map_fill;
+            int rc;
+            int first = 0;
+
+            if (take > avail) {
+                take = avail;
+            }
+            if (take != 0) {
+                memcpy(map_buf + map_fill, rx_buf + rx_off, take);
+                rx_off += take;
+                map_fill += take;
+            }
+            if (map_fill < map_need) {
+                return 0;
+            }
+            if (map_kind == (uint16_t)PROTO_VIEW_MAP_IMAGE) {
+                rc = agent_belief_image(agent_current_slot(), map_buf, (uint32_t)map_need, &first);
+            } else {
+                rc = agent_belief_delta(agent_current_slot(), map_buf, (uint32_t)map_need);
+            }
+            free(map_buf);
+            map_buf = NULL;
+            map_fill = 0;
+            map_need = 0;
+            if (rc < 0) {
+                fprintf(stderr, "belief map load failed\n");
+                agent_log(1, "belief map load failed");
+                return -1;
+            }
+            if (first) {
+                agent_log(1, "belief map loaded");
             }
             rx_state = ST_FRAME;
             continue;
@@ -1317,6 +1527,12 @@ static int drive(void) {
                 if (request_full() != 0) {
                     return -1;
                 }
+            } else {
+                struct agent_observed fresh;
+
+                if (agent_view_copy(&fresh) == 0 && absorb_observed(&fresh) != 0) {
+                    return -1;
+                }
             }
             rx_state = ST_FRAME;
             continue;
@@ -1340,7 +1556,11 @@ static int drive(void) {
                     return -1;
                 }
                 rx_state = ST_FRAME;
-                if (agent_view_bundle_commit() != 0 && request_full() != 0) {
+                if (agent_view_bundle_commit() != 0) {
+                    if (request_full() != 0) {
+                        return -1;
+                    }
+                } else if (absorb_fronts() != 0) {
                     return -1;
                 }
                 continue;
@@ -1453,6 +1673,11 @@ static void reset_io(void) {
     bundle_need = 0;
     bundle_actor = 0;
     bundle_kind = 0;
+    free(map_buf);
+    map_buf = NULL;
+    map_fill = 0;
+    map_need = 0;
+    map_kind = 0;
     memset(&rx_frame, 0, sizeof rx_frame);
     memset(&rx_snap, 0, sizeof rx_snap);
 }
@@ -1491,6 +1716,7 @@ static void *socket_main(void *arg) {
         agent_command_reset_slot(slot);
         agent_echo_reset_slot(slot);
         agent_view_reset_slot(slot);
+        agent_belief_reset(slot);
         memset(key, 0, sizeof key);
         memset(host, 0, sizeof host);
         if (read_key_file(key, host, sizeof host, &port) != 0) {
@@ -1602,6 +1828,7 @@ static void *socket_main(void *arg) {
             agent_command_reset_slot(slot);
             agent_echo_reset_slot(slot);
             agent_view_reset_slot(slot);
+            agent_belief_reset(slot);
         }
     }
     return NULL;
@@ -1838,6 +2065,16 @@ void agent_layer_mark_ready(int slot) {
         return;
     }
     g = &gates[slot];
+    if (agent_belief_wait(slot) != 0) {
+        int fd;
+
+        __atomic_store_n(&g->clearing, 1, __ATOMIC_RELEASE);
+        fd = __atomic_load_n(&g->fd_pub, __ATOMIC_ACQUIRE);
+        if (fd >= 0) {
+            shutdown(fd, SHUT_RDWR);
+        }
+        return;
+    }
     pthread_mutex_lock(&g->start_mu);
     g->ready = 1;
     g->loaded = 1;

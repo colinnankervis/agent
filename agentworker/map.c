@@ -1914,6 +1914,25 @@ int agent_view_copy_actor(uint64_t actor_id, struct agent_observed *dst) {
     return 0;
 }
 
+int agent_view_front_at(int index, struct agent_observed *dst) {
+    struct view_slot *view;
+    int slot = agent_current_slot();
+
+    if (dst == NULL || index < 0 || index >= (int)PROTO_ACTOR_CAP) {
+        return 1;
+    }
+    pthread_once(&views_once, init_views);
+    view = &views[slot];
+    pthread_mutex_lock(&view->mu);
+    if (!view->body[index].have_front) {
+        pthread_mutex_unlock(&view->mu);
+        return 1;
+    }
+    *dst = view->body[index].front;
+    pthread_mutex_unlock(&view->mu);
+    return 0;
+}
+
 static const struct agent_observed *actor_front_unlocked(struct view_slot *view, uint64_t actor_id) {
     int idx = body_index_unlocked(view, actor_id);
     if (idx < 0 || !view->body[idx].have_front) {

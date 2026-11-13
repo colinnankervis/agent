@@ -93,6 +93,8 @@ int agent_view_bundle_commit(void);
 void agent_view_bundle_abort(void);
 /* 0 copied that body's front. 1 no front for that actor. */
 int agent_view_copy_actor(uint64_t actor_id, struct agent_observed *dst);
+/* 0 copied the front stored at this roster index. 1 that index is empty. */
+int agent_view_front_at(int index, struct agent_observed *dst);
 /* 0 copied the published view. 1 nothing published yet. */
 int agent_view_copy(struct agent_observed *dst);
 /* 0 applied onto the published view. 1 left that view unchanged. */

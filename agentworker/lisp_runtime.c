@@ -64,7 +64,9 @@ static void *agent_c_entries[] = {
     (void *)agent_load_caste,
     (void *)agent_load_identity,
     (void *)agent_take_clear,
-    (void *)agent_pin_self
+    (void *)agent_pin_self,
+    (void *)agent_acquire_target,
+    (void *)agent_find_nearest
 };
 __attribute__((visibility("default"), used))
 int (*agent_lisp_handle_start_impl)(void) = 0;
