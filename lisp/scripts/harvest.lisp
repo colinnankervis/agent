@@ -1,6 +1,7 @@
 ;;;; Deer and hall. One command per actor per generation. Every ready
 ;;;; body is visited. Designations 10 and 20 are the ruleset5 names for
-;;;; this scene. The path is the C-layer's.
+;;;; this scene. Goals come from find-nearest at this body's cell.
+;;;; The C layer uses the belief map when the connection has one.
 (in-package #:agent-lisp)
 
 (defvar *harvest-defs* nil
@@ -291,6 +292,17 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (code (* sb-alien:int))
         (world-version (* (sb-alien:unsigned 64)))
         (agent-version (* (sb-alien:unsigned 64))))
+      (sb-alien:define-alien-routine ("agent_find_nearest_slot" %find-nearest-slot) sb-alien:int
+        (slot sb-alien:int)
+        (designation (sb-alien:unsigned 32))
+        (from-x sb-alien:int)
+        (from-y sb-alien:int)
+        (object-id (* (sb-alien:unsigned 64)))
+        (x (* sb-alien:int))
+        (y (* sb-alien:int)))
+      (sb-alien:define-alien-routine ("agent_belief_forget_slot" %belief-forget-slot) sb-alien:int
+        (slot sb-alien:int)
+        (object-id (sb-alien:unsigned 64)))
       (setf *narrate-alien* t))
   (error ()
     (setf *narrate-alien* nil)))
@@ -432,6 +444,13 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                               (stale (and (= kind 1)
                                           (or (< world ow) (< agent oa)))))
                          (unless stale
+                           ;; Code 2 is NO_TARGET. Drop that id from the
+                           ;; cache so the next search can move on.
+                           ;; A missing cache makes this a no-op.
+                           (when (and (= kind 1) (= code 2))
+                             (let ((gone (getf out :target)))
+                               (when gone
+                                 (%belief-forget-slot *think-slot* gone))))
                            (setf (harvest-body-outstanding body) nil)))
                        (return-from matched nil))))
                  (harvest-row-bodies row))))))))))
@@ -617,21 +636,16 @@ alien definitions twice in this image loses an SBCL GC invariant.")
           (setf sx x sy y))))
     (values sx sy)))
 
-(defun scene-targets (count)
-  (let ((deer-id nil)
-        (deer-x 0)
-        (deer-y 0)
-        (hall-id nil)
-        (hall-x 0)
-        (hall-y 0))
-    (dotimes (i count)
-      (multiple-value-bind (id x y designation actor) (object-at i)
-        (declare (ignore actor))
-        (cond ((= designation 10)
-               (setf deer-id id deer-x x deer-y y))
-              ((= designation 20)
-               (setf hall-id id hall-x x hall-y y)))))
-    (values deer-id deer-x deer-y hall-id hall-x hall-y)))
+(defun nearest-goal (designation x y)
+  (sb-alien:with-alien ((id (sb-alien:unsigned 64) 0)
+                        (tx sb-alien:int 0)
+                        (ty sb-alien:int 0))
+    (if (zerop (%find-nearest-slot *think-slot* designation x y
+                                   (sb-alien:addr id)
+                                   (sb-alien:addr tx)
+                                   (sb-alien:addr ty)))
+        (values (lisp-int id) (lisp-int tx) (lisp-int ty))
+        (values nil 0 0))))
 
 (defun think-body (row actor)
   (let* ((body (ensure-body row actor))
@@ -673,10 +687,10 @@ alien definitions twice in this image loses an SBCL GC invariant.")
           (multiple-value-bind (sx sy) (actor-at (lisp-int count) actor)
             (when (null sx)
               (return-from think-body nil))
-            (multiple-value-bind (deer-id deer-x deer-y hall-id hall-x hall-y)
-                (scene-targets (lisp-int count))
-              (call-body row actor sx sy (lisp-int ccount) nil (lisp-int ccount)
-                         deer-id deer-x deer-y hall-id hall-x hall-y))))
+            (multiple-value-bind (deer-id deer-x deer-y) (nearest-goal 10 sx sy)
+              (multiple-value-bind (hall-id hall-x hall-y) (nearest-goal 20 sx sy)
+                (call-body row actor sx sy (lisp-int ccount) nil (lisp-int ccount)
+                           deer-id deer-x deer-y hall-id hall-x hall-y)))))
       (setf (harvest-body-seen body) *seen*))))
 
 (defun harvest-think (row)

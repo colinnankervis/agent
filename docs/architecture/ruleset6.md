@@ -12,4 +12,6 @@ Each later ruleset-6 viewport on the connection is merged into the cache by worl
 
 `acquire-target` and `find-nearest` are C aliens. Lisp calls them and does not see a flag or a map. The C layer searches the belief-map cache when it is ready and otherwise searches the published 9×9. Both return an object id and a cell, or none. Designation 0 matches any object. Distance is Chebyshev. A tie keeps the lower object id. `acquire-target` measures from this connection's body. A script that never calls them, and a flag-clear account, behave as Phase 1.
 
+A script that wants a goal calls `find-nearest` from the acting body's cell. One call covers both cases: the published 9×9 when the cache is absent, and the cache when it is ready. A visible object is within four steps, so it is nearer than a remembered one. `move-to` may name an id outside the window. The worker sends that capability, and the server takes one step or answers `NO_TARGET`. That result drops the id from the cache. A missing cache makes the drop a no-op. Harvest and deposit still require the id in the published window.
+
 Phase 3 team broadcasts are merged by communication; the agent simply sees a warmer cache.

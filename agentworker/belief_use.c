@@ -419,3 +419,25 @@ int agent_acquire_target(uint32_t designation, uint64_t *object_id, int32_t *x, 
 		return 1;
 	return agent_find_nearest(designation, sx, sy, object_id, x, y);
 }
+
+int agent_find_nearest_slot(int slot, uint32_t designation, int32_t from_x, int32_t from_y,
+			    uint64_t *object_id, int32_t *x, int32_t *y)
+{
+	agent_alien_slot_set(slot);
+	return agent_find_nearest(designation, from_x, from_y, object_id, x, y);
+}
+
+int agent_belief_forget_slot(int slot, uint64_t object_id)
+{
+	struct belief_slot *s;
+
+	agent_alien_slot_set(slot);
+	s = slot_of(slot);
+	if (s == NULL)
+		return 0;
+	pthread_mutex_lock(&s->mu);
+	if (s->phase == PHASE_READY && s->map != NULL)
+		belief_cache_forget(s->map, object_id);
+	pthread_mutex_unlock(&s->mu);
+	return 0;
+}
