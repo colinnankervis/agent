@@ -53,6 +53,8 @@ EXPORTS := \
 	-Wl,--export-dynamic-symbol=agent_load_identity \
 	-Wl,--export-dynamic-symbol=agent_take_clear \
 	-Wl,--export-dynamic-symbol=agent_pin_self \
+	-Wl,--export-dynamic-symbol=agent_acquire_target \
+	-Wl,--export-dynamic-symbol=agent_find_nearest \
 	-Wl,--export-dynamic-symbol=agent_serve_loop \
 	-Wl,--export-dynamic-symbol=agent_lisp_pool_start_impl \
 	-Wl,--export-dynamic-symbol=agent_lisp_post_task_impl \
@@ -71,6 +73,8 @@ WORKER_OBJS := \
 	build/log.o \
 	build/script.o \
 	build/slot.o \
+	build/belief.o \
+	build/belief_use.o \
 	build/lisp_plane.o \
 	build/log_line.o
 
@@ -128,6 +132,12 @@ build/script.o: agentworker/script.c agentworker/layer.h | build
 
 build/slot.o: agentworker/slot.c agentworker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/slot.c
+
+build/belief.o: agentworker/belief.c agentworker/belief.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/belief.c
+
+build/belief_use.o: agentworker/belief_use.c agentworker/belief.h include/agent.h agentworker/layer.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/belief_use.c
 
 build/sbcl-nomain.o: | build
 	@if [ ! -f "$(SBCL_OBJECT)" ]; then \
@@ -210,6 +220,15 @@ lisp-install:
 
 delta-test: build/delta_test
 	./build/delta_test
+
+build/belief_test.o: fixture/belief_test.c agentworker/belief.h include/agent.h agentworker/layer.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/belief_test.c
+
+build/belief_test: build/belief_test.o build/belief.o build/belief_use.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ build/belief_test.o build/belief.o build/belief_use.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
+
+belief-test: build/belief_test
+	./build/belief_test
 
 clean:
 	rm -rf build

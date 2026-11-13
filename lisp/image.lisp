@@ -234,6 +234,40 @@ so two images compile independently and two callers in one image do not."
   (count (* sb-alien:int))
   (generation (* (sb-alien:unsigned 32))))
 
+(sb-alien:define-alien-routine ("agent_acquire_target" %acquire-target) sb-alien:int
+  (designation (sb-alien:unsigned 32))
+  (object-id (* (sb-alien:unsigned 64)))
+  (x (* sb-alien:int))
+  (y (* sb-alien:int)))
+
+(sb-alien:define-alien-routine ("agent_find_nearest" %find-nearest) sb-alien:int
+  (designation (sb-alien:unsigned 32))
+  (from-x sb-alien:int)
+  (from-y sb-alien:int)
+  (object-id (* (sb-alien:unsigned 64)))
+  (x (* sb-alien:int))
+  (y (* sb-alien:int)))
+
+(defun acquire-target (designation)
+  "Entity id, x, and y, or nil. The C layer chooses the set."
+  (sb-alien:with-alien ((id (sb-alien:unsigned 64))
+                        (x sb-alien:int)
+                        (y sb-alien:int))
+    (if (zerop (%acquire-target designation (sb-alien:addr id)
+                                 (sb-alien:addr x) (sb-alien:addr y)))
+        (values id x y)
+        nil)))
+
+(defun find-nearest (designation from-x from-y)
+  "Entity id, x, and y of the nearest match, or nil."
+  (sb-alien:with-alien ((id (sb-alien:unsigned 64))
+                        (x sb-alien:int)
+                        (y sb-alien:int))
+    (if (zerop (%find-nearest designation from-x from-y (sb-alien:addr id)
+                               (sb-alien:addr x) (sb-alien:addr y)))
+        (values id x y)
+        nil)))
+
 (sb-alien:define-alien-routine ("agent_self" %self) sb-alien:int
   (x (* sb-alien:int))
   (y (* sb-alien:int))

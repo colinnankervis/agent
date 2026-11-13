@@ -137,6 +137,15 @@ int agent_load_identity(char *dst, int dst_len);
 /* 0 a clear is pending and *slot was filled. 1 nothing is pending. */
 int agent_take_clear(int *slot);
 
+/* 0 wrote an object and its cell. 1 none.
+   Designation 0 matches any object. The distance is Chebyshev.
+   A tie keeps the lower object id. A belief-map cache is searched
+   when this connection has one. Otherwise the published 9x9 is
+   searched. acquire-target measures from this connection's body. */
+int agent_acquire_target(uint32_t designation, uint64_t *object_id, int32_t *x, int32_t *y);
+int agent_find_nearest(uint32_t designation, int32_t from_x, int32_t from_y, uint64_t *object_id,
+                       int32_t *x, int32_t *y);
+
 #ifdef __cplusplus
 }
 #endif
