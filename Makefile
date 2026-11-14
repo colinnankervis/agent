@@ -80,7 +80,7 @@ WORKER_OBJS := \
 	build/lisp_plane.o \
 	build/log_line.o
 
-.PHONY: all clean ring-test ruleset-test slice fasl lisp-install
+.PHONY: all clean ring-test ruleset-test ruleset6-step-test slice fasl lisp-install
 
 all: build/agenthost build/libruleset5.a build/agentworker build/agent.core build/view_fixture
 
@@ -193,6 +193,15 @@ ring-test: build/ring_test
 
 ruleset-test: build/ruleset_test
 	./build/ruleset_test
+
+build/ruleset6_step_test.o: fixture/ruleset6_step_test.c rulesets/ruleset6/ruleset6.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/ruleset6_step_test.c
+
+build/ruleset6_step_test: build/ruleset6_step_test.o build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ build/ruleset6_step_test.o build/libruleset6.a
+
+ruleset6-step-test: build/ruleset6_step_test
+	./build/ruleset6_step_test
 
 slice: build/agenthost build/agentworker build/view_fixture build/agent.core lisp/scripts/harvest.fasl
 	./fixture/slice.sh

@@ -292,7 +292,11 @@ static int blocked(uint8_t terrain) {
     return terrain == 0 || terrain == PROTO_TERRAIN_WATER || terrain == PROTO_TERRAIN_MOUNTAIN;
 }
 
-/* from and to are world coordinates. The step is one local cardinal. */
+/* from and to are world coordinates. The step is one local cardinal.
+   Distances run backward from the Chebyshev ring. The kept step is
+   the one closest to the line from the actor to the target. Equal
+   cross-track keeps the smaller remaining axis, then north, west,
+   south, east. The actor cell itself stays traversable. */
 static int ruleset6_next_step(const struct agent_observed *view,
                               int32_t from_x, int32_t from_y,
                               int32_t to_x, int32_t to_y,
@@ -304,12 +308,18 @@ static int ruleset6_next_step(const struct agent_observed *view,
     int32_t fly;
     int32_t tlx;
     int32_t tly;
-    int parent[GRID * GRID];
+    int dist[GRID * GRID];
     int queue[GRID * GRID];
     int qh = 0;
     int qt = 0;
     int start;
-    int found = -1;
+    int best = -1;
+    int best_cross = 0;
+    int best_span = 0;
+    int32_t line_x;
+    int32_t line_y;
+    int32_t y;
+    int32_t x;
     static const int dxs[4] = {0, -1, 0, 1};
     static const int dys[4] = {1, 0, -1, 0};
     static const uint16_t acts[4] = {
@@ -329,19 +339,32 @@ static int ruleset6_next_step(const struct agent_observed *view,
     if (ruleset6_project(view, grid, (int)sizeof grid, &width, &height) != 0) {
         return 2;
     }
-    start = (int)fly * (int)width + (int)flx;
-    memset(parent, 0xff, sizeof parent);
-    parent[start] = start;
-    queue[qt++] = start;
+    memset(dist, 0xff, sizeof dist);
+    for (y = tly - 1; y <= tly + 1; y++) {
+        for (x = tlx - 1; x <= tlx + 1; x++) {
+            int ni;
+            if (x < 0 || y < 0 || x >= width || y >= height) {
+                continue;
+            }
+            ni = (int)y * (int)width + (int)x;
+            if (blocked(grid[ni])) {
+                continue;
+            }
+            if (occupied(view, x, y, (int)flx, (int)fly, (int)tlx, (int)tly)) {
+                continue;
+            }
+            if (dist[ni] != -1) {
+                continue;
+            }
+            dist[ni] = 0;
+            queue[qt++] = ni;
+        }
+    }
     while (qh < qt) {
         int cur = queue[qh++];
         int cx = cur % (int)width;
         int cy = cur / (int)width;
         int d;
-        if (cur != start && chebyshev(cx, cy, tlx, tly) <= 1) {
-            found = cur;
-            break;
-        }
         for (d = 0; d < 4; d++) {
             int nx = cx + dxs[d];
             int ny = cy + dys[d];
@@ -350,46 +373,57 @@ static int ruleset6_next_step(const struct agent_observed *view,
                 continue;
             }
             ni = ny * (int)width + nx;
-            if (parent[ni] != -1) {
+            if (dist[ni] != -1) {
                 continue;
             }
-            if (blocked(grid[ni])) {
-                continue;
+            if (nx != (int)flx || ny != (int)fly) {
+                if (blocked(grid[ni])) {
+                    continue;
+                }
+                if (occupied(view, nx, ny, (int)flx, (int)fly, (int)tlx, (int)tly)) {
+                    continue;
+                }
             }
-            if (occupied(view, nx, ny, (int)flx, (int)fly, (int)tlx, (int)tly)) {
-                continue;
-            }
-            parent[ni] = cur;
+            dist[ni] = dist[cur] + 1;
             queue[qt++] = ni;
         }
     }
-    if (found < 0) {
+    start = (int)fly * (int)width + (int)flx;
+    if (dist[start] < 0) {
         return 2;
     }
-    {
-        int cur = found;
-        int prev = parent[cur];
-        int guard = 0;
-        while (prev != start && guard++ < GRID * GRID) {
-            cur = prev;
-            prev = parent[cur];
+    line_x = to_x - from_x;
+    line_y = to_y - from_y;
+    for (x = 0; x < 4; x++) {
+        int nx = (int)flx + dxs[x];
+        int ny = (int)fly + dys[x];
+        int ni;
+        int cross;
+        int span;
+        if (nx < 0 || ny < 0 || nx >= (int)width || ny >= (int)height) {
+            continue;
         }
-        if (prev != start) {
-            return 2;
+        ni = ny * (int)width + nx;
+        if (dist[ni] < 0 || dist[ni] != dist[start] - 1) {
+            continue;
         }
-        {
-            int dx = (cur % (int)width) - (int)flx;
-            int dy = (cur / (int)width) - (int)fly;
-            int d;
-            for (d = 0; d < 4; d++) {
-                if (dxs[d] == dx && dys[d] == dy) {
-                    fill_step(out, acts[d]);
-                    return 0;
-                }
-            }
+        cross = (int)line_x * dys[x] - (int)line_y * dxs[x];
+        if (cross < 0) {
+            cross = -cross;
+        }
+        span = dxs[x] != 0 ? (line_x < 0 ? -(int)line_x : (int)line_x)
+                           : (line_y < 0 ? -(int)line_y : (int)line_y);
+        if (best < 0 || cross < best_cross || (cross == best_cross && span < best_span)) {
+            best = (int)x;
+            best_cross = cross;
+            best_span = span;
         }
     }
-    return 2;
+    if (best < 0) {
+        return 2;
+    }
+    fill_step(out, acts[best]);
+    return 0;
 }
 
 static int action_listed(const struct agent_observed *view, uint16_t id) {
