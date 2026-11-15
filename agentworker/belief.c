@@ -822,7 +822,8 @@ int belief_cache_paint(const struct belief_cache *map, int32_t view_x, int32_t v
 }
 
 int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t from_x,
-			 int32_t from_y, uint64_t *object_id, int32_t *x, int32_t *y)
+			 int32_t from_y, uint32_t required, uint64_t *object_id, int32_t *x,
+			 int32_t *y)
 {
 	uint32_t i;
 	int have = 0;
@@ -845,6 +846,8 @@ int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t
 		int64_t dist;
 
 		if (designation != 0 && obj->designation_id != designation)
+			continue;
+		if (required != 0 && (obj->flags & required) != required)
 			continue;
 		dx = (int64_t)obj->x - (int64_t)from_x;
 		dy = (int64_t)obj->y - (int64_t)from_y;

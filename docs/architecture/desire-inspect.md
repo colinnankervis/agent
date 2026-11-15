@@ -6,13 +6,17 @@ frames. Lisp decides what to do with them.
 ## Aliens
 
 - agent_desire (inbound). Called when a PROTO_VIEW_DESIRE arrives
-  on the caste socket. Arguments: correlation token, goal,
-  constraints, compulsion. The C-layer demuxes by actor_id before
-  the call.
-- agent_inspect (outbound). Lisp calls it to emit a PROTO_VIEW_INSPECT.
-  Arguments: to_account, kind, correlation_token, body. The C-layer
-  sets from_actor_id from the body and writes the frame on the
-  caste socket.
+  on the caste socket. The call is on lisp-main. Arguments:
+  correlation token, goal, a counted list of constraint strings,
+  and compulsion. Lisp does not receive a raw byte region. The
+  C-layer demuxes by actor_id before the call.
+- agent_inspect (outbound). Lisp passes the actor id of the unit
+  that is emitting the inspect, then to_account, kind, correlation
+  token, and body. The C-layer sets from_actor_id from that
+  argument when the body is admitted on this connection, and writes
+  the frame on the caste socket. An empty roster, a body that is
+  not admitted, a bad length, or a full outbound queue writes
+  nothing and returns non-zero.
 
 ## First cut (C-layer only)
 

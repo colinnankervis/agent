@@ -1,7 +1,8 @@
-;;;; Deer and hall. One command per actor per generation. Every ready
-;;;; body is visited. Designations 10 and 20 are the ruleset5 names for
-;;;; this scene. Goals come from find-nearest at this body's cell.
-;;;; The C layer uses the belief map when the connection has one.
+;;;; Deer and hall. One command per actor per generation. Every admitted
+;;;; body is visited, up to the spawn cap. A send that does not stage
+;;;; does not hold that body. Designations 10 and 20 are the ruleset5
+;;;; names for this scene. Goals come from find-nearest at this body's
+;;;; cell. The C layer uses the belief map when the connection has one.
 (in-package #:agent-lisp)
 
 (defvar *harvest-defs* nil
@@ -297,6 +298,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (designation (sb-alien:unsigned 32))
         (from-x sb-alien:int)
         (from-y sb-alien:int)
+        (required (sb-alien:unsigned 32))
         (object-id (* (sb-alien:unsigned 64)))
         (x (* sb-alien:int))
         (y (* sb-alien:int)))
@@ -492,6 +494,9 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (locate-source
          (cond ((and (> carrying 0) (sketch-binding '?store))
                 (setf (sketch-cursor) 'request-return))
+               ((> carrying 0)
+                (setf verb "idle" rc 2)
+                (return))
                ((sketch-binding '?source)
                 (setf (sketch-cursor) 'request-travel))
                (t
@@ -511,8 +516,16 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (setf verb "move-to" id deer-id)
                 (note-request "move-to" deer-id)
                 (setf rc (send-capability *outstanding* *body-actor*))
-                (when (= rc 2)
-                  (note-reject "no-route" deer-id))
+                ;; 0 is staged and waits for its echo. 1 is already on
+                ;; the goal, and nothing was staged. Any other code
+                ;; staged nothing, so the next think must be able to send.
+                (cond ((= rc 1)
+                       (note-done)
+                       (setf (sketch-cursor) 'acquire))
+                      ((= rc 2)
+                       (note-reject "no-route" deer-id))
+                      ((/= rc 0)
+                       (note-done)))
                 (return))))
         (acquire
          (cond ((null (sketch-binding '?source))
@@ -532,7 +545,9 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                       ((= rc 4)
                        (note-reject "unknown" (or (sketch-binding '?source) 0))
                        (incf (getf *sketch* :retry-count))
-                       (setf (sketch-cursor) 'locate-source)))
+                       (setf (sketch-cursor) 'locate-source))
+                      (t
+                       (note-done)))
                 (return))))
         (request-return
          (cond ((null (sketch-binding '?store))
@@ -546,8 +561,13 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (setf verb "move-to" id hall-id)
                 (note-request "move-to" hall-id)
                 (setf rc (send-capability *outstanding* *body-actor*))
-                (when (= rc 2)
-                  (note-reject "no-route" hall-id))
+                (cond ((= rc 1)
+                       (note-done)
+                       (setf (sketch-cursor) 'deposit))
+                      ((= rc 2)
+                       (note-reject "no-route" hall-id))
+                      ((/= rc 0)
+                       (note-done)))
                 (return))
                (t
                 (note-done)
@@ -570,10 +590,12 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (setf verb "deposit" id (aref *cargo* 0))
                 (note-request "deposit" (aref *cargo* 0))
                 (setf rc (send-capability *outstanding* *body-actor*))
-                (when (= rc 4)
-                  (note-reject "unknown" (or (sketch-binding '?store) 0))
-                  (incf (getf *sketch* :retry-count))
-                  (setf (sketch-cursor) 'locate-source))
+                (cond ((= rc 4)
+                       (note-reject "unknown" (or (sketch-binding '?store) 0))
+                       (incf (getf *sketch* :retry-count))
+                       (setf (sketch-cursor) 'locate-source))
+                      ((/= rc 0)
+                       (note-done)))
                 (return))))
         (evaluate-goal
          (setf (sketch-cursor)
@@ -612,10 +634,16 @@ alien definitions twice in this image loses an SBCL GC invariant.")
   (declare (optimize (speed 0) (safety 1) (compilation-speed 3)))
   (the integer (+ (the integer value) 0)))
 
+(defconstant +spawn-cap+ 16
+  "PROTO_ACTOR_CAP. spawnunit of this caste returns full past this.")
+
+(defconstant +takes-one+ 1
+  "PROTO_OBJECT_TAKES_ONE. A hall that will take one more quantity-1 item.")
+
 (defun read-admission (row)
   ;; Slots are stable. A hole returns 1 and is not a living body.
   (let ((admission nil))
-    (dotimes (i 16)
+    (dotimes (i +spawn-cap+)
       (sb-alien:with-alien ((actor (sb-alien:unsigned 64) 0)
                             (object (sb-alien:unsigned 64) 0))
         (when (zerop (%roster-at-slot *think-slot* i
@@ -636,11 +664,11 @@ alien definitions twice in this image loses an SBCL GC invariant.")
           (setf sx x sy y))))
     (values sx sy)))
 
-(defun nearest-goal (designation x y)
+(defun nearest-goal (designation x y required)
   (sb-alien:with-alien ((id (sb-alien:unsigned 64) 0)
                         (tx sb-alien:int 0)
                         (ty sb-alien:int 0))
-    (if (zerop (%find-nearest-slot *think-slot* designation x y
+    (if (zerop (%find-nearest-slot *think-slot* designation x y required
                                    (sb-alien:addr id)
                                    (sb-alien:addr tx)
                                    (sb-alien:addr ty)))
@@ -687,8 +715,9 @@ alien definitions twice in this image loses an SBCL GC invariant.")
           (multiple-value-bind (sx sy) (actor-at (lisp-int count) actor)
             (when (null sx)
               (return-from think-body nil))
-            (multiple-value-bind (deer-id deer-x deer-y) (nearest-goal 10 sx sy)
-              (multiple-value-bind (hall-id hall-x hall-y) (nearest-goal 20 sx sy)
+            (multiple-value-bind (deer-id deer-x deer-y) (nearest-goal 10 sx sy 0)
+              (multiple-value-bind (hall-id hall-x hall-y)
+                  (nearest-goal 20 sx sy +takes-one+)
                 (call-body row actor sx sy (lisp-int ccount) nil (lisp-int ccount)
                            deer-id deer-x deer-y hall-id hall-x hall-y)))))
       (setf (harvest-body-seen body) *seen*))))
@@ -726,7 +755,70 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (copy-seq (sb-alien:cast buf sb-alien:c-string))
         "")))
 
+(defun desire-octets (ptr len)
+  (let ((out (make-string len)))
+    (dotimes (i len out)
+      (setf (char out i)
+            (code-char (if (sb-alien:null-alien ptr)
+                           0
+                           (sb-alien:deref ptr i)))))))
+
+(defun desire-symbols (n lens ptrs)
+  (let (out)
+    (dotimes (i n)
+      (push (desire-octets (sb-alien:deref ptrs i) (sb-alien:deref lens i)) out))
+    (nreverse out)))
+
+(sb-alien:define-alien-callable agent-desire-cb sb-alien:void
+    ((token (* (sb-alien:unsigned 8)))
+     (token-len (sb-alien:unsigned 16))
+     (goal (* (sb-alien:unsigned 8)))
+     (goal-len (sb-alien:unsigned 16))
+     (n (sb-alien:unsigned 16))
+     (lens (* (sb-alien:unsigned 16)))
+     (ptrs (* (* (sb-alien:unsigned 8))))
+     (compulsion (sb-alien:unsigned 8)))
+  (when (fboundp 'agent-desire)
+    (agent-desire (desire-octets token token-len)
+                  (desire-octets goal goal-len)
+                  (if (zerop n)
+                      nil
+                      (desire-symbols n lens ptrs))
+                  compulsion)))
+
+(sb-alien:define-alien-routine ("agent_desire_bind" %desire-bind) sb-alien:int
+  (fn sb-alien:system-area-pointer))
+
+(%desire-bind (sb-alien:alien-sap
+               (sb-alien:alien-callable-function 'agent-desire-cb)))
+
+(sb-alien:define-alien-routine ("agent_inspect_slot" %inspect-slot) sb-alien:int
+  (slot sb-alien:int)
+  (actor-id (sb-alien:unsigned 64))
+  (to-account (sb-alien:unsigned 64))
+  (kind sb-alien:int)
+  (token (* (sb-alien:unsigned 8)))
+  (token-len (sb-alien:unsigned 32))
+  (body (* (sb-alien:unsigned 8)))
+  (body-len (sb-alien:unsigned 32)))
+
 SCRIPT-BODY|#
+(defun desire-log-text (text)
+  (map 'string
+       (lambda (ch)
+         (let ((code (char-code ch)))
+           (if (or (< code 32) (> code 126)) #\. ch)))
+       (or text "")))
+
+(defun agent-desire (token goal constraints compulsion)
+  (%agent-log 1
+              (format nil "desire ~A goal ~A constraints ~A compulsion ~D"
+                      (desire-log-text token)
+                      (desire-log-text goal)
+                      (desire-log-text
+                       (format nil "~{~A~^ ~}"
+                               (mapcar #'desire-log-text constraints)))
+                      compulsion)))
 (let ((slot (%load-slot))
       (caste (%load-caste))
       (identity (load-identity-string)))

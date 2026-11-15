@@ -41,7 +41,7 @@ static void fill_window(struct agent_observed *view, uint64_t generation)
 		}
 	}
 	view->cell_count = i;
-	view->object_count = 2;
+	view->object_count = 4;
 	view->objects[0].object_id = 100;
 	view->objects[0].actor_id = 5;
 	view->objects[0].x = 1;
@@ -51,6 +51,15 @@ static void fill_window(struct agent_observed *view, uint64_t generation)
 	view->objects[1].x = 2;
 	view->objects[1].y = 1;
 	view->objects[1].designation_id = 7;
+	view->objects[2].object_id = 40;
+	view->objects[2].x = 1;
+	view->objects[2].y = 2;
+	view->objects[2].designation_id = 20;
+	view->objects[3].object_id = 41;
+	view->objects[3].x = 1;
+	view->objects[3].y = 4;
+	view->objects[3].designation_id = 20;
+	view->objects[3].flags = (uint32_t)PROTO_OBJECT_TAKES_ONE;
 }
 
 static uint32_t build_image(uint8_t *buf, uint32_t cap)
@@ -58,7 +67,7 @@ static uint32_t build_image(uint8_t *buf, uint32_t cap)
 	struct proto_view_snapshot snap;
 	struct proto_view6_window win;
 	struct proto_view_names names;
-	struct proto_map_object objs[5];
+	struct proto_map_object objs[7];
 	uint32_t n = 0;
 	uint32_t y;
 	uint32_t x;
@@ -69,7 +78,7 @@ static uint32_t build_image(uint8_t *buf, uint32_t cap)
 	memset(&names, 0, sizeof names);
 	memset(objs, 0, sizeof objs);
 	snap.cell_count = 16u * 12u;
-	snap.object_count = 5;
+	snap.object_count = 7;
 	snap.ruleset_id = 6;
 	win.world_gen = 4;
 	objs[0].object_id = 100;
@@ -93,6 +102,15 @@ static uint32_t build_image(uint8_t *buf, uint32_t cap)
 	objs[4].x = 3;
 	objs[4].y = 1;
 	objs[4].designation_id = 8;
+	objs[5].object_id = 40;
+	objs[5].x = 1;
+	objs[5].y = 2;
+	objs[5].designation_id = 20;
+	objs[6].object_id = 41;
+	objs[6].x = 1;
+	objs[6].y = 4;
+	objs[6].designation_id = 20;
+	objs[6].flags = (uint32_t)PROTO_OBJECT_TAKES_ONE;
 	need = (uint32_t)sizeof snap + (uint32_t)sizeof win +
 	       snap.cell_count * (uint32_t)sizeof(struct proto_map6_cell) +
 	       (uint32_t)sizeof objs + (uint32_t)sizeof names;
@@ -155,10 +173,14 @@ int main(void)
 	expect(agent_belief_forget_slot(0, 11) == 0, "forget with no cache");
 	expect(agent_acquire_target(10, &id, &x, &y) == 1, "no deer in the 9x9");
 	expect_hit(agent_acquire_target, 7, 10, 2, 1, "near target from the viewport");
-	expect(agent_find_nearest(10, 1, 1, &id, &x, &y) == 1, "no deer from a cell");
-	rc = agent_find_nearest(7, 1, 1, &id, &x, &y);
+	expect(agent_find_nearest(10, 1, 1, 0, &id, &x, &y) == 1, "no deer from a cell");
+	rc = agent_find_nearest(7, 1, 1, 0, &id, &x, &y);
 	expect(rc == 0 && id == 10 && x == 2 && y == 1, "near find from the viewport");
-	expect(agent_find_nearest(8, 1, 1, &id, &x, &y) == 1, "tie pair is not in the 9x9");
+	expect(agent_find_nearest(8, 1, 1, 0, &id, &x, &y) == 1, "tie pair is not in the 9x9");
+	rc = agent_find_nearest(20, 1, 1, 0, &id, &x, &y);
+	expect(rc == 0 && id == 40 && x == 1 && y == 2, "mask 0 keeps the nearer hall");
+	rc = agent_find_nearest(20, 1, 1, (uint32_t)PROTO_OBJECT_TAKES_ONE, &id, &x, &y);
+	expect(rc == 0 && id == 41 && x == 1 && y == 4, "viewport mask skips the nearer hall");
 
 	expect(agent_belief_open(0) == 1, "open cache");
 	expect(agent_belief_ready(0) == 0, "not ready before the image");
@@ -171,8 +193,12 @@ int main(void)
 
 	expect_hit(agent_acquire_target, 10, 11, 15, 10, "deer outside the 9x9");
 	expect_hit(agent_acquire_target, 7, 10, 2, 1, "near target still the viewport body");
-	rc = agent_find_nearest(8, 1, 1, &id, &x, &y);
+	rc = agent_find_nearest(8, 1, 1, 0, &id, &x, &y);
 	expect(rc == 0 && id == 20 && x == 1 && y == 3, "tie keeps the lower id");
+	rc = agent_find_nearest(20, 1, 1, 0, &id, &x, &y);
+	expect(rc == 0 && id == 40 && x == 1 && y == 2, "cache mask 0 keeps the nearer hall");
+	rc = agent_find_nearest(20, 1, 1, (uint32_t)PROTO_OBJECT_TAKES_ONE, &id, &x, &y);
+	expect(rc == 0 && id == 41 && x == 1 && y == 4, "cache mask skips the nearer hall");
 
 	view.world_gen = 99;
 	expect(agent_belief_merge_observed(0, &view) == -1, "world_gen mismatch");
@@ -189,16 +215,16 @@ int main(void)
 	view.objects[2].x = 8;
 	view.objects[2].y = 8;
 	view.objects[2].designation_id = 12;
-	expect(agent_find_nearest(12, 1, 1, &id, &x, &y) == 1, "new body is not in the cache yet");
+	expect(agent_find_nearest(12, 1, 1, 0, &id, &x, &y) == 1, "new body is not in the cache yet");
 	expect(agent_view_publish(&view) == 0, "publish the new body");
-	expect(agent_find_nearest(12, 1, 1, &id, &x, &y) == 1, "cache ignores the live 9x9");
+	expect(agent_find_nearest(12, 1, 1, 0, &id, &x, &y) == 1, "cache ignores the live 9x9");
 	expect(agent_belief_merge_observed(0, &view) == 0, "merge the viewport");
-	rc = agent_find_nearest(12, 1, 1, &id, &x, &y);
+	rc = agent_find_nearest(12, 1, 1, 0, &id, &x, &y);
 	expect(rc == 0 && id == 30 && x == 8 && y == 8, "merged body");
 	expect_hit(agent_acquire_target, 10, 11, 15, 10, "outside body survives the merge");
 	expect(agent_belief_forget_slot(0, 11) == 0, "forget the outside deer");
 	expect(agent_acquire_target(10, &id, &x, &y) == 1, "forgotten deer is gone");
-	rc = agent_find_nearest_slot(0, 7, 1, 1, &id, &x, &y);
+	rc = agent_find_nearest_slot(0, 7, 1, 1, 0, &id, &x, &y);
 	expect(rc == 0 && id == 10 && x == 2 && y == 1, "slot search still sees the near body");
 
 	agent_belief_saw_other(1);

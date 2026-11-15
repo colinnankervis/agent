@@ -196,7 +196,9 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     struct proto_view_affords affords;
     struct proto_view_afford_actor actor;
     struct proto_view_afford_action act;
+    struct proto_view_afford_action deposit_act;
     struct proto_afford_target target;
+    struct proto_afford_target deposit_target;
     struct proto_view_cargo cargo;
     struct proto_view_cargo_item item;
     struct proto_view_actions actions;
@@ -233,7 +235,11 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     affords.actor_count = 1;
     memset(&actor, 0, sizeof actor);
     actor.actor_id = unit;
-    actor.action_count = 1;
+    /* Legal actions are rebuilt from affordances. Harvest is always
+     * offered. Deposit is offered once this body is carrying, aimed
+     * at the cargo item on the hall cell.
+     */
+    actor.action_count = have_cargo ? 2u : 1u;
     memset(&act, 0, sizeof act);
     act.action_id = PROTO_ACTION_HARVEST;
     act.target_count = 1;
@@ -241,6 +247,13 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     target.entity_id = 200;
     target.x = 8;
     target.y = 1;
+    memset(&deposit_act, 0, sizeof deposit_act);
+    deposit_act.action_id = (uint16_t)PROTO_ACTION_DEPOSIT;
+    deposit_act.target_count = 1;
+    memset(&deposit_target, 0, sizeof deposit_target);
+    deposit_target.entity_id = 400;
+    deposit_target.x = 0;
+    deposit_target.y = 0;
     memset(&cargo, 0, sizeof cargo);
     cargo.account_id = unit;
     cargo.count = have_cargo ? 1u : 0u;
@@ -264,8 +277,15 @@ static int send_view(int fd, uint64_t account, int with_deer) {
         send_all(fd, &affords, sizeof affords) != 0 ||
         send_all(fd, &actor, sizeof actor) != 0 ||
         send_all(fd, &act, sizeof act) != 0 ||
-        send_all(fd, &target, sizeof target) != 0 ||
-        send_all(fd, &cargo, sizeof cargo) != 0) {
+        send_all(fd, &target, sizeof target) != 0) {
+        return -1;
+    }
+    if (have_cargo &&
+        (send_all(fd, &deposit_act, sizeof deposit_act) != 0 ||
+         send_all(fd, &deposit_target, sizeof deposit_target) != 0)) {
+        return -1;
+    }
+    if (send_all(fd, &cargo, sizeof cargo) != 0) {
         return -1;
     }
     if (have_cargo && send_all(fd, &item, sizeof item) != 0) {
@@ -343,6 +363,8 @@ static int send_object_replace(int fd, uint64_t account, uint64_t gen, uint64_t 
 /* One matching delta, then one whose base is stale. The worker asks
  * for a full snapshot once.
  */
+static int take_commands(int fd, uint32_t nbytes, uint64_t account, int apply, int *rc_out);
+
 static int run_delta(int fd, uint64_t account) {
     int requests = 0;
     int64_t deadline = mono_ms() + 5000;
@@ -384,6 +406,12 @@ static int run_delta(int fd, uint64_t account) {
             return -1;
         }
         if (frame.type == PROTO_VIEW_HEARTBEAT && frame.nbytes == 0) {
+            continue;
+        }
+        if (frame.type == PROTO_VIEW_COMMANDS) {
+            if (take_commands(fd, frame.nbytes, account, 0, NULL) != 0) {
+                return -1;
+            }
             continue;
         }
         if (frame.type == PROTO_VIEW_COMMAND && frame.nbytes == sizeof(struct proto_view_command)) {
@@ -445,6 +473,24 @@ static int send_no_target(int fd, const struct proto_action *action) {
     if (n != 0) {
         memcpy(body.resume_token, action->resume_token, n);
     }
+    return send_frame(fd, PROTO_VIEW_RESULT, &body, sizeof body);
+}
+
+/* An applied capability. The token is the one the worker sent, so
+ * the echo matches and does not add a resume-echo mismatch. */
+static int send_ok_echo(int fd, uint64_t actor, uint64_t target, const char *token) {
+    struct proto_view_result body;
+    size_t len = strlen(token);
+    memset(&body, 0, sizeof body);
+    body.actor_id = actor;
+    body.target_id = target;
+    body.action_id = (uint16_t)PROTO_ACTION_CAPABILITY;
+    body.result_code = (uint16_t)PROTO_RESULT_OK;
+    if (len == 0 || len > PROTO_RESUME_TOKEN_MAX) {
+        return -1;
+    }
+    body.token_len = (uint16_t)len;
+    memcpy(body.resume_token, token, len);
     return send_frame(fd, PROTO_VIEW_RESULT, &body, sizeof body);
 }
 
@@ -723,21 +769,121 @@ static int handle_capability(int fd, const uint8_t *text, uint32_t n, uint64_t a
         ay = ny;
         generation++;
         sim_tick++;
+        if (send_ok_echo(fd, header.actor_id, target, token) != 0) {
+            return -1;
+        }
         return send_view(fd, account, deer_present);
     }
     if (strcmp(afford, "harvest") == 0) {
         have_cargo = 1;
         generation++;
         sim_tick++;
+        if (send_ok_echo(fd, header.actor_id, target, token) != 0) {
+            return -1;
+        }
         return send_view(fd, account, deer_present);
     }
     if (strcmp(afford, "deposit") == 0) {
+        if (send_ok_echo(fd, header.actor_id, target, token) != 0) {
+            return -1;
+        }
         printf("done\n");
         fflush(stdout);
         return 1;
     }
     fprintf(stderr, "fixture: unknown affordance %s\n", afford);
     return -1;
+}
+
+/* Header plus sixteen entries, each a command entry and a sexp. */
+#define FIXTURE_COMMANDS_MAX \
+    ((uint32_t)sizeof(struct proto_view_commands) + \
+     PROTO_ACTOR_CAP * ((uint32_t)sizeof(struct proto_view_command_entry) + \
+                        PROTO_CAPABILITY_MAX))
+
+/* One PROTO_VIEW_COMMANDS payload is already framed. Each entry's
+ * actor header is the tail of proto_view_command_entry and the
+ * s-expression follows it, which is the caste capability
+ * handle_capability reads. apply 0 checks the lengths and drops
+ * the bytes. A positive handle_capability result is kept in rc_out.
+ */
+static int take_commands(int fd, uint32_t nbytes, uint64_t account, int apply, int *rc_out) {
+    uint8_t *raw;
+    struct proto_view_commands hdr;
+    uint32_t off;
+    uint32_t i;
+    int rc = 0;
+
+    if (rc_out != NULL) {
+        *rc_out = 0;
+    }
+    if (nbytes < (uint32_t)sizeof hdr || nbytes > FIXTURE_COMMANDS_MAX) {
+        fprintf(stderr, "fixture: bad commands\n");
+        return -1;
+    }
+    raw = malloc(nbytes);
+    if (raw == NULL) {
+        return -1;
+    }
+    if (read_full(fd, raw, nbytes) != 0) {
+        free(raw);
+        return -1;
+    }
+    memset(&hdr, 0, sizeof hdr);
+    memcpy(&hdr, raw, sizeof hdr);
+    if (hdr.reserved != 0 || hdr.count == 0 || hdr.count > PROTO_ACTOR_CAP) {
+        fprintf(stderr, "fixture: bad commands\n");
+        free(raw);
+        return -1;
+    }
+    off = (uint32_t)sizeof hdr;
+    for (i = 0; i < hdr.count; i++) {
+        struct proto_view_command_entry entry;
+        const uint8_t *span;
+        int one;
+
+        if (off + (uint32_t)sizeof entry > nbytes) {
+            fprintf(stderr, "fixture: bad commands\n");
+            free(raw);
+            return -1;
+        }
+        span = raw + off;
+        memset(&entry, 0, sizeof entry);
+        memcpy(&entry, span, sizeof entry);
+        off += (uint32_t)sizeof entry;
+        if (entry.reserved != 0 ||
+            entry.header.magic != PROTO_CAPABILITY_ACTOR_MAGIC ||
+            entry.header.reserved != 0 ||
+            entry.nbytes == 0 || entry.nbytes > PROTO_CAPABILITY_MAX ||
+            off + entry.nbytes > nbytes) {
+            fprintf(stderr, "fixture: bad commands\n");
+            free(raw);
+            return -1;
+        }
+        if (apply) {
+            one = handle_capability(fd,
+                                    span + offsetof(struct proto_view_command_entry, header),
+                                    (uint32_t)sizeof entry.header + entry.nbytes, account);
+            if (one < 0) {
+                free(raw);
+                return -1;
+            }
+            if (one > 0) {
+                rc = one;
+            }
+        }
+        off += entry.nbytes;
+    }
+    if (off != nbytes) {
+        fprintf(stderr, "fixture: bad commands\n");
+        free(raw);
+        return -1;
+    }
+    free(raw);
+    if (rc_out != NULL) {
+        *rc_out = rc;
+    }
+    return 0;
 }
 
 struct peer {
@@ -784,6 +930,14 @@ static int accept_agent(int lfd, struct peer *peer) {
         return -1;
     }
     if (send_hello(fd, account) != 0 || take_caste(fd) != 0) {
+        close(fd);
+        return -1;
+    }
+    /* Load waits until a post-hello frame marks the belief phase.
+     * A flag-clear session has no account frame. This heartbeat is
+     * that mark. The view still waits for go.
+     */
+    if (send_frame(fd, PROTO_VIEW_HEARTBEAT, NULL, 0) != 0) {
         close(fd);
         return -1;
     }
@@ -918,12 +1072,29 @@ static int run_two(int lfd) {
             if (frame.type == PROTO_VIEW_HEARTBEAT && frame.nbytes == 0) {
                 continue;
             }
-            if (frame.type != PROTO_VIEW_CAPABILITY || frame.nbytes == 0 ||
-                frame.nbytes > PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX) {
+            if (frame.type == PROTO_VIEW_COMMANDS) {
+                if (peers[i].done) {
+                    uint8_t junk[256];
+                    uint32_t left = frame.nbytes;
+                    while (left > 0) {
+                        size_t take = left < sizeof junk ? left : sizeof junk;
+                        if (read_full(peers[i].fd, junk, take) != 0) {
+                            return 1;
+                        }
+                        left -= (uint32_t)take;
+                    }
+                    continue;
+                }
+                scene_load(&peers[i].scene);
+                if (take_commands(peers[i].fd, frame.nbytes, peers[i].account, 1, &rc) != 0) {
+                    return 1;
+                }
+                scene_save(&peers[i].scene);
+            } else if (frame.type != PROTO_VIEW_CAPABILITY || frame.nbytes == 0 ||
+                       frame.nbytes > PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX) {
                 fprintf(stderr, "fixture: unexpected type %u\n", frame.type);
                 return 1;
-            }
-            {
+            } else {
                 uint8_t body[PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX];
                 if (read_full(peers[i].fd, body, frame.nbytes) != 0) {
                     return 1;
@@ -1018,6 +1189,13 @@ int main(int argc, char **argv) {
     if (send_hello(fd, account) != 0 || take_caste(fd) != 0) {
         return 1;
     }
+    /* Load waits until a post-hello frame marks the belief phase.
+     * A flag-clear session has no account frame. This heartbeat is
+     * that mark. The view still waits for go.
+     */
+    if (send_frame(fd, PROTO_VIEW_HEARTBEAT, NULL, 0) != 0) {
+        return 1;
+    }
     printf("hello\n");
     fflush(stdout);
     if (!fgets(line, sizeof line, stdin) || strncmp(line, "go", 2) != 0) {
@@ -1048,12 +1226,15 @@ int main(int argc, char **argv) {
         if (frame.type == PROTO_VIEW_HEARTBEAT && frame.nbytes == 0) {
             continue;
         }
-        if (frame.type != PROTO_VIEW_CAPABILITY || frame.nbytes == 0 ||
-            frame.nbytes > PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX) {
+        if (frame.type == PROTO_VIEW_COMMANDS) {
+            if (take_commands(fd, frame.nbytes, account, 1, &rc) != 0) {
+                return 1;
+            }
+        } else if (frame.type != PROTO_VIEW_CAPABILITY || frame.nbytes == 0 ||
+                   frame.nbytes > PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX) {
             fprintf(stderr, "fixture: unexpected type %u\n", frame.type);
             return 1;
-        }
-        {
+        } else {
             uint8_t body[PROTO_CAPABILITY_ACTOR_HEADER + PROTO_CAPABILITY_MAX];
             if (read_full(fd, body, frame.nbytes) != 0) {
                 return 1;

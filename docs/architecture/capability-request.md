@@ -15,5 +15,6 @@ Companion to protocol `docs/architecture/capability-request.md`.
 
 ## Done
 
-- Harvest completes via the s-expression path, one capability per published generation, round-robin across ready bodies.
-- One session annex, one applied action per tick. The header actor is the body the simulation steps.
+- Harvest completes via the s-expression path. One think visits every admitted body, up to the spawn cap (`PROTO_ACTOR_CAP`, 16). Each body sends at most one capability for that generation. Return 0 stays outstanding until the echo. Return 1 on a walk means the body is already on the goal, the request is dropped, and the cursor advances. Any other return staged nothing and drops the request, so the next think can send.
+- The worker holds one echo per body, up to that same cap, until the script drains the ring. A generation of sixteen results fits.
+- The session has one capability annex per actor, up to that same cap. The simulation applies every command already queued for the session. The header actor is the body that command steps.

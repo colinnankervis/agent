@@ -6,6 +6,7 @@
 
 #include "lisp_plane_internal.h"
 #include "agent_lisp.h"
+#include "desire.h"
 #include "layer.h"
 #include "log_line.h"
 
@@ -215,8 +216,11 @@ static void pull_replies(struct serve_ctx *ctx) {
 }
 
 static void pump(struct serve_ctx *ctx, int *progress) {
-    uint32_t accepted = pump_inbound(ctx);
-    uint32_t held = ctx->hold_n;
+    uint32_t accepted;
+    uint32_t held;
+    agent_desire_drain();
+    accepted = pump_inbound(ctx);
+    held = ctx->hold_n;
     write_hold(ctx);
     pull_replies(ctx);
     write_hold(ctx);

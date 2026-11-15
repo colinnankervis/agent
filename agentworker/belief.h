@@ -69,10 +69,13 @@ int belief_cache_paint(const struct belief_cache *map, int32_t view_x, int32_t v
 char belief_player_glyph(uint64_t object_id);
 
 /* 0 found. 1 none. Designation 0 matches any object.
- * Chebyshev distance. A tie keeps the lower object id.
+ * required 0 keeps every match. A non-zero required keeps objects
+ * that have every one of those bits. Chebyshev distance. A tie
+ * keeps the lower object id.
  */
 int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t from_x,
-			 int32_t from_y, uint64_t *object_id, int32_t *x, int32_t *y);
+			 int32_t from_y, uint32_t required, uint64_t *object_id, int32_t *x,
+			 int32_t *y);
 
 /* 0 always. A missing cache or a missing id drops nothing. */
 int belief_cache_forget(struct belief_cache *map, uint64_t object_id);
