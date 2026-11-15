@@ -334,8 +334,8 @@ int agent_belief_wait(int slot)
 	return -1;
 }
 
-static int search_view(uint32_t designation, int32_t from_x, int32_t from_y, uint64_t *object_id,
-		       int32_t *x, int32_t *y)
+static int search_view(uint32_t designation, int32_t from_x, int32_t from_y, uint32_t required,
+		       uint64_t *object_id, int32_t *x, int32_t *y)
 {
 	struct agent_observed view;
 	uint32_t i;
@@ -354,6 +354,8 @@ static int search_view(uint32_t designation, int32_t from_x, int32_t from_y, uin
 		int64_t dist;
 
 		if (designation != 0 && obj->designation_id != designation)
+			continue;
+		if (required != 0 && (obj->flags & required) != required)
 			continue;
 		dx = (int64_t)obj->x - (int64_t)from_x;
 		dy = (int64_t)obj->y - (int64_t)from_y;
@@ -378,8 +380,8 @@ static int search_view(uint32_t designation, int32_t from_x, int32_t from_y, uin
 	return 0;
 }
 
-int agent_find_nearest(uint32_t designation, int32_t from_x, int32_t from_y, uint64_t *object_id,
-		       int32_t *x, int32_t *y)
+int agent_find_nearest(uint32_t designation, int32_t from_x, int32_t from_y, uint32_t required,
+		       uint64_t *object_id, int32_t *x, int32_t *y)
 {
 	struct belief_slot *s;
 	struct belief_cache *map = NULL;
@@ -394,15 +396,15 @@ int agent_find_nearest(uint32_t designation, int32_t from_x, int32_t from_y, uin
 		if (s->phase == PHASE_READY && s->map != NULL)
 			map = s->map;
 		if (map != NULL) {
-			int rc = belief_cache_nearest(map, designation, from_x, from_y, object_id, x,
-						      y);
+			int rc = belief_cache_nearest(map, designation, from_x, from_y, required,
+						      object_id, x, y);
 
 			pthread_mutex_unlock(&s->mu);
 			return rc == 0 ? 0 : 1;
 		}
 		pthread_mutex_unlock(&s->mu);
 	}
-	return search_view(designation, from_x, from_y, object_id, x, y);
+	return search_view(designation, from_x, from_y, required, object_id, x, y);
 }
 
 int agent_acquire_target(uint32_t designation, uint64_t *object_id, int32_t *x, int32_t *y)
@@ -417,14 +419,14 @@ int agent_acquire_target(uint32_t designation, uint64_t *object_id, int32_t *x, 
 		return 1;
 	if (agent_self(&sx, &sy, &actor, &carrying, &generation) != 0)
 		return 1;
-	return agent_find_nearest(designation, sx, sy, object_id, x, y);
+	return agent_find_nearest(designation, sx, sy, 0, object_id, x, y);
 }
 
 int agent_find_nearest_slot(int slot, uint32_t designation, int32_t from_x, int32_t from_y,
-			    uint64_t *object_id, int32_t *x, int32_t *y)
+			    uint32_t required, uint64_t *object_id, int32_t *x, int32_t *y)
 {
 	agent_alien_slot_set(slot);
-	return agent_find_nearest(designation, from_x, from_y, object_id, x, y);
+	return agent_find_nearest(designation, from_x, from_y, required, object_id, x, y);
 }
 
 int agent_belief_forget_slot(int slot, uint64_t object_id)

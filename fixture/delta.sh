@@ -30,6 +30,7 @@ slots 1
 control-port 41732
 EOF
 cp lisp/scripts/harvest.lisp "$tmp/slice/agent/scripts/deer-01.lisp"
+cp lisp/scripts/harvest.fasl "$tmp/slice/agent/scripts/deer-01.fasl"
 : >/var/log/gamed/agent.slice.log || true
 
 coproc FIX { ./build/view_fixture "$tmp/trace" --delta; }

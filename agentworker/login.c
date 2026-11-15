@@ -3,6 +3,7 @@
    enter Lisp, MariaDB, or the ring. */
 #include "agent.h"
 #include "belief.h"
+#include "desire.h"
 #include "layer.h"
 #include "log_line.h"
 
@@ -47,11 +48,14 @@ enum {
     ST_BENTRY,
     ST_BPAY,
     ST_ACCOUNT,
-    ST_MAP
+    ST_MAP,
+    ST_DESIRE
 };
 
 #define SENT_CAP 32u
-#define ECHO_CAP 8u
+/* One publish can return one result for every body. A dropped echo
+   leaves that body in flight, and the script will not send for it again. */
+#define ECHO_CAP PROTO_ACTOR_CAP
 
 struct sent_token {
     uint16_t len;
@@ -119,6 +123,9 @@ struct conn_gate {
     size_t io_map_fill;
     size_t io_map_need;
     uint16_t io_map_kind;
+    uint8_t *io_desire_buf;
+    size_t io_desire_fill;
+    size_t io_desire_need;
     pthread_mutex_t echo_mu;
     struct sent_token sent_tok[SENT_CAP];
     uint32_t sent_i;
@@ -174,6 +181,9 @@ static struct conn_gate *io_gate(void) {
 #define map_fill (io_gate()->io_map_fill)
 #define map_need (io_gate()->io_map_need)
 #define map_kind (io_gate()->io_map_kind)
+#define desire_buf (io_gate()->io_desire_buf)
+#define desire_fill (io_gate()->io_desire_fill)
+#define desire_need (io_gate()->io_desire_need)
 
 static void publish_fd(void) {
     __atomic_store_n(&io_gate()->fd_pub, sock, __ATOMIC_RELEASE);
@@ -468,6 +478,39 @@ static int send_command(const struct agent_outbound *item) {
     }
 }
 
+/* 1 sent one inspect. 0 the queue is empty. -1 the write failed. */
+static int send_one_inspect(void) {
+    uint8_t *payload;
+    uint32_t n = 0;
+    int rc;
+    struct proto_frame frame;
+
+    payload = malloc(AGENT_ENVELOPE_MAX);
+    if (payload == NULL) {
+        return -1;
+    }
+    rc = agent_inspect_pop(agent_current_slot(), payload, AGENT_ENVELOPE_MAX, &n);
+    if (rc == 0) {
+        free(payload);
+        return 0;
+    }
+    if (rc < 0) {
+        free(payload);
+        return -1;
+    }
+    memset(&frame, 0, sizeof frame);
+    frame.magic = PROTO_VIEW_MAGIC;
+    frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
+    frame.type = (uint16_t)PROTO_VIEW_INSPECT;
+    frame.nbytes = n;
+    if (send_all(&frame, sizeof frame) != 0 || (n != 0 && send_all(payload, n) != 0)) {
+        free(payload);
+        return -1;
+    }
+    free(payload);
+    return 1;
+}
+
 static int drain_commands(void) {
     uint64_t kicked = 0;
     if (agent_command_fd() >= 0) {
@@ -476,11 +519,23 @@ static int drain_commands(void) {
     }
     for (;;) {
         struct agent_outbound item;
-        if (!agent_command_pop(&item)) {
-            return 0;
+        int did = 0;
+        int irc;
+        if (agent_command_pop(&item)) {
+            if (send_command(&item) != 0) {
+                return -1;
+            }
+            did = 1;
         }
-        if (send_command(&item) != 0) {
+        irc = send_one_inspect();
+        if (irc < 0) {
             return -1;
+        }
+        if (irc > 0) {
+            did = 1;
+        }
+        if (!did) {
+            return 0;
         }
     }
 }
@@ -1229,6 +1284,23 @@ static int drive(void) {
                 if (frame.nbytes > 65536u) {
                     return -1;
                 }
+            } else if (frame.type == PROTO_VIEW_DESIRE) {
+                if (frame.nbytes > AGENT_ENVELOPE_MAX) {
+                    skip_left = frame.nbytes;
+                    rx_state = ST_SKIP;
+                    continue;
+                }
+                free(desire_buf);
+                desire_buf = malloc(frame.nbytes == 0 ? 1u : frame.nbytes);
+                if (desire_buf == NULL) {
+                    skip_left = frame.nbytes;
+                    rx_state = ST_SKIP;
+                    continue;
+                }
+                desire_need = frame.nbytes;
+                desire_fill = 0;
+                rx_state = ST_DESIRE;
+                continue;
             } else {
                 return -1;
             }
@@ -1244,6 +1316,26 @@ static int drive(void) {
             if (skip_left > 0) {
                 return 0;
             }
+            rx_state = ST_FRAME;
+            continue;
+        }
+        if (rx_state == ST_DESIRE) {
+            size_t avail = rx_len - rx_off;
+            size_t need = desire_need - desire_fill;
+            size_t take = need < avail ? need : avail;
+            if (take != 0 && desire_buf != NULL) {
+                memcpy(desire_buf + desire_fill, rx_buf + rx_off, take);
+            }
+            rx_off += take;
+            desire_fill += take;
+            if (desire_fill < desire_need) {
+                return 0;
+            }
+            (void)agent_desire_offer(agent_current_slot(), desire_buf, (uint32_t)desire_need);
+            free(desire_buf);
+            desire_buf = NULL;
+            desire_fill = 0;
+            desire_need = 0;
             rx_state = ST_FRAME;
             continue;
         }
@@ -1675,6 +1767,10 @@ static void reset_io(void) {
     bundle_kind = 0;
     free(map_buf);
     map_buf = NULL;
+    free(desire_buf);
+    desire_buf = NULL;
+    desire_fill = 0;
+    desire_need = 0;
     map_fill = 0;
     map_need = 0;
     map_kind = 0;

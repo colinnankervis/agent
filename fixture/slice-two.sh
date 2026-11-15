@@ -31,7 +31,9 @@ slots 2
 control-port 41733
 EOF
 cp lisp/scripts/harvest.lisp "$tmp/slice/agent/scripts/harvester-01.lisp"
+cp lisp/scripts/harvest.fasl "$tmp/slice/agent/scripts/harvester-01.fasl"
 cp lisp/scripts/harvest.lisp "$tmp/slice/agent/scripts/harvester-02.lisp"
+cp lisp/scripts/harvest.fasl "$tmp/slice/agent/scripts/harvester-02.fasl"
 : >/var/log/gamed/agent.slice-two.log || true
 
 coproc FIX { ./build/view_fixture "$tmp/trace" --two; }

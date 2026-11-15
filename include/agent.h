@@ -138,18 +138,40 @@ int agent_load_identity(char *dst, int dst_len);
 int agent_take_clear(int *slot);
 
 /* 0 wrote an object and its cell. 1 none.
-   Designation 0 matches any object. The distance is Chebyshev.
-   A tie keeps the lower object id. A belief-map cache is searched
-   when this connection has one. Otherwise the published 9x9 is
-   searched. acquire-target measures from this connection's body. */
+   Designation 0 matches any object. required 0 keeps every match.
+   A non-zero required keeps objects that have every one of those
+   bits. The distance is Chebyshev. A tie keeps the lower object id.
+   A belief-map cache is searched when this connection has one.
+   Otherwise the published 9x9 is searched. acquire-target measures
+   from this connection's body and passes required 0. */
 int agent_acquire_target(uint32_t designation, uint64_t *object_id, int32_t *x, int32_t *y);
-int agent_find_nearest(uint32_t designation, int32_t from_x, int32_t from_y, uint64_t *object_id,
-                       int32_t *x, int32_t *y);
+int agent_find_nearest(uint32_t designation, int32_t from_x, int32_t from_y, uint32_t required,
+                       uint64_t *object_id, int32_t *x, int32_t *y);
 /* The slot forms select the think's connection. forget returns 0
    when the cache is absent or the id is already gone. */
 int agent_find_nearest_slot(int slot, uint32_t designation, int32_t from_x, int32_t from_y,
-                            uint64_t *object_id, int32_t *x, int32_t *y);
+                            uint32_t required, uint64_t *object_id, int32_t *x, int32_t *y);
 int agent_belief_forget_slot(int slot, uint64_t object_id);
+
+/* Inbound desire. The callback runs on lisp-main. The spans are valid
+ * only until it returns. lens and ptrs describe constraint_n symbols.
+ * A symbol may contain a zero byte. NULL unbinds. Returns 0. */
+typedef void (*agent_desire_fn)(const uint8_t *token, uint16_t token_len,
+                                const uint8_t *goal, uint16_t goal_len,
+                                uint16_t constraint_n, const uint16_t *lens,
+                                const uint8_t *const *ptrs, uint8_t compulsion);
+int agent_desire_bind(void *fn);
+
+/* 0 queued a PROTO_VIEW_INSPECT whose from_actor_id is actor_id.
+ * Non-zero writes nothing: empty roster, actor not admitted on this
+ * connection, bad length, or a full outbound queue. to_account 0 is
+ * still queued. The slot form selects the think's connection. */
+int agent_inspect(uint64_t actor_id, uint64_t to_account, int kind,
+                  const void *token, unsigned token_len,
+                  const void *body, unsigned body_len);
+int agent_inspect_slot(int slot, uint64_t actor_id, uint64_t to_account, int kind,
+                       const void *token, unsigned token_len,
+                       const void *body, unsigned body_len);
 
 #ifdef __cplusplus
 }

@@ -57,6 +57,9 @@ EXPORTS := \
 	-Wl,--export-dynamic-symbol=agent_find_nearest \
 	-Wl,--export-dynamic-symbol=agent_find_nearest_slot \
 	-Wl,--export-dynamic-symbol=agent_belief_forget_slot \
+	-Wl,--export-dynamic-symbol=agent_inspect \
+	-Wl,--export-dynamic-symbol=agent_inspect_slot \
+	-Wl,--export-dynamic-symbol=agent_desire_bind \
 	-Wl,--export-dynamic-symbol=agent_serve_loop \
 	-Wl,--export-dynamic-symbol=agent_lisp_pool_start_impl \
 	-Wl,--export-dynamic-symbol=agent_lisp_post_task_impl \
@@ -78,7 +81,8 @@ WORKER_OBJS := \
 	build/belief.o \
 	build/belief_use.o \
 	build/lisp_plane.o \
-	build/log_line.o
+	build/log_line.o \
+	build/desire.o
 
 .PHONY: all clean ring-test ruleset-test ruleset6-step-test slice fasl lisp-install
 
@@ -140,6 +144,12 @@ build/belief.o: agentworker/belief.c agentworker/belief.h | build
 
 build/belief_use.o: agentworker/belief_use.c agentworker/belief.h include/agent.h agentworker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/belief_use.c
+
+build/desire.o: agentworker/desire.c agentworker/desire.h include/agent.h agentworker/layer.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/desire.c
+
+build/desire_test: fixture/desire_test.c agentworker/desire.c agentworker/desire.h include/agent.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ fixture/desire_test.c agentworker/desire.c
 
 build/sbcl-nomain.o: | build
 	@if [ ! -f "$(SBCL_OBJECT)" ]; then \
