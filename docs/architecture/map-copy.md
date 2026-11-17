@@ -48,7 +48,7 @@ One `agentworker` is one process and one SBCL image. It has one view connection 
 
 - `agent_map_copy(dst, dst_len, width, height, generation)` copies the published grid. 0 means a new generation. 1 means unchanged, nothing published, or a bad buffer. The generation Lisp sees is the low 32 bits. `agent_map_copy_slot` sets the calling slot and then calls it. Harvest skips the think on 1.
 - `agent_view_objects`, `agent_self`, and `agent_view_cargo` copy the siblings from that same publish. `struct agent_object` is 32 bytes and `actor_id` is at offset 24. The slot-scoped object, cargo, roster, and self-actor reads are what the script uses for a named body.
-- `agent_command_capability_actor_slot` returns 0 queued, 1 in range, 2 no route, 3 full, or 4 not afforded. Move is not checked against the affordance table. Harvest and deposit are.
+- `agent_command_capability_actor_slot` returns 0 queued, 1 in range, 2 when the actor cell or the view is missing or the capability text is bad, 3 full, or 4 not afforded. A blocked window is queued. Move is not checked against the affordance table. Harvest and deposit are.
 - Enqueue takes a `proto_action` and wakes the socket thread through an eventfd. The socket thread drains and sends a `VEW1` command frame.
 - Lock order does not exist between `map_mu` and `send_mu`. Neither is taken while the other is held. `log_mu` is held with neither.
 - Generation tells the pool thread whether the Lisp array changed.

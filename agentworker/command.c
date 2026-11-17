@@ -504,18 +504,16 @@ int agent_command_capability_actor(uint64_t actor_id, const char *text, const ch
         int32_t tx = 0;
         int32_t ty = 0;
         struct proto_action probed;
-        /* An id outside this window is sent. The server resolves it
-         * on the live world. An id inside the window still needs a
-         * local step, or this returns 2 and sends nothing.
+        /* Already adjacent returns 1 and sends nothing. Any other
+         * local result, including a window with no step, is sent.
+         * The server searches the full map. An id outside this
+         * window skips the local search and is sent the same way.
          */
         if (find_object(&view, target, &tx, &ty)) {
             memset(&probed, 0, sizeof probed);
             rc = rules->next_step(&view, sx, sy, tx, ty, &probed);
             if (rc == 1) {
                 return 1;
-            }
-            if (rc != 0) {
-                return 2;
             }
         }
     } else if (harvest) {

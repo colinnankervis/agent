@@ -84,7 +84,7 @@ WORKER_OBJS := \
 	build/log_line.o \
 	build/desire.o
 
-.PHONY: all clean ring-test ruleset-test ruleset6-step-test slice fasl lisp-install
+.PHONY: all clean ring-test ruleset-test ruleset6-step-test slice fasl lisp-install route-test belief-test delta-test
 
 all: build/agenthost build/libruleset5.a build/agentworker build/agent.core build/view_fixture
 
@@ -250,6 +250,15 @@ build/belief_test: build/belief_test.o build/belief.o build/belief_use.o build/m
 
 belief-test: build/belief_test
 	./build/belief_test
+
+build/route_test.o: fixture/route_test.c agentworker/layer.h include/agent.h | build
+	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/route_test.c
+
+build/route_test: build/route_test.o build/command.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ build/route_test.o build/command.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
+
+route-test: build/route_test
+	./build/route_test
 
 clean:
 	rm -rf build
