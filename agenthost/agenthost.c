@@ -1,6 +1,7 @@
 /* Per-game supervisor. No SBCL, no view socket, no .key read.
    The control thread is the only publisher and the only consumer
-   of every ring. The logger thread inserts and does not touch them. */
+   of every ring. The logger thread inserts, reads occupancy, and
+   does not publish. */
 #include "lisp_plane.h"
 #include "login/login.h"
 #include "view/view.h"
@@ -305,6 +306,166 @@ static MYSQL *connect_game(void) {
     return db;
 }
 
+static uint32_t admin_threshold(uint32_t max_occ, uint32_t cap) {
+    uint32_t pct;
+
+    if (cap == 0) {
+        return 0;
+    }
+    pct = max_occ * 100u / cap;
+    if (pct >= 100u) {
+        return 100u;
+    }
+    if (pct >= 90u) {
+        return 90u;
+    }
+    if (pct >= 75u) {
+        return 75u;
+    }
+    if (pct >= 50u) {
+        return 50u;
+    }
+    if (pct >= 25u) {
+        return 25u;
+    }
+    return 0;
+}
+
+static MYSQL_STMT *admin_stmt;
+static MYSQL *admin_conn;
+static int admin_told;
+
+static void admin_fail(void) {
+    if (!admin_told) {
+        note("admin_log was not written\n");
+        admin_told = 1;
+    }
+}
+
+static void admin_detach(void) {
+    if (admin_stmt) {
+        mysql_stmt_close(admin_stmt);
+        admin_stmt = NULL;
+    }
+    admin_conn = NULL;
+}
+
+static int admin_insert(MYSQL *db, const char *region, uint32_t current, uint32_t max_occ,
+                        uint32_t thr) {
+    static const char sql[] =
+        "INSERT INTO admin_log "
+        "(process_name, region_name, current_occ, max_occ, threshold_pct) "
+        "VALUES (?,?,?,?,?)";
+    MYSQL_BIND b[5];
+    unsigned long plen;
+    unsigned long rlen;
+    char process[] = "agenthost";
+    uint32_t cur;
+    uint32_t mx;
+    unsigned char pct;
+
+    if (admin_conn != db) {
+        admin_detach();
+        admin_conn = db;
+    }
+    if (!admin_stmt) {
+        admin_stmt = mysql_stmt_init(db);
+        if (!admin_stmt) {
+            admin_conn = NULL;
+            return -1;
+        }
+        if (mysql_stmt_prepare(admin_stmt, sql, (unsigned long)(sizeof sql - 1)) != 0) {
+            mysql_stmt_close(admin_stmt);
+            admin_stmt = NULL;
+            admin_conn = NULL;
+            return -1;
+        }
+    }
+    plen = (unsigned long)strlen(process);
+    rlen = (unsigned long)strlen(region);
+    cur = current;
+    mx = max_occ;
+    pct = (unsigned char)thr;
+    memset(b, 0, sizeof b);
+    b[0].buffer_type = MYSQL_TYPE_STRING;
+    b[0].buffer = process;
+    b[0].buffer_length = plen;
+    b[0].length = &plen;
+    b[1].buffer_type = MYSQL_TYPE_STRING;
+    b[1].buffer = (char *)region;
+    b[1].buffer_length = rlen;
+    b[1].length = &rlen;
+    b[2].buffer_type = MYSQL_TYPE_LONG;
+    b[2].buffer = &cur;
+    b[2].is_unsigned = 1;
+    b[3].buffer_type = MYSQL_TYPE_LONG;
+    b[3].buffer = &mx;
+    b[3].is_unsigned = 1;
+    b[4].buffer_type = MYSQL_TYPE_TINY;
+    b[4].buffer = &pct;
+    b[4].is_unsigned = 1;
+    if (mysql_stmt_bind_param(admin_stmt, b) != 0 || mysql_stmt_execute(admin_stmt) != 0) {
+        mysql_stmt_close(admin_stmt);
+        admin_stmt = NULL;
+        admin_conn = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static int admin_live(MYSQL **db) {
+    if (*db && mysql_ping(*db) == 0) {
+        return 0;
+    }
+    admin_detach();
+    if (*db) {
+        mysql_close(*db);
+        *db = NULL;
+    }
+    *db = connect_game();
+    return *db ? 0 : -1;
+}
+
+static int admin_ring(MYSQL **db, int worker, int inbound, const char *which) {
+    uint32_t current = 0;
+    uint32_t max_occ = 0;
+    uint32_t last = 0;
+    uint32_t cap = 0;
+    uint32_t thr;
+    char region[32];
+
+    plane_admin_read(plane, worker, inbound, &current, &max_occ, &last, &cap);
+    thr = admin_threshold(max_occ, cap);
+    if (thr == 0 || thr <= last) {
+        return 0;
+    }
+    snprintf(region, sizeof region, "worker-%d-%s", worker, which);
+    if (admin_live(db) != 0 || admin_insert(*db, region, current, max_occ, thr) != 0) {
+        admin_fail();
+        return -1;
+    }
+    plane_admin_set_threshold(plane, worker, inbound, thr);
+    return 0;
+}
+
+static void admin_sample(MYSQL **db) {
+    int n;
+    int i;
+
+    if (!database[0] || !plane) {
+        return;
+    }
+    n = plane_worker_count(plane);
+    for (i = 0; i < n; i++) {
+        if (admin_ring(db, i, 1, "in") != 0) {
+            return;
+        }
+        if (admin_ring(db, i, 0, "out") != 0) {
+            return;
+        }
+    }
+}
+
 static void *logger_main(void *unused) {
     MYSQL *db = NULL;
     (void)unused;
@@ -319,17 +480,48 @@ static void *logger_main(void *unused) {
         struct hlog_slot slot;
         int have = 0;
         int stop;
+        int timed_out = 0;
 
         pthread_mutex_lock(&log_mu);
         while (log_count == 0 && !log_stop) {
-            pthread_cond_wait(&log_cv, &log_mu);
+            struct timespec ts;
+            int wr;
+
+            if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+                if (pthread_cond_wait(&log_cv, &log_mu) != 0) {
+                    pthread_mutex_unlock(&log_mu);
+                    goto logger_out;
+                }
+                continue;
+            }
+            ts.tv_nsec += 200000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec++;
+                ts.tv_nsec -= 1000000000L;
+            }
+            wr = pthread_cond_timedwait(&log_cv, &log_mu, &ts);
+            if (wr == ETIMEDOUT) {
+                if (log_count == 0 && !log_stop) {
+                    timed_out = 1;
+                    break;
+                }
+                continue;
+            }
+            if (wr != 0) {
+                pthread_mutex_unlock(&log_mu);
+                goto logger_out;
+            }
         }
         stop = log_stop;
-        if (log_count > 0) {
+        if (!timed_out && log_count > 0) {
             slot = log_q[log_head];
             have = 1;
         }
         pthread_mutex_unlock(&log_mu);
+        if (timed_out) {
+            admin_sample(&db);
+            continue;
+        }
         if (!have) {
             if (stop) {
                 break;
@@ -353,6 +545,7 @@ static void *logger_main(void *unused) {
                     break;
                 }
                 if (db) {
+                    admin_detach();
                     mysql_close(db);
                     db = NULL;
                 }
@@ -373,10 +566,15 @@ static void *logger_main(void *unused) {
         }
         stop = log_stop && log_count == 0;
         pthread_mutex_unlock(&log_mu);
+        if (!stop) {
+            admin_sample(&db);
+        }
         if (stop) {
             break;
         }
     }
+logger_out:
+    admin_detach();
     if (db) {
         mysql_close(db);
     }
