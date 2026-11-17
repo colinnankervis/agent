@@ -63,6 +63,10 @@ Each line from these two programs starts with the local time and the program nam
 
 Game-instance rows go to `<database>.agent_log`. Columns are `sim_tick`, `generation`, `event_kind`, `agent_id`, `caste_id`, `action`, `command`, `target`, `target_kind`, `comment`, `outcome`, and `created_at`. There is no `family_id`. A host row uses `agent_id` NULL, `caste_id` NULL, `sim_tick` 0, `generation` 0, `command` NULL, `target_kind` NULL, and `comment` NULL. `event_kind` `host` is action `start`, `stop`, or `reload`, with the game name in `target` and `ok` or `failed` in `outcome`. `event_kind` `worker` is action `spawn`, `ready`, `reap`, or `fail`, with the worker name in `target` and `target_kind` NULL. `outcome` is `ok` or the status text. The stderr line is kind, action, target, and outcome. A full host ring prints `agent_log dropped` once and does not insert `log_drop`. The worker's own logger is `docs/architecture/debug-log.md`.
 
+## Admin log
+
+The host's existing logger thread also samples the plane rings it owns. It reads each ring's `max_occupancy`, computes the highest threshold crossed, updates `last_threshold` when higher, and inserts an `admin_log` row. The control thread (producer) only updates `max_occupancy`. See `include/lisp_plane.h` and `protocol/docs/architecture/control-region.md`.
+
 ## Launchers
 
 `gamed` is the service. Its samples live in the master repository, `config/start-up/`. The environment it passes to the host is `PATH`, `SBCL_HOME`, `AGENT_LISP_CORE`, and `AGENT_LISP_WORKER`. The names the launcher exports are `AGENT_HOST`, `AGENT_WORKER`, `AGENT_CORE`, `AGENT_CNF`, `AGENT_CONFIG`, and `SBCL_HOME`. The sample account is `sim`. That account has to be able to read the `.key` files.
@@ -89,17 +93,4 @@ After HELLO the same socket speaks the view frames. The snapshot frame's `nbytes
 
 Living agents carry two components together. Halls, stores, terrain, loose items, deer, and corpses do not. A version-5 entity with neither component still loads. `OBJ5` stays version 5.
 
-Vitals are health, thirst, and hunger, each 0 through 100, stored as four bytes with a reserved byte. A new body starts at health 100, thirst 0, and hunger 0. No ruleset reads or writes those values. The published object is 40 bytes. `agent_mark` is 1 when both components are present. The three vital bytes and `actor_id` follow. A mark of 0 forces those fields to 0. The C layer reads them from its own object in the snapshot. It does not simulate decay. The cognitive schema's hunger desire is a different name and is not this byte.
-
-Identity is kind, `caste_id`, and `actor_id`. `family_id` stays in the 56-byte record and is written 0. A unit's kind is `PROTO_IDENTITY_AGENT` (2). `PROTO_IDENTITY_FAMILY` (3) is not planted and is not a unit route. The published object is still 40 bytes. Its `caste_id` at offset 28 is `caste.id`, or 0 when the body is not a caste unit. A unit `actor_id` is `PROTO_UNIT_ACTOR_BASE` plus the object id. The HELLO account is not that id.
-
-`release_actor` is the death hook. It frees the actor id in the simulation's account table, strips both components, and appends `PROTO_RESULT_RELEASED`. The body that remains is a non-agent. Position, designation, name, and inventory stay. Nothing in a tick calls the hook yet. The test is the caller. Communication forwards the result and does not close the socket and does not delete the row. The C layer consumes the release when a later cut sends it.
-
-## Out of scope
-
-- The cognitive model, BDI, genomes, plan sketches, and evolution.
-- A capability-request packet on the wire. The worker sends `proto_action`.
-- Fanning one script socket out by `actor_id`.
-- A third map buffer, a query path back into the image, and a live view reconnect.
-- Installing the samples and writing historian grants.
-- `dlopen`, a second ruleset id, and hot reload.
+Vitals are health, thirst, and hunger, each 0 through 100, stored as four bytes with a reserved byte. A new body starts at health 100, thirst 0, and hunger 0. No ruleset reads or writes those values. The published object is 40 bytes. `agent_mark` is 1 when both components are present. The three vital bytes and `actor_id` follow. A mark of 0 forces those fields to 0. The C layer reads them from its own object in the snapshot. It does not simulate decay. The cognitive schema's hunger desire is a different name and is not this byte
