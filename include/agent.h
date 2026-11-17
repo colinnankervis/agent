@@ -43,10 +43,11 @@ int agent_command_deposit(uint64_t object_id);
 int agent_command_harvest_token(uint64_t object_id, const char *token);
 int agent_command_deposit_token(uint64_t object_id, const char *token);
 
-/* 0 queued. move-to also returns 1 already in range and 2 no route.
-   harvest and deposit return 4 when not afforded. 3 the ring is full.
-   On success the only socket write is PROTO_VIEW_CAPABILITY.
-   actor_id is the body the header names. */
+/* 0 queued. move-to also returns 1 already in range, and 2 when the
+   actor cell or the view is missing or the text is bad. A blocked
+   window is still queued. harvest and deposit return 4 when not
+   afforded. 3 the ring is full. On success the only socket write is
+   PROTO_VIEW_CAPABILITY. actor_id is the body the header names. */
 int agent_command_capability_actor(uint64_t actor_id, const char *text,
                                    const char *affordance, uint64_t target,
                                    const char *token);
