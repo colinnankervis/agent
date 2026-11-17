@@ -50,6 +50,11 @@ extern "C" {
 #define PLANE_POOL_MAX 8
 #define PLANE_RING_CAP 1024
 
+/* The shared ring head in lisp_plane.c keeps max_occupancy at
+   offset 40 and last_threshold at offset 44. Tail stays at 64,
+   head at 128, and slots at 192. The producer updates
+   max_occupancy. The host logger updates last_threshold. */
+
 #define PLANE_OP_THINK 1 /* a = slot, b = routing id. name, key, and flags are 0. */
 /* Opcode 2 was PLANE_OP_START. It is not reused. */
 #define PLANE_OP_LOAD 3  /* a = slot, b = caste.id or 0, name = script, key = key file.
@@ -141,6 +146,16 @@ int plane_try_recv(struct plane *plane, int worker,
 
 int plane_stats(struct plane *plane, int worker, struct plane_sample *out);
 int plane_worker_count(const struct plane *plane);
+
+/* One worker ring. inbound selects host to worker. capacity is 0
+   when the plane is missing, the worker is reaped, or the ring is
+   not mapped. The read does not publish. The host logger is the
+   only writer of last_threshold. */
+void plane_admin_read(struct plane *plane, int worker, int inbound,
+                      uint32_t *current, uint32_t *max_occ, uint32_t *last,
+                      uint32_t *capacity);
+void plane_admin_set_threshold(struct plane *plane, int worker, int inbound,
+                               uint32_t threshold);
 
 /* Reaps workers. Idempotent. Startup/shutdown only. */
 int plane_stop(struct plane *plane);

@@ -46,7 +46,9 @@ struct plane_ring {
     uint32_t producer_live;
     uint32_t consumer_live;
     uint64_t consumer_id;
-    uint8_t _align_tail[24];
+    uint32_t max_occupancy; /* producer, sticky high-water */
+    uint32_t last_threshold; /* host logger, 0/25/50/75/90/100 */
+    uint8_t _align_tail[16];
     uint64_t tail;
     uint8_t _align_head[56];
     uint64_t head;
@@ -79,6 +81,8 @@ struct plane_control {
 };
 
 _Static_assert(sizeof(struct plane_msg) == 128, "plane_msg slot");
+_Static_assert(offsetof(struct plane_ring, max_occupancy) == 40, "ring high water");
+_Static_assert(offsetof(struct plane_ring, last_threshold) == 44, "ring threshold");
 _Static_assert(offsetof(struct plane_ring, tail) == 64, "ring tail line");
 _Static_assert(offsetof(struct plane_ring, head) == 128, "ring head line");
 _Static_assert(offsetof(struct plane_ring, slots) == 192, "ring slots");
@@ -229,6 +233,14 @@ int plane_ring_write(struct plane_ring *ring, const struct plane_msg *msgs,
     uint32_t nwrite = n < space ? n : space;
     for (uint32_t i = 0; i < nwrite; i++) {
         ring->slots[(tail + i) & ring->mask] = msgs[i];
+    }
+    {
+        uint32_t occ = used >= ring->capacity ? ring->capacity
+                                              : (uint32_t)used + nwrite;
+        uint32_t prev = __atomic_load_n(&ring->max_occupancy, __ATOMIC_RELAXED);
+        if (occ > prev) {
+            __atomic_store_n(&ring->max_occupancy, occ, __ATOMIC_RELAXED);
+        }
     }
     __atomic_store_n(&ring->tail, tail + nwrite, __ATOMIC_RELEASE);
     *wrote = nwrite;
@@ -1034,6 +1046,72 @@ int plane_stats(struct plane *plane, int worker, struct plane_sample *out) {
 
 int plane_worker_count(const struct plane *plane) {
     return plane ? plane->nworkers : 0;
+}
+
+static struct plane_ring *admin_ring(struct plane *plane, int worker, int inbound) {
+    struct plane_worker_slot *slot = slot_at(plane, worker);
+    if (!slot || slot->pid <= 0 || !slot->region) {
+        return NULL;
+    }
+    return inbound ? slot->region->inbound : slot->region->outbound;
+}
+
+void plane_admin_read(struct plane *plane, int worker, int inbound,
+                      uint32_t *current, uint32_t *max_occ, uint32_t *last,
+                      uint32_t *capacity) {
+    struct plane_ring *ring;
+    uint64_t tail;
+    uint64_t head;
+    uint64_t used;
+    uint32_t cap;
+
+    if (current) {
+        *current = 0;
+    }
+    if (max_occ) {
+        *max_occ = 0;
+    }
+    if (last) {
+        *last = 0;
+    }
+    if (capacity) {
+        *capacity = 0;
+    }
+    ring = admin_ring(plane, worker, inbound);
+    if (!ring) {
+        return;
+    }
+    cap = ring->capacity;
+    if (cap == 0) {
+        return;
+    }
+    tail = __atomic_load_n(&ring->tail, __ATOMIC_ACQUIRE);
+    head = __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
+    used = tail - head;
+    if (used > cap) {
+        used = cap;
+    }
+    if (current) {
+        *current = (uint32_t)used;
+    }
+    if (max_occ) {
+        *max_occ = __atomic_load_n(&ring->max_occupancy, __ATOMIC_ACQUIRE);
+    }
+    if (last) {
+        *last = __atomic_load_n(&ring->last_threshold, __ATOMIC_ACQUIRE);
+    }
+    if (capacity) {
+        *capacity = cap;
+    }
+}
+
+void plane_admin_set_threshold(struct plane *plane, int worker, int inbound,
+                               uint32_t threshold) {
+    struct plane_ring *ring = admin_ring(plane, worker, inbound);
+    if (!ring) {
+        return;
+    }
+    __atomic_store_n(&ring->last_threshold, threshold, __ATOMIC_RELEASE);
 }
 
 static int64_t mono_ns(void) {
