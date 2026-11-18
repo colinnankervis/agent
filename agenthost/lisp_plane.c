@@ -47,7 +47,7 @@ struct plane_ring {
     uint32_t consumer_live;
     uint64_t consumer_id;
     uint32_t max_occupancy; /* producer, sticky high-water */
-    uint32_t last_threshold; /* host logger, 0/25/50/75/90/100 */
+    uint32_t last_threshold; /* host logger, 0/5/10/25/50/75/90/95/100 */
     uint8_t _align_tail[16];
     uint64_t tail;
     uint8_t _align_head[56];
