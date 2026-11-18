@@ -49,7 +49,8 @@ enum {
     ST_BPAY,
     ST_ACCOUNT,
     ST_MAP,
-    ST_DESIRE
+    ST_DESIRE,
+    ST_REQUEST
 };
 
 #define SENT_CAP 32u
@@ -126,6 +127,9 @@ struct conn_gate {
     uint8_t *io_desire_buf;
     size_t io_desire_fill;
     size_t io_desire_need;
+    uint8_t *io_request_buf;
+    size_t io_request_fill;
+    size_t io_request_need;
     pthread_mutex_t echo_mu;
     struct sent_token sent_tok[SENT_CAP];
     uint32_t sent_i;
@@ -184,6 +188,9 @@ static struct conn_gate *io_gate(void) {
 #define desire_buf (io_gate()->io_desire_buf)
 #define desire_fill (io_gate()->io_desire_fill)
 #define desire_need (io_gate()->io_desire_need)
+#define request_buf (io_gate()->io_request_buf)
+#define request_fill (io_gate()->io_request_fill)
+#define request_need (io_gate()->io_request_need)
 
 static void publish_fd(void) {
     __atomic_store_n(&io_gate()->fd_pub, sock, __ATOMIC_RELEASE);
@@ -1367,6 +1374,23 @@ static int drive(void) {
                 desire_fill = 0;
                 rx_state = ST_DESIRE;
                 continue;
+            } else if (frame.type == PROTO_VIEW_INSPECT_REQUEST) {
+                if (frame.nbytes > AGENT_ENVELOPE_MAX) {
+                    skip_left = frame.nbytes;
+                    rx_state = ST_SKIP;
+                    continue;
+                }
+                free(request_buf);
+                request_buf = malloc(frame.nbytes == 0 ? 1u : frame.nbytes);
+                if (request_buf == NULL) {
+                    skip_left = frame.nbytes;
+                    rx_state = ST_SKIP;
+                    continue;
+                }
+                request_need = frame.nbytes;
+                request_fill = 0;
+                rx_state = ST_REQUEST;
+                continue;
             } else {
                 return -1;
             }
@@ -1402,6 +1426,27 @@ static int drive(void) {
             desire_buf = NULL;
             desire_fill = 0;
             desire_need = 0;
+            rx_state = ST_FRAME;
+            continue;
+        }
+        if (rx_state == ST_REQUEST) {
+            size_t avail = rx_len - rx_off;
+            size_t need = request_need - request_fill;
+            size_t take = need < avail ? need : avail;
+            if (take != 0 && request_buf != NULL) {
+                memcpy(request_buf + request_fill, rx_buf + rx_off, take);
+            }
+            rx_off += take;
+            request_fill += take;
+            if (request_fill < request_need) {
+                return 0;
+            }
+            (void)agent_inspect_request_offer(agent_current_slot(), request_buf,
+                                              (uint32_t)request_need);
+            free(request_buf);
+            request_buf = NULL;
+            request_fill = 0;
+            request_need = 0;
             rx_state = ST_FRAME;
             continue;
         }
@@ -1847,6 +1892,10 @@ static void reset_io(void) {
     desire_buf = NULL;
     desire_fill = 0;
     desire_need = 0;
+    free(request_buf);
+    request_buf = NULL;
+    request_fill = 0;
+    request_need = 0;
     map_fill = 0;
     map_need = 0;
     map_kind = 0;

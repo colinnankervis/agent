@@ -168,10 +168,14 @@ static uint32_t pump_inbound(struct serve_ctx *ctx) {
             accepted = i + 1;
             continue;
         }
-        /* 1 means the mailbox is full. Leave the rest in the ring. */
+        /* 1 means the mailbox is full. Leave the rest in the ring.
+           Fullness is only known from that return, so a request is
+           drained after the think is accepted. */
         if (agent_lisp_post_task_impl(batch[i].id, batch[i].op, batch[i].a, batch[i].b) != 0) {
             break;
         }
+        if (batch[i].op == PLANE_OP_THINK)
+            agent_inspect_request_drain_one(batch[i].a);
         accepted = i + 1;
     }
     if (accepted > 0) {

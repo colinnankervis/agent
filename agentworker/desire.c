@@ -11,10 +11,19 @@
 
 #define DESIRE_Q 8u
 #define INSPECT_Q 4u
+#define REQUEST_Q 8u
 
 struct queued_bytes {
 	uint32_t nbytes;
 	uint8_t *bytes;
+};
+
+struct request_pod {
+	uint64_t actor_id;
+	uint64_t from_account;
+	uint8_t kind;
+	uint16_t token_len;
+	uint8_t token[PROTO_INSPECT_TOKEN_MAX];
 };
 
 struct desire_slot {
@@ -23,12 +32,15 @@ struct desire_slot {
 	uint32_t desire_n;
 	struct queued_bytes inspect[INSPECT_Q];
 	uint32_t inspect_n;
+	struct request_pod request[REQUEST_Q];
+	uint32_t request_n;
 };
 
 static struct desire_slot slots[AGENT_SLOT_MAX];
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t fn_mu = PTHREAD_MUTEX_INITIALIZER;
 static agent_desire_fn bound;
+static agent_inspect_request_fn request_bound;
 
 static void init_slots(void)
 {
@@ -50,6 +62,90 @@ int agent_desire_bind(void *fn)
 	bound = (agent_desire_fn)fn;
 	pthread_mutex_unlock(&fn_mu);
 	return 0;
+}
+
+int agent_inspect_request_bind(void *fn)
+{
+	pthread_mutex_lock(&fn_mu);
+	request_bound = (agent_inspect_request_fn)fn;
+	pthread_mutex_unlock(&fn_mu);
+	return 0;
+}
+
+int agent_inspect_request_offer(int slot, const void *payload, uint32_t nbytes)
+{
+	struct desire_slot *s;
+	struct request_pod pod;
+	const uint8_t *p;
+	const uint8_t *end;
+	const uint8_t *token = NULL;
+	uint16_t token_len = 0;
+	uint64_t from_account = 0;
+	uint64_t actor_id = 0;
+	uint8_t kind;
+
+	if (!slot_ok(slot) || payload == NULL || !proto_inspect_request_ok(payload, nbytes))
+		return 1;
+	if (!proto_inspect_request_ids(payload, nbytes, &from_account, &actor_id))
+		return 1;
+	if (!agent_roster_has(slot, actor_id))
+		return 1;
+	p = (const uint8_t *)payload;
+	end = p + nbytes;
+	kind = p[16];
+	p += 17;
+	if (!proto_cursor_u16(&p, end, &token_len) ||
+	    !proto_cursor_span(&p, end, token_len, &token))
+		return 1;
+	memset(&pod, 0, sizeof pod);
+	pod.actor_id = actor_id;
+	pod.from_account = from_account;
+	pod.kind = kind;
+	pod.token_len = token_len;
+	if (token_len != 0 && token != NULL)
+		memcpy(pod.token, token, token_len);
+	s = &slots[slot];
+	pthread_mutex_lock(&s->mu);
+	if (s->request_n >= REQUEST_Q) {
+		pthread_mutex_unlock(&s->mu);
+		return 1;
+	}
+	s->request[s->request_n] = pod;
+	s->request_n++;
+	pthread_mutex_unlock(&s->mu);
+	return 0;
+}
+
+void agent_inspect_request_drain_one(int slot)
+{
+	agent_inspect_request_fn fn;
+	struct request_pod pod;
+	struct desire_slot *s;
+	uint32_t i;
+	int have = 0;
+
+	if (!slot_ok(slot))
+		return;
+	pthread_mutex_lock(&fn_mu);
+	fn = request_bound;
+	pthread_mutex_unlock(&fn_mu);
+	if (fn == NULL)
+		return;
+	s = &slots[slot];
+	pthread_mutex_lock(&s->mu);
+	if (s->request_n > 0) {
+		pod = s->request[0];
+		for (i = 1; i < s->request_n; i++)
+			s->request[i - 1] = s->request[i];
+		s->request_n--;
+		memset(&s->request[s->request_n], 0, sizeof s->request[0]);
+		have = 1;
+	}
+	pthread_mutex_unlock(&s->mu);
+	if (!have)
+		return;
+	agent_alien_slot_set(slot);
+	fn(pod.actor_id, pod.from_account, pod.kind, pod.token, pod.token_len);
 }
 
 int agent_desire_offer(int slot, const void *payload, uint32_t nbytes)

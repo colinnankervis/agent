@@ -70,7 +70,8 @@ static void *agent_c_entries[] = {
     (void *)agent_find_nearest,
     (void *)agent_inspect,
     (void *)agent_inspect_slot,
-    (void *)agent_desire_bind
+    (void *)agent_desire_bind,
+    (void *)agent_inspect_request_bind
 };
 __attribute__((visibility("default"), used))
 int (*agent_lisp_handle_start_impl)(void) = 0;

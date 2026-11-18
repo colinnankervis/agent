@@ -170,6 +170,13 @@ typedef void (*agent_desire_fn)(const uint8_t *token, uint16_t token_len,
                                 const uint8_t *const *ptrs, uint8_t compulsion);
 int agent_desire_bind(void *fn);
 
+/* Inbound inspect request. The callback runs on lisp-main. The token
+ * span is valid only until it returns. NULL unbinds. Returns 0. */
+typedef void (*agent_inspect_request_fn)(uint64_t actor_id, uint64_t from_account,
+					 uint8_t kind, const uint8_t *token,
+					 uint16_t token_len);
+int agent_inspect_request_bind(void *fn);
+
 /* 0 queued a PROTO_VIEW_INSPECT whose from_actor_id is actor_id.
  * Non-zero writes nothing: empty roster, actor not admitted on this
  * connection, bad length, or a full outbound queue. to_account 0 is
