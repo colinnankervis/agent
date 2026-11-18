@@ -74,6 +74,7 @@ struct worker_spec {
     int threads;
     int connections;
     int nslots;
+    int think_hz;
     int boot;
     struct slot_spec slots[PLANE_POOL_MAX];
 };
@@ -86,12 +87,8 @@ static char game_root[PATH_MAX];
 static char database[64];
 static int opt_core;
 static int opt_worker;
-static int pool_size = 2;
-static int think_hz = 2;
 static struct worker_spec specs[PLANE_WORKERS_MAX];
 static int nspecs;
-static int conf_workers = -1;
-static int conf_slots = -1;
 static int prove_clear = -1;
 #define CONTROL_PEERS_MAX 8
 static struct in_addr control_bind_addr;
@@ -775,8 +772,6 @@ static int read_host_conf(const char *path) {
         return -1;
     }
     nspecs = 0;
-    conf_workers = -1;
-    conf_slots = -1;
     memset(&bind_addr, 0, sizeof bind_addr);
     memset(peers, 0, sizeof peers);
     if (inet_pton(AF_INET, "127.0.0.1", &bind_addr) != 1) {
@@ -833,63 +828,37 @@ static int read_host_conf(const char *path) {
             copy_str(database, sizeof database, tok[1]);
             continue;
         }
-        if (strcmp(tok[0], "pool") == 0 && nt == 2) {
-            int n = 0;
-            if (parse_i(tok[1], &n) != 0) {
-                note("bad pool in %s:%d\n", path, lineno);
+        if (strcmp(tok[0], "worker") == 0 && nt == 3) {
+            int rate = 0;
+            int slots = 0;
+            char name[32];
+            int g;
+            if (tok[1][0] < '1' || tok[1][0] > '9' || tok[2][0] < '1' || tok[2][0] > '9' ||
+                parse_i(tok[1], &rate) != 0 || rate < (int)PROTO_GM_RATE_MIN ||
+                rate > (int)PROTO_GM_RATE_MAX ||
+                parse_i(tok[2], &slots) != 0 || slots < 1 || slots > PLANE_POOL_MAX) {
+                note("bad worker in %s:%d\n", path, lineno);
                 fclose(fp);
                 return -1;
             }
-            if (n < 1) {
-                n = 1;
-            }
-            if (n > PLANE_POOL_MAX) {
-                n = PLANE_POOL_MAX;
-            }
-            pool_size = n;
-            continue;
-        }
-        if (strcmp(tok[0], "think-hz") == 0 && nt == 2) {
-            int n = 0;
-            if (parse_i(tok[1], &n) != 0 || n < 1) {
-                note("bad think-hz in %s:%d\n", path, lineno);
+            if (nspecs >= PLANE_WORKERS_MAX) {
+                note("too many workers in %s\n", path);
                 fclose(fp);
                 return -1;
             }
-            if (n > 10) {
-                n = 10;
+            snprintf(name, sizeof name, "worker%d", nspecs + 1);
+            memset(&specs[nspecs], 0, sizeof specs[nspecs]);
+            copy_str(specs[nspecs].name, sizeof specs[nspecs].name, name);
+            specs[nspecs].phase1 = 1;
+            specs[nspecs].threads = slots;
+            specs[nspecs].connections = slots;
+            specs[nspecs].nslots = slots;
+            specs[nspecs].think_hz = rate;
+            specs[nspecs].backoff_ms = 1000;
+            for (g = 0; g < slots; g++) {
+                specs[nspecs].slots[g].slot = g;
             }
-            think_hz = n;
-            continue;
-        }
-        if (strcmp(tok[0], "workers") == 0 && nt == 2) {
-            int n = 0;
-            if (conf_workers >= 0) {
-                note("repeated workers in %s:%d\n", path, lineno);
-                fclose(fp);
-                return -1;
-            }
-            if (parse_i(tok[1], &n) != 0 || n < 1 || n > PLANE_WORKERS_MAX) {
-                note("bad workers in %s:%d\n", path, lineno);
-                fclose(fp);
-                return -1;
-            }
-            conf_workers = n;
-            continue;
-        }
-        if (strcmp(tok[0], "slots") == 0 && nt == 2) {
-            int n = 0;
-            if (conf_slots >= 0) {
-                note("repeated slots in %s:%d\n", path, lineno);
-                fclose(fp);
-                return -1;
-            }
-            if (parse_i(tok[1], &n) != 0 || n < 1 || n > PLANE_POOL_MAX) {
-                note("bad slots in %s:%d\n", path, lineno);
-                fclose(fp);
-                return -1;
-            }
-            conf_slots = n;
+            nspecs++;
             continue;
         }
         if (strcmp(tok[0], "control-bind") == 0 && nt == 2) {
@@ -927,43 +896,6 @@ static int read_host_conf(const char *path) {
         note("unknown key in %s:%d\n", path, lineno);
         fclose(fp);
         return -1;
-    }
-    if ((conf_workers < 0) != (conf_slots < 0)) {
-        note("workers and slots must both be set in %s\n", path);
-        fclose(fp);
-        return -1;
-    }
-    if (conf_workers >= 0) {
-        int w;
-        if (nspecs + conf_workers > PLANE_WORKERS_MAX) {
-            note("too many workers in %s\n", path);
-            fclose(fp);
-            return -1;
-        }
-        for (w = 1; w <= conf_workers; w++) {
-            char name[32];
-            int i;
-            int g;
-            snprintf(name, sizeof name, "worker%d", w);
-            for (i = 0; i < nspecs; i++) {
-                if (strcmp(specs[i].name, name) == 0) {
-                    note("repeated worker %s in %s\n", name, path);
-                    fclose(fp);
-                    return -1;
-                }
-            }
-            memset(&specs[nspecs], 0, sizeof specs[nspecs]);
-            copy_str(specs[nspecs].name, sizeof specs[nspecs].name, name);
-            specs[nspecs].phase1 = 1;
-            specs[nspecs].threads = conf_slots;
-            specs[nspecs].connections = conf_slots;
-            specs[nspecs].nslots = conf_slots;
-            specs[nspecs].backoff_ms = 1000;
-            for (g = 0; g < conf_slots; g++) {
-                specs[nspecs].slots[g].slot = g;
-            }
-            nspecs++;
-        }
     }
     if (port < 1) {
         note("missing control-port in %s\n", path);
@@ -1260,13 +1192,13 @@ static int take_display(char *dst, size_t cap, const char *src, unsigned long le
 }
 
 static int grid_fill_caste(const char *worker, int slot, uint64_t agent_id,
-                           const char *script, uint64_t *caste_id,
+                           const char *script, int rate, uint64_t *caste_id,
                            unsigned *ordinal_out, char *display, size_t display_cap) {
     static const char qmax[] =
         "SELECT CAST(COALESCE(MAX(ordinal), 0) AS UNSIGNED) FROM caste "
         "WHERE agent_id=? AND caste_type=?";
     static const char qins[] =
-        "INSERT INTO caste (agent_id, caste_type, ordinal) VALUES (?, ?, ?)";
+        "INSERT INTO caste (agent_id, caste_type, ordinal, think_hz) VALUES (?, ?, ?, ?)";
     static const char qname[] = "SELECT display_name FROM caste WHERE id=?";
     static const char qupd[] =
         "UPDATE worker_slot SET caste_id=?, script=? "
@@ -1279,6 +1211,7 @@ static int grid_fill_caste(const char *worker, int slot, uint64_t agent_id,
     uint64_t new_id = 0;
     unsigned ordinal = 0;
     unsigned char slot_u;
+    unsigned char rate_u;
     char name[65];
     unsigned long name_len = 0;
     my_bool is_null = 0;
@@ -1318,12 +1251,16 @@ static int grid_fill_caste(const char *worker, int slot, uint64_t agent_id,
     if (!st) {
         goto fail;
     }
+    rate_u = (unsigned char)rate;
     memset(b, 0, sizeof b);
     bind_u64(&b[0], &agent_id);
     bind_str(&b[1], script, &lens[0]);
     b[2].buffer_type = MYSQL_TYPE_LONG;
     b[2].buffer = &ordinal;
     b[2].is_unsigned = 1;
+    b[3].buffer_type = MYSQL_TYPE_TINY;
+    b[3].buffer = &rate_u;
+    b[3].is_unsigned = 1;
     if (mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
         note("caste: %s\n", mysql_stmt_error(st));
         goto fail;
@@ -1404,15 +1341,16 @@ fail:
 }
 
 /* 0, 1, or 2 (two or more). -1 on error. The one-row case fills id, ordinal, and display. */
-static int grid_unplaced(uint64_t agent_id, const char *script, uint64_t *id_out,
+static int grid_unplaced(uint64_t agent_id, const char *script, int rate, uint64_t *id_out,
                          unsigned *ordinal_out, char *display, size_t display_cap) {
     static const char sql[] =
         "SELECT c.id, c.ordinal, c.display_name FROM caste c "
-        "WHERE c.agent_id=? AND c.caste_type=? "
+        "WHERE c.agent_id=? AND c.caste_type=? AND c.think_hz=? "
         "AND NOT EXISTS (SELECT 1 FROM worker_slot w WHERE w.caste_id=c.id) "
         "ORDER BY c.ordinal LIMIT 2";
     MYSQL_STMT *st;
-    MYSQL_BIND in[2];
+    MYSQL_BIND in[3];
+    unsigned char rate_u;
     MYSQL_BIND out[3];
     unsigned long slen = 0;
     unsigned long name_len = 0;
@@ -1432,8 +1370,12 @@ static int grid_unplaced(uint64_t agent_id, const char *script, uint64_t *id_out
     memset(nulls, 0, sizeof nulls);
     memset(errs, 0, sizeof errs);
     memset(name, 0, sizeof name);
+    rate_u = (unsigned char)rate;
     bind_u64(&in[0], &agent_id);
     bind_str(&in[1], script, &slen);
+    in[2].buffer_type = MYSQL_TYPE_TINY;
+    in[2].buffer = &rate_u;
+    in[2].is_unsigned = 1;
     out[0].buffer_type = MYSQL_TYPE_LONGLONG;
     out[0].buffer = &id;
     out[0].is_unsigned = 1;
@@ -1483,21 +1425,24 @@ static int grid_unplaced(uint64_t agent_id, const char *script, uint64_t *id_out
  * A found row also fills display.
  */
 static int grid_caste_place(uint64_t agent_id, const char *script, unsigned ordinal,
-                            uint64_t *id_out, char *display, size_t display_cap) {
+                            uint64_t *id_out, int *rate_out, char *display,
+                            size_t display_cap) {
     static const char sql[] =
         "SELECT c.id, (SELECT COUNT(*) FROM worker_slot w WHERE w.caste_id=c.id), "
-        "c.display_name FROM caste c WHERE c.agent_id=? AND c.caste_type=? AND c.ordinal=?";
+        "c.display_name, c.think_hz FROM caste c "
+        "WHERE c.agent_id=? AND c.caste_type=? AND c.ordinal=?";
     MYSQL_STMT *st;
     MYSQL_BIND in[3];
-    MYSQL_BIND out[3];
+    MYSQL_BIND out[4];
+    unsigned char rate_u = 0;
     unsigned long slen = 0;
     unsigned long name_len = 0;
     uint64_t id = 0;
     uint64_t placed = 0;
     uint32_t ord = ordinal;
     char name[65];
-    my_bool nulls[3];
-    my_bool errs[3];
+    my_bool nulls[4];
+    my_bool errs[4];
     int fetch;
     st = grid_prepare(sql);
     if (!st) {
@@ -1529,6 +1474,11 @@ static int grid_caste_place(uint64_t agent_id, const char *script, unsigned ordi
     out[2].length = &name_len;
     out[2].is_null = &nulls[2];
     out[2].error = &errs[2];
+    out[3].buffer_type = MYSQL_TYPE_TINY;
+    out[3].buffer = &rate_u;
+    out[3].is_unsigned = 1;
+    out[3].is_null = &nulls[3];
+    out[3].error = &errs[3];
     if (mysql_stmt_bind_param(st, in) != 0 || mysql_stmt_execute(st) != 0 ||
         mysql_stmt_bind_result(st, out) != 0 || mysql_stmt_store_result(st) != 0) {
         note("caste: %s\n", mysql_stmt_error(st));
@@ -1540,13 +1490,15 @@ static int grid_caste_place(uint64_t agent_id, const char *script, unsigned ordi
     if (fetch == MYSQL_NO_DATA) {
         return 2;
     }
-    if (fetch != 0 || nulls[0] || nulls[1] || errs[0] || errs[1] || id == 0 ||
-        id > (uint64_t)INT32_MAX ||
+    if (fetch != 0 || nulls[0] || nulls[1] || nulls[3] || errs[0] || errs[1] || errs[3] ||
+        id == 0 || id > (uint64_t)INT32_MAX || rate_u < PROTO_GM_RATE_MIN ||
+        rate_u > PROTO_GM_RATE_MAX ||
         take_display(display, display_cap, name, name_len, nulls[2], errs[2]) != 0) {
         note("caste: place lookup\n");
         return -1;
     }
     *id_out = id;
+    *rate_out = (int)rate_u;
     return placed > 0 ? 1 : 0;
 }
 
@@ -1607,15 +1559,17 @@ static int grid_drop_caste(uint64_t id) {
 
 static int grid_insert_missing(void) {
     static const char sql[] =
-        "INSERT IGNORE INTO worker_slot (worker_name, slot) VALUES (?, ?)";
+        "INSERT INTO worker_slot (worker_name, slot, think_hz) VALUES (?, ?, ?) "
+        "ON DUPLICATE KEY UPDATE think_hz=?";
     int i;
     int s;
     for (i = 0; i < nspecs; i++) {
         for (s = 0; s < specs[i].nslots; s++) {
             MYSQL_STMT *st;
-            MYSQL_BIND b[2];
+            MYSQL_BIND b[4];
             unsigned long wlen = 0;
             unsigned char slot_u = (unsigned char)specs[i].slots[s].slot;
+            unsigned char rate_u = (unsigned char)specs[i].think_hz;
             st = grid_prepare(sql);
             if (!st) {
                 return -1;
@@ -1625,6 +1579,12 @@ static int grid_insert_missing(void) {
             b[1].buffer_type = MYSQL_TYPE_TINY;
             b[1].buffer = &slot_u;
             b[1].is_unsigned = 1;
+            b[2].buffer_type = MYSQL_TYPE_TINY;
+            b[2].buffer = &rate_u;
+            b[2].is_unsigned = 1;
+            b[3].buffer_type = MYSQL_TYPE_TINY;
+            b[3].buffer = &rate_u;
+            b[3].is_unsigned = 1;
             if (mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
                 note("caste: %s\n", mysql_stmt_error(st));
                 mysql_stmt_close(st);
@@ -2013,23 +1973,20 @@ static void send_one_think(int index, int32_t slot, int32_t caste) {
     plane_try_send(plane, index, &msg, 1, &accepted);
 }
 
-static void send_thinks(void) {
-    int i;
-    for (i = 0; i < nspecs; i++) {
-        uint32_t state = 0;
-        int s;
-        if (plane_worker_state(plane, i, &state) != 0 || state != PLANE_STATE_READY) {
+static void send_thinks(int index) {
+    uint32_t state = 0;
+    int s;
+    if (plane_worker_state(plane, index, &state) != 0 || state != PLANE_STATE_READY) {
+        return;
+    }
+    if (!specs[index].phase1 || specs[index].boot != 6) {
+        return;
+    }
+    for (s = 0; s < specs[index].nslots; s++) {
+        if (!specs[index].slots[s].ready) {
             continue;
         }
-        if (!specs[i].phase1 || specs[i].boot != 6) {
-            continue;
-        }
-        for (s = 0; s < specs[i].nslots; s++) {
-            if (!specs[i].slots[s].ready) {
-                continue;
-            }
-            send_one_think(i, specs[i].slots[s].slot, specs[i].slots[s].caste_id);
-        }
+        send_one_think(index, specs[index].slots[s].slot, specs[index].slots[s].caste_id);
     }
 }
 
@@ -2254,11 +2211,22 @@ static void gm_reply_close(int fd, uint16_t op, uint16_t status, const char *tex
     close(fd);
 }
 
-static int find_empty_slot(int *index, int *si) {
+static int workers_at_rate(int rate) {
+    int i;
+    int n = 0;
+    for (i = 0; i < nspecs; i++) {
+        if (specs[i].phase1 && specs[i].think_hz == rate) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static int find_empty_slot(int rate, int *index, int *si) {
     int i;
     int s;
     for (i = 0; i < nspecs; i++) {
-        if (!specs[i].phase1) {
+        if (!specs[i].phase1 || specs[i].think_hz != rate) {
             continue;
         }
         for (s = 0; s < specs[i].nslots; s++) {
@@ -2327,7 +2295,7 @@ static int memory_ordinal(const char *key, const char *script, unsigned *ordinal
 }
 
 static void gm_load(int fd, uint16_t op, const char *key, const char *script, unsigned want,
-                    int force_new) {
+                    int force_new, int rate) {
     char text[256];
     int index = -1;
     int si = -1;
@@ -2383,7 +2351,9 @@ static void gm_load(int fd, uint16_t op, const char *key, const char *script, un
         if (force_new) {
             fresh = 1;
         } else if (want >= 1u) {
-            int place = grid_caste_place(agent_id, script, want, &caste_id, display, sizeof display);
+            int stored_rate = 0;
+            int place = grid_caste_place(agent_id, script, want, &caste_id, &stored_rate,
+                                         display, sizeof display);
             if (place < 0) {
                 gm_status_line(text, sizeof text, 4, "database");
                 gm_reply_close(fd, op, 4, text);
@@ -2399,9 +2369,15 @@ static void gm_load(int fd, uint16_t op, const char *key, const char *script, un
                 gm_reply_close(fd, op, 4, text);
                 return;
             }
+            if (stored_rate != rate) {
+                gm_status_line(text, sizeof text, 4, "rate");
+                gm_reply_close(fd, op, 4, text);
+                return;
+            }
             ordinal = want;
         } else {
-            unplaced = grid_unplaced(agent_id, script, &caste_id, &ordinal, display, sizeof display);
+            unplaced = grid_unplaced(agent_id, script, rate, &caste_id, &ordinal, display,
+                                     sizeof display);
             if (unplaced < 0) {
                 gm_status_line(text, sizeof text, 4, "database");
                 gm_reply_close(fd, op, 4, text);
@@ -2415,8 +2391,8 @@ static void gm_load(int fd, uint16_t op, const char *key, const char *script, un
             fresh = (unplaced == 0);
         }
     }
-    if (find_empty_slot(&index, &si) != 0) {
-        gm_status_line(text, sizeof text, 4, "grid-full");
+    if (find_empty_slot(rate, &index, &si) != 0) {
+        gm_status_line(text, sizeof text, 4, workers_at_rate(rate) == 0 ? "rate" : "grid-full");
         gm_reply_close(fd, op, 4, text);
         return;
     }
@@ -2428,7 +2404,7 @@ static void gm_load(int fd, uint16_t op, const char *key, const char *script, un
     sl = &specs[index].slots[si];
     if (have_db) {
         if (fresh) {
-            if (grid_fill_caste(specs[index].name, sl->slot, agent_id, script, &caste_id,
+            if (grid_fill_caste(specs[index].name, sl->slot, agent_id, script, rate, &caste_id,
                                 &ordinal, display, sizeof display) != 0) {
                 gm_status_line(text, sizeof text, 4, "database");
                 gm_reply_close(fd, op, 4, text);
@@ -2610,8 +2586,10 @@ static void gm_drop(int fd, const char *key, const char *script, unsigned ordina
     }
     {
         char stored[64];
+        int stored_rate = 0;
 
-        place = grid_caste_place(agent_id, script, ordinal, &caste_id, stored, sizeof stored);
+        place = grid_caste_place(agent_id, script, ordinal, &caste_id, &stored_rate, stored,
+                                 sizeof stored);
     }
     if (place < 0) {
         gm_status_line(text, sizeof text, 4, "database");
@@ -2673,11 +2651,11 @@ static void gm_handle(int fd) {
         return;
     }
     if (body.op == (uint16_t)PROTO_GM_LOAD) {
-        gm_load(fd, body.op, key, script, body.ordinal, 0);
+        gm_load(fd, body.op, key, script, body.ordinal, 0, body.reserved1);
         return;
     }
     if (body.op == (uint16_t)PROTO_GM_LOAD_NEW) {
-        gm_load(fd, body.op, key, script, 0, 1);
+        gm_load(fd, body.op, key, script, 0, 1, body.reserved1);
         return;
     }
     if (body.op == (uint16_t)PROTO_GM_DROP) {
@@ -2868,11 +2846,8 @@ static void spawn_one(int index) {
             specs[index].slots[s].inflight = 0;
         }
     }
-    if (plane_spawn(plane, index,
-                    specs[index].phase1 ? specs[index].threads : pool_size,
-                    ingress, pool_cpu,
-                    specs[index].phase1 ? specs[index].connections : 0,
-                    specs[index].phase1 ? specs[index].nslots : 0) != 0) {
+    if (plane_spawn(plane, index, specs[index].threads, ingress, pool_cpu,
+                    specs[index].connections, specs[index].nslots) != 0) {
         const char *err = plane_last_error();
         host_log("worker", "fail", specs[index].name, (err && err[0]) ? err : "failed");
         specs[index].next_spawn_ms = mono_ms() + specs[index].backoff_ms;
@@ -2965,8 +2940,6 @@ static void reload_conf(void) {
     stop_workers();
     grid_close();
     database[0] = '\0';
-    pool_size = 2;
-    think_hz = 2;
     if (read_host_conf("agenthost.conf") != 0) {
         host_log("host", "reload", game_name, "failed");
         nspecs = 0;
@@ -3006,11 +2979,19 @@ static void drain_signals(void) {
     }
 }
 
+static int think_gap_ms(int rate) {
+    if (rate < (int)PROTO_GM_RATE_MIN) {
+        rate = (int)PROTO_GM_RATE_MIN;
+    }
+    return 10000 / rate;
+}
+
 static void control_loop(void) {
-    int64_t next_think = mono_ms();
-    int interval = 1000 / think_hz;
-    if (interval < 1) {
-        interval = 1;
+    int64_t next_think[PLANE_WORKERS_MAX];
+    int w;
+    int64_t started = mono_ms();
+    for (w = 0; w < PLANE_WORKERS_MAX; w++) {
+        next_think[w] = started;
     }
     while (!shutting_down) {
         int wait_ms;
@@ -3018,15 +2999,21 @@ static void control_loop(void) {
         int i;
         if (reload_req) {
             reload_conf();
-            next_think = mono_ms();
+            now = mono_ms();
+            for (w = 0; w < PLANE_WORKERS_MAX; w++) {
+                next_think[w] = now;
+            }
         }
         now = mono_ms();
-        wait_ms = (int)(next_think - now);
-        if (wait_ms < 0) {
-            wait_ms = 0;
-        }
-        if (wait_ms > 200) {
-            wait_ms = 200;
+        wait_ms = 200;
+        for (i = 0; i < nspecs; i++) {
+            int gap = (int)(next_think[i] - now);
+            if (gap < 0) {
+                gap = 0;
+            }
+            if (gap < wait_ms) {
+                wait_ms = gap;
+            }
         }
         {
             struct pollfd pfds[3];
@@ -3081,9 +3068,11 @@ static void control_loop(void) {
             }
         }
         now = mono_ms();
-        if (now >= next_think) {
-            send_thinks();
-            next_think = now + interval;
+        for (i = 0; i < nspecs; i++) {
+            if (now >= next_think[i]) {
+                send_thinks(i);
+                next_think[i] = now + think_gap_ms(specs[i].think_hz);
+            }
         }
     }
 }

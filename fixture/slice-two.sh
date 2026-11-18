@@ -24,10 +24,7 @@ trap cleanup EXIT
 
 mkdir -p "$tmp/slice/agent/scripts"
 cat >"$tmp/slice/agent/agenthost.conf" <<'EOF'
-pool 1
-think-hz 10
-workers 1
-slots 2
+worker 100 2
 control-port 41733
 EOF
 cp lisp/scripts/harvest.lisp "$tmp/slice/agent/scripts/harvester-01.lisp"
@@ -138,10 +135,10 @@ def gm(op, kind, mode, worker, key, script, ordinal, expect_status, expect_text)
     sys.stderr.write("slice-two gm: gave up (%s)\n" % last)
     sys.exit(1)
 
-gm(3, 0, 0, "", "harvester-01", "harvester-01", 0, 0, None)
-gm(3, 0, 0, "", "harvester-02", "harvester-02", 0, 0, None)
+gm(3, 0, 100, "", "harvester-01", "harvester-01", 0, 0, None)
+gm(3, 0, 100, "", "harvester-02", "harvester-02", 0, 0, None)
 gm(2, 0, 0, "", "harvester-01", "harvester-01", 1, 0, None)
-gm(3, 0, 0, "", "harvester-01", "harvester-01", 0, 0, None)
+gm(3, 0, 100, "", "harvester-01", "harvester-01", 0, 0, None)
 PY
 
 if ! read -r -t 15 hello_line <&"${FIX[0]}"; then

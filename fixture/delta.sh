@@ -23,10 +23,7 @@ trap cleanup EXIT
 
 mkdir -p "$tmp/slice/agent/scripts"
 cat >"$tmp/slice/agent/agenthost.conf" <<'EOF'
-pool 2
-think-hz 10
-workers 1
-slots 1
+worker 100 1
 control-port 41732
 EOF
 cp lisp/scripts/harvest.lisp "$tmp/slice/agent/scripts/deer-01.lisp"
@@ -128,7 +125,7 @@ def gm(op, kind, mode, worker, key, script, ordinal, expect_status, expect_text)
     sys.stderr.write("delta gm: gave up (%s)\n" % last)
     sys.exit(1)
 
-gm(3, 0, 0, "", "deer-01", "deer-01", 0, 0, None)
+gm(3, 0, 100, "", "deer-01", "deer-01", 0, 0, None)
 PY
 
 if ! read -r -t 30 hello_line <&"${FIX[0]}"; then
