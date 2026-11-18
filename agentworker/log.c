@@ -47,15 +47,27 @@ struct log_slot {
     int known;
     uint64_t caste_id;
     int have_caste;
+    uint64_t actor_id;
+    int have_actor;
+    uint64_t entity_id;
+    int have_entity;
+    int error;
 };
 
 struct drop_mark {
     uint64_t sim_tick;
     uint64_t generation;
+    uint64_t world_version;
+    uint64_t agent_version;
+    int have_versions;
     long long agent_id;
     int known;
     uint64_t caste_id;
     int have_caste;
+    uint64_t actor_id;
+    int have_actor;
+    uint64_t entity_id;
+    int have_entity;
 };
 
 static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -104,19 +116,50 @@ void agent_log_configure(const char *cnf, const char *db) {
     snprintf(database, sizeof database, "%s", db ? db : "");
 }
 
-int agent_log(int level, const char *text) {
-    return agent_log_narrate(level, text, NULL, NULL, 0, 0, NULL, NULL, NULL, 0, 0);
+static int queue_slot(struct log_slot *slot) {
+    pthread_mutex_lock(&log_mu);
+    if (log_count >= LOG_CAP) {
+        int tell = 0;
+        if (!log_drop_noted) {
+            log_drop_noted = 1;
+            tell = 1;
+        }
+        if (drop_count < LOG_CAP) {
+            struct drop_mark *mark = &drop_q[(drop_head + drop_count) % LOG_CAP];
+            memset(mark, 0, sizeof *mark);
+            mark->sim_tick = slot->sim_tick;
+            mark->generation = slot->generation;
+            mark->world_version = slot->world_version;
+            mark->agent_version = slot->agent_version;
+            mark->have_versions = slot->have_versions;
+            mark->agent_id = slot->agent_id;
+            mark->known = slot->known;
+            mark->caste_id = slot->caste_id;
+            mark->have_caste = slot->have_caste;
+            mark->actor_id = slot->actor_id;
+            mark->have_actor = slot->have_actor;
+            mark->entity_id = slot->entity_id;
+            mark->have_entity = slot->have_entity;
+            drop_count++;
+            pthread_cond_signal(&log_cv);
+        }
+        pthread_mutex_unlock(&log_mu);
+        if (tell) {
+            worker_note("agent_log dropped\n");
+        }
+        return 1;
+    }
+    log_q[(log_head + log_count) % LOG_CAP] = *slot;
+    log_count++;
+    pthread_cond_signal(&log_cv);
+    pthread_mutex_unlock(&log_mu);
+    return 0;
 }
 
-int agent_log_narrate(int level, const char *text,
-                      const char *sketch_id,
-                      const char *cursor,
-                      unsigned revision, int have_revision,
-                      const char *resume_token,
-                      const char *reject_reason,
-                      const char *affordance_id,
-                      unsigned long long request_seq, int have_request_seq) {
-    struct log_slot slot;
+/* seek_target reads a designation when the text names an object id.
+   The caller passes the mind and the body separately. The logger does
+   not parse them out of the text. */
+static void fill_stamp(struct log_slot *slot, const char *text, int seek_target) {
     uint64_t object_id = 0;
     int seek = 0;
     uint64_t tick = 0;
@@ -129,8 +172,10 @@ int agent_log_narrate(int level, const char *text,
     long long stamped_id = 0;
     int stamped_known = 0;
     int caste = 0;
-    (void)level;
-    seek = target_object(text, &object_id);
+
+    if (seek_target) {
+        seek = target_object(text, &object_id);
+    }
     agent_view_log_stamp(&tick, &generation, object_id, seek, &kind, &have_kind,
                          &world, &agent, &have_versions);
     pthread_mutex_lock(&log_mu);
@@ -148,20 +193,39 @@ int agent_log_narrate(int level, const char *text,
         }
     }
     caste = agent_layer_caste();
-    memset(&slot, 0, sizeof slot);
-    slot.agent_id = stamped_id;
-    slot.known = stamped_known;
-    slot.caste_id = caste > 0 ? (uint64_t)caste : 0;
-    slot.have_caste = caste > 0;
-    slot.sim_tick = tick;
-    slot.generation = generation;
-    slot.world_version = world;
-    slot.agent_version = agent;
-    slot.have_versions = have_versions;
-    slot.target_kind = kind;
-    slot.have_target_kind = have_kind;
-    snprintf(slot.text, sizeof slot.text, "%s", text ? text : "");
-    slot.len = (int)strlen(slot.text);
+    memset(slot, 0, sizeof *slot);
+    slot->agent_id = stamped_id;
+    slot->known = stamped_known;
+    slot->caste_id = caste > 0 ? (uint64_t)caste : 0;
+    slot->have_caste = caste > 0;
+    slot->sim_tick = tick;
+    slot->generation = generation;
+    slot->world_version = world;
+    slot->agent_version = agent;
+    slot->have_versions = have_versions;
+    slot->target_kind = kind;
+    slot->have_target_kind = have_kind;
+    snprintf(slot->text, sizeof slot->text, "%s", text ? text : "");
+    slot->len = (int)strlen(slot->text);
+}
+
+int agent_log(int level, const char *text) {
+    return agent_log_narrate(level, text, NULL, NULL, 0, 0, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0);
+}
+
+int agent_log_narrate(int level, const char *text,
+                      const char *sketch_id,
+                      const char *cursor,
+                      unsigned revision, int have_revision,
+                      const char *resume_token,
+                      const char *reject_reason,
+                      const char *affordance_id,
+                      unsigned long long request_seq, int have_request_seq,
+                      unsigned long long actor_id, int have_actor,
+                      unsigned long long entity_id, int have_entity) {
+    struct log_slot slot;
+    (void)level;
+    fill_stamp(&slot, text, 1);
     copy_opt(slot.sketch_id, sizeof slot.sketch_id, &slot.have_sketch_id, sketch_id);
     copy_opt(slot.cursor, sizeof slot.cursor, &slot.have_cursor, cursor);
     if (have_revision) {
@@ -175,35 +239,35 @@ int agent_log_narrate(int level, const char *text,
         slot.have_request_seq = 1;
         slot.request_seq = request_seq;
     }
-    pthread_mutex_lock(&log_mu);
-    if (log_count >= LOG_CAP) {
-        int tell = 0;
-        if (!log_drop_noted) {
-            log_drop_noted = 1;
-            tell = 1;
-        }
-        if (drop_count < LOG_CAP) {
-            struct drop_mark *mark = &drop_q[(drop_head + drop_count) % LOG_CAP];
-            mark->sim_tick = tick;
-            mark->generation = generation;
-            mark->agent_id = stamped_id;
-            mark->known = stamped_known;
-            mark->caste_id = caste > 0 ? (uint64_t)caste : 0;
-            mark->have_caste = caste > 0;
-            drop_count++;
-            pthread_cond_signal(&log_cv);
-        }
-        pthread_mutex_unlock(&log_mu);
-        if (tell) {
-            worker_note("agent_log dropped\n");
-        }
-        return 1;
+    if (have_actor && actor_id != 0) {
+        slot.have_actor = 1;
+        slot.actor_id = actor_id;
     }
-    log_q[(log_head + log_count) % LOG_CAP] = slot;
-    log_count++;
-    pthread_cond_signal(&log_cv);
-    pthread_mutex_unlock(&log_mu);
-    return 0;
+    if (have_entity && entity_id != 0) {
+        slot.have_entity = 1;
+        slot.entity_id = entity_id;
+    }
+    return queue_slot(&slot);
+}
+
+int agent_log_error(const char *text) {
+    struct log_slot slot;
+    fill_stamp(&slot, text, 0);
+    slot.error = 1;
+    return queue_slot(&slot);
+}
+
+void agent_log_life(uint64_t actor_id, uint64_t entity_id) {
+    struct log_slot slot;
+    if (actor_id == 0 || entity_id == 0) {
+        return;
+    }
+    fill_stamp(&slot, "life-ended", 0);
+    slot.have_actor = 1;
+    slot.actor_id = actor_id;
+    slot.have_entity = 1;
+    slot.entity_id = entity_id;
+    (void)queue_slot(&slot);
 }
 
 void agent_log_set_agent(long long agent_id, int known) {
@@ -396,6 +460,8 @@ static void bind_u32(MYSQL_BIND *b, uint32_t *value, my_bool *is_null) {
 static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
                       const char *event_kind, long long agent_id, int known,
                       uint64_t caste_id, int have_caste,
+                      uint64_t actor_id, int have_actor,
+                      uint64_t entity_id, int have_entity,
                       const char *action, int have_command, unsigned command,
                       const char *target, int have_target,
                       int have_kind, uint32_t target_kind,
@@ -405,10 +471,10 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
         "INSERT INTO agent_log "
         "(sim_tick, generation, event_kind, agent_id, action, command, target, target_kind, comment, outcome, "
         "sketch_id, `cursor`, revision, resume_token, reject_reason, affordance_id, request_seq, "
-        "world_version, agent_version, caste_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        "world_version, agent_version, caste_id, actor_id, entity_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     MYSQL_STMT *st;
-    MYSQL_BIND b[20];
+    MYSQL_BIND b[22];
     unsigned long lens[10];
     my_bool agent_null;
     my_bool command_null;
@@ -425,6 +491,8 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     my_bool world_null;
     my_bool agent_ver_null;
     my_bool caste_null;
+    my_bool actor_null;
+    my_bool entity_null;
     uint64_t tick;
     uint64_t gen;
     unsigned short code;
@@ -477,6 +545,8 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     world_null = have_versions ? 0 : 1;
     agent_ver_null = have_versions ? 0 : 1;
     caste_null = have_caste ? 0 : 1;
+    actor_null = have_actor ? 0 : 1;
+    entity_null = have_entity ? 0 : 1;
     bind_u64(&b[0], &tick);
     bind_u64(&b[1], &gen);
     bind_str(&b[2], event_kind, &lens[0]);
@@ -519,6 +589,10 @@ static int insert_row(MYSQL *db, uint64_t sim_tick, uint64_t generation,
     b[18].is_null = &agent_ver_null;
     bind_u64(&b[19], &caste_id);
     b[19].is_null = &caste_null;
+    bind_u64(&b[20], &actor_id);
+    b[20].is_null = &actor_null;
+    bind_u64(&b[21], &entity_id);
+    b[21].is_null = &entity_null;
     if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0 ||
         mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
         worker_note("agent_log: %s\n", mysql_stmt_error(st));
@@ -542,16 +616,129 @@ static int insert_log(MYSQL *db, const struct log_slot *slot, long long agent_id
                comment, sizeof comment, &have_comment);
     return insert_row(db, slot->sim_tick, slot->generation, "think",
                       agent_id, known, slot->caste_id, slot->have_caste,
+                      slot->actor_id, slot->have_actor, slot->entity_id, slot->have_entity,
                       action, have_command, command,
                       target, have_target, slot->have_target_kind, slot->target_kind,
                       comment, have_comment, "ok", slot);
 }
 
+static int insert_error(MYSQL *db, const char *event_kind,
+                        uint64_t sim_tick, uint64_t generation,
+                        uint64_t world_version, uint64_t agent_version, int have_versions,
+                        long long agent_id, int known,
+                        uint64_t caste_id, int have_caste,
+                        uint64_t actor_id, int have_actor,
+                        uint64_t entity_id, int have_entity,
+                        const char *action, const char *target, int have_target,
+                        const char *outcome, int have_outcome,
+                        const char *comment, int have_comment) {
+    static const char sql[] =
+        "INSERT INTO agent_error_log "
+        "(sim_tick, generation, world_version, agent_version, event_kind, agent_id, caste_id, "
+        "actor_id, entity_id, action, target, outcome, comment) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    MYSQL_STMT *st;
+    MYSQL_BIND b[13];
+    unsigned long lens[5];
+    my_bool world_null;
+    my_bool agent_ver_null;
+    my_bool agent_null;
+    my_bool caste_null;
+    my_bool actor_null;
+    my_bool entity_null;
+    my_bool target_null;
+    my_bool outcome_null;
+    my_bool comment_null;
+    uint64_t tick;
+    uint64_t gen;
+    uint64_t world;
+    uint64_t agent_ver;
+    uint64_t caste;
+    uint64_t actor;
+    uint64_t entity;
+
+    tick = sim_tick;
+    gen = generation;
+    world = world_version;
+    agent_ver = agent_version;
+    caste = caste_id;
+    actor = actor_id;
+    entity = entity_id;
+    st = mysql_stmt_init(db);
+    if (!st) {
+        return -1;
+    }
+    world_null = have_versions ? 0 : 1;
+    agent_ver_null = have_versions ? 0 : 1;
+    agent_null = known ? 0 : 1;
+    caste_null = have_caste ? 0 : 1;
+    actor_null = have_actor ? 0 : 1;
+    entity_null = have_entity ? 0 : 1;
+    target_null = have_target ? 0 : 1;
+    outcome_null = have_outcome ? 0 : 1;
+    comment_null = have_comment ? 0 : 1;
+    bind_u64(&b[0], &tick);
+    bind_u64(&b[1], &gen);
+    bind_u64(&b[2], &world);
+    b[2].is_null = &world_null;
+    bind_u64(&b[3], &agent_ver);
+    b[3].is_null = &agent_ver_null;
+    bind_str(&b[4], event_kind, &lens[0]);
+    memset(&b[5], 0, sizeof b[5]);
+    b[5].buffer_type = MYSQL_TYPE_LONGLONG;
+    b[5].buffer = &agent_id;
+    b[5].is_null = &agent_null;
+    b[5].is_unsigned = 0;
+    bind_u64(&b[6], &caste);
+    b[6].is_null = &caste_null;
+    bind_u64(&b[7], &actor);
+    b[7].is_null = &actor_null;
+    bind_u64(&b[8], &entity);
+    b[8].is_null = &entity_null;
+    bind_str(&b[9], action, &lens[1]);
+    bind_str(&b[10], have_target ? target : "", &lens[2]);
+    b[10].is_null = &target_null;
+    bind_str(&b[11], have_outcome ? outcome : "", &lens[3]);
+    b[11].is_null = &outcome_null;
+    bind_str(&b[12], have_comment ? comment : "", &lens[4]);
+    b[12].is_null = &comment_null;
+    if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0 ||
+        mysql_stmt_bind_param(st, b) != 0 || mysql_stmt_execute(st) != 0) {
+        worker_note("agent_error_log: %s\n", mysql_stmt_error(st));
+        mysql_stmt_close(st);
+        return -1;
+    }
+    mysql_stmt_close(st);
+    return 0;
+}
+
+static int insert_error_slot(MYSQL *db, const struct log_slot *slot) {
+    char action[33];
+    char target[33];
+    char comment[256];
+    unsigned command = 0;
+    int have_command = 0;
+    int have_target = 0;
+    int have_comment = 0;
+
+    split_line(slot->text, action, sizeof action, &command, &have_command,
+               target, sizeof target, &have_target,
+               comment, sizeof comment, &have_comment);
+    (void)command;
+    (void)have_command;
+    return insert_error(db, "think", slot->sim_tick, slot->generation,
+                        slot->world_version, slot->agent_version, slot->have_versions,
+                        slot->agent_id, slot->known, slot->caste_id, slot->have_caste,
+                        slot->actor_id, slot->have_actor, slot->entity_id, slot->have_entity,
+                        action, target, have_target, "", 0, comment, have_comment);
+}
+
 static int insert_drop(MYSQL *db, const struct drop_mark *mark) {
-    return insert_row(db, mark->sim_tick, mark->generation, "log_drop",
-                      mark->agent_id, mark->known, mark->caste_id, mark->have_caste,
-                      "drop", 0, 0,
-                      "", 0, 0, 0, "", 0, "dropped", NULL);
+    return insert_error(db, "log_drop", mark->sim_tick, mark->generation,
+                        mark->world_version, mark->agent_version, mark->have_versions,
+                        mark->agent_id, mark->known, mark->caste_id, mark->have_caste,
+                        mark->actor_id, mark->have_actor, mark->entity_id, mark->have_entity,
+                        "drop", "", 0, "dropped", 1, "", 0);
 }
 
 static MYSQL *connect_game(void) {
@@ -637,8 +824,13 @@ static void *logger_main(void *unused) {
                 }
                 inserted = 0;
                 if (db) {
-                    inserted = mode == 2 ? insert_drop(db, &drop) == 0
-                                         : insert_log(db, &slot, agent_id, known) == 0;
+                    if (mode == 2) {
+                        inserted = insert_drop(db, &drop) == 0;
+                    } else if (slot.error) {
+                        inserted = insert_error_slot(db, &slot) == 0;
+                    } else {
+                        inserted = insert_log(db, &slot, agent_id, known) == 0;
+                    }
                 }
                 if (inserted) {
                     break;

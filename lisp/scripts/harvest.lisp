@@ -42,6 +42,12 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         :resume-token "haul/gather-and-deliver:1:locate-source"))
 
 (defvar *body-actor* 0)
+(defvar *body-object* 0)
+(defvar *last-verb* nil)
+(defvar *last-target* nil)
+(defvar *last-cursor* nil)
+(defvar *last-rc* nil)
+(defvar *last-reason* "")
 
 (defun sketch-cursor ()
   (getf *sketch* :cursor))
@@ -84,9 +90,15 @@ alien definitions twice in this image loses an SBCL GC invariant.")
 
 (defstruct harvest-body
   actor
+  object
   sketch
   outstanding
   request-seq
+  last-verb
+  last-target
+  last-cursor
+  last-rc
+  last-reason
   grid
   objs
   cargo
@@ -97,6 +109,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
   caste
   identity
   last-applied
+  roster-empty
   bodies)
 
 (defun fresh-sketch ()
@@ -191,7 +204,13 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (reject-reason sb-alien:c-string)
         (affordance-id sb-alien:c-string)
         (request-seq (sb-alien:unsigned 64))
-        (have-request-seq sb-alien:int))
+        (have-request-seq sb-alien:int)
+        (actor-id (sb-alien:unsigned 64))
+        (have-actor sb-alien:int)
+        (entity-id (sb-alien:unsigned 64))
+        (have-entity sb-alien:int))
+      (sb-alien:define-alien-routine ("agent_log_error" %agent-log-error) sb-alien:int
+        (text sb-alien:c-string))
       (sb-alien:define-alien-routine ("agent_command_move_to_token" %move-to-token) sb-alien:int
         (object-id (sb-alien:unsigned 64))
         (token sb-alien:c-string))
@@ -327,6 +346,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
 
 (defun narrate-line (text request reject-reason)
   ;; A null c-string faults. An empty string is what the logger stores as NULL.
+  ;; The mind and the body are columns. The text does not carry the unit id.
   (let ((sketch-id (or (and request (getf request :sketch-id))
                        (getf *sketch* :sketch-id)
                        ""))
@@ -335,14 +355,17 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (token (or (and request (getf request :resume-token))
                    (getf *sketch* :resume-token)
                    ""))
+        (affordance (or (and request (getf request :capability)) ""))
         (seq (if request (getf request :request-seq) 0))
         (body (or text "")))
     (handler-case
         (if *narrate-alien*
             (%agent-log-narrate 1 body sketch-id cursor
                                 (or (getf *sketch* :revision) 0) 1
-                                token (or reject-reason "") ""
-                                (or seq 0) (if request 1 0))
+                                token (or reject-reason "") affordance
+                                (or seq 0) (if request 1 0)
+                                *body-actor* (if (plusp *body-actor*) 1 0)
+                                *body-object* (if (plusp *body-object*) 1 0))
             (%agent-log 1 body))
       (error ()
         (ignore-errors (%agent-log 1 body))))))
@@ -384,26 +407,38 @@ alien definitions twice in this image loses an SBCL GC invariant.")
 
 (defun note-request (capability target)
   (setf *outstanding* (make-request capability target))
-  (narrate-line
-   (format nil "request ~A ~D gen ~D world ~D agent ~D token ~A"
-           capability target
-           (getf *outstanding* :generation)
-           (getf *outstanding* :world-version)
-           (getf *outstanding* :agent-version)
-           (getf *outstanding* :resume-token))
-   *outstanding* nil)
   *outstanding*)
 
 (defun note-reject (reason new-source)
-  (let ((token (if *outstanding*
-                   (getf *outstanding* :resume-token)
-                   (getf *sketch* :resume-token)))
-        (req *outstanding*))
-    (narrate-line
-     (format nil "reject ~A token ~A rebound-to ~D"
-             reason token (or new-source 0))
-     req reason)
-    (setf *outstanding* nil)))
+  (declare (ignore reason new-source))
+  (setf *outstanding* nil))
+
+(defun success-row (verb rc)
+  (and (member verb '("harvest" "deposit") :test #'string=)
+       (eql rc 0)))
+
+(defun note-decision (verb rc target reason)
+  ;; One row when the tuple changes. A second harvest or deposit of the
+  ;; same body still writes: the meat id is a new world result.
+  (let* ((cursor (sketch-cursor))
+         (reason (or reason ""))
+         (same (and (equal verb *last-verb*)
+                    (eql rc *last-rc*)
+                    (eql target *last-target*)
+                    (equal cursor *last-cursor*)
+                    (equal reason *last-reason*))))
+    (setf *last-verb* verb
+          *last-rc* rc
+          *last-target* target
+          *last-cursor* cursor
+          *last-reason* reason)
+    (when (and same (not (success-row verb rc)))
+      (return-from note-decision nil))
+    (narrate-line (if target
+                      (format nil "~A ~D ~D" verb rc target)
+                      (format nil "~A ~D" verb rc))
+                  *outstanding*
+                  (if (string= reason "") nil reason))))
 
 (defun note-done ()
   (setf *outstanding* nil))
@@ -480,6 +515,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
             (le-bytes *objs* (+ base 24) 8))))
 
 (defun drive-cursor (log-idle sx sy carrying ccount deer-id deer-x deer-y hall-id hall-x hall-y)
+  (declare (ignore log-idle))
   (let ((verb "idle")
         (id nil)
         (rc 0)
@@ -504,6 +540,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (return))))
         (request-travel
          (cond ((null (sketch-binding '?source))
+                (note-decision "reject" 2 nil "target-invalidated")
                 (note-reject "target-invalidated" 0)
                 (incf (getf *sketch* :retry-count))
                 (setf (sketch-cursor) 'locate-source)
@@ -519,6 +556,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 ;; 0 is staged and waits for its echo. 1 is already on
                 ;; the goal, and nothing was staged. Any other code
                 ;; staged nothing, so the next think must be able to send.
+                (note-decision "move-to" rc id (if (= rc 2) "no-route" nil))
                 (cond ((= rc 1)
                        (note-done)
                        (setf (sketch-cursor) 'acquire))
@@ -529,6 +567,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (return))))
         (acquire
          (cond ((null (sketch-binding '?source))
+                (note-decision "reject" 2 nil "target-invalidated")
                 (note-reject "target-invalidated" 0)
                 (incf (getf *sketch* :retry-count))
                 (setf (sketch-cursor) 'locate-source)
@@ -540,6 +579,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (setf verb "harvest" id deer-id)
                 (note-request "harvest" deer-id)
                 (setf rc (send-capability *outstanding* *body-actor*))
+                (note-decision "harvest" rc id (if (= rc 4) "unknown" nil))
                 (cond ((= rc 0)
                        (setf (sketch-cursor) 'request-return))
                       ((= rc 4)
@@ -551,8 +591,8 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (return))))
         (request-return
          (cond ((null (sketch-binding '?store))
-                (when *outstanding*
-                  (note-reject "target-invalidated" 0))
+                (note-decision "reject" 2 nil "target-invalidated")
+                (note-reject "target-invalidated" 0)
                 (setf verb "idle" rc 2)
                 (return))
                ((zerop carrying)
@@ -561,6 +601,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (setf verb "move-to" id hall-id)
                 (note-request "move-to" hall-id)
                 (setf rc (send-capability *outstanding* *body-actor*))
+                (note-decision "move-to" rc id (if (= rc 2) "no-route" nil))
                 (cond ((= rc 1)
                        (note-done)
                        (setf (sketch-cursor) 'deposit))
@@ -578,8 +619,8 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (setf verb "idle" rc (if (zerop carrying) 2 4))
                 (return))
                ((null (sketch-binding '?store))
-                (when *outstanding*
-                  (note-reject "target-invalidated" 0))
+                (note-decision "reject" 2 nil "target-invalidated")
+                (note-reject "target-invalidated" 0)
                 (setf verb "idle" rc 2)
                 (return))
                ((> (chebyshev sx sy hall-x hall-y) 1)
@@ -590,6 +631,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (setf verb "deposit" id (aref *cargo* 0))
                 (note-request "deposit" (aref *cargo* 0))
                 (setf rc (send-capability *outstanding* *body-actor*))
+                (note-decision "deposit" rc id (if (= rc 4) "unknown" nil))
                 (cond ((= rc 4)
                        (note-reject "unknown" (or (sketch-binding '?store) 0))
                        (incf (getf *sketch* :retry-count))
@@ -603,13 +645,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (t
          (setf verb "idle" rc 2)
          (return))))
-    (cond (id
-           (%agent-log 1 (format nil "~A ~D ~D ~D" verb rc id *body-actor*))
-           t)
-          (log-idle
-           (%agent-log 1 (format nil "~A ~D" verb rc))
-           nil)
-          (t nil))))
+    (if id t nil)))
 
 (defun call-body (row actor sx sy carrying log-idle ccount
                   deer-id deer-x deer-y hall-id hall-x hall-y)
@@ -617,6 +653,12 @@ alien definitions twice in this image loses an SBCL GC invariant.")
          (*sketch* (harvest-body-sketch body))
          (*outstanding* (harvest-body-outstanding body))
          (*request-seq* (harvest-body-request-seq body))
+         (*last-verb* (harvest-body-last-verb body))
+         (*last-target* (harvest-body-last-target body))
+         (*last-cursor* (harvest-body-last-cursor body))
+         (*last-rc* (harvest-body-last-rc body))
+         (*last-reason* (or (harvest-body-last-reason body) ""))
+         (*body-object* (or (harvest-body-object body) 0))
          (*body-actor* actor))
     (setf (sketch-binding '?source) deer-id)
     (setf (sketch-binding '?store) hall-id)
@@ -624,7 +666,12 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                               deer-id deer-x deer-y hall-id hall-x hall-y)))
       (setf (harvest-body-sketch body) *sketch*
             (harvest-body-outstanding body) *outstanding*
-            (harvest-body-request-seq body) *request-seq*)
+            (harvest-body-request-seq body) *request-seq*
+            (harvest-body-last-verb body) *last-verb*
+            (harvest-body-last-target body) *last-target*
+            (harvest-body-last-cursor body) *last-cursor*
+            (harvest-body-last-rc body) *last-rc*
+            (harvest-body-last-reason body) *last-reason*)
       sent)))
 
 (declaim (notinline lisp-int))
@@ -649,8 +696,9 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (when (zerop (%roster-at-slot *think-slot* i
                                       (sb-alien:addr actor)
                                       (sb-alien:addr object)))
-          (let ((id (lisp-int actor)))
-            (ensure-body row id)
+          (let ((id (lisp-int actor))
+                (obj (lisp-int object)))
+            (setf (harvest-body-object (ensure-body row id)) obj)
             (push id admission)))))
     (nreverse admission)))
 
@@ -725,8 +773,13 @@ alien definitions twice in this image loses an SBCL GC invariant.")
 (defun harvest-think (row)
   (let ((admission (read-admission row)))
     (when (null admission)
-      (%agent-log 1 "self-missing")
+      (unless (harvest-row-roster-empty row)
+        (setf (harvest-row-roster-empty row) t)
+        (if *narrate-alien*
+            (%agent-log-error "self-missing")
+            (%agent-log 1 "self-missing")))
       (return-from harvest-think nil))
+    (setf (harvest-row-roster-empty row) nil)
     (drop-gone row admission)
     (drain-echoes row)
     (dolist (actor admission)

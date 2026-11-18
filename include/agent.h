@@ -64,11 +64,13 @@ int agent_echo_take(char *dst, int dst_len, int *token_len, int *kind, int *code
 /* Published snapshot counters. Both are 0 when no view has been published. */
 void agent_view_versions(uint64_t *world_version, uint64_t *agent_version);
 
-/* 0 queued, 1 dropped. The seven narrating columns are NULL. */
+/* 0 queued, 1 dropped. The seven narrating columns are NULL.
+   actor_id and entity_id are NULL. */
 int agent_log(int level, const char *text);
 
 /* 0 queued, 1 dropped. A null or empty string stores SQL NULL.
-   have_revision and have_request_seq are 0 to store SQL NULL. */
+   have_revision, have_request_seq, have_actor, and have_entity are 0
+   to store SQL NULL. actor_id is the mind. entity_id is the body. */
 int agent_log_narrate(int level, const char *text,
                       const char *sketch_id,
                       const char *cursor,
@@ -76,7 +78,12 @@ int agent_log_narrate(int level, const char *text,
                       const char *resume_token,
                       const char *reject_reason,
                       const char *affordance_id,
-                      unsigned long long request_seq, int have_request_seq);
+                      unsigned long long request_seq, int have_request_seq,
+                      unsigned long long actor_id, int have_actor,
+                      unsigned long long entity_id, int have_entity);
+
+/* 0 queued, 1 dropped. One row in agent_error_log. No mind is stored. */
+int agent_log_error(const char *text);
 
 /* 0 filled, 1 none. */
 int agent_script_path(char *dst, int dst_len);

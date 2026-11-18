@@ -140,6 +140,8 @@ void agent_log_configure(const char *cnf, const char *database);
 void agent_log_start(void);
 void agent_log_stop(void);
 void agent_log_set_agent(long long agent_id, int known);
+/* One agent_log row for a roster death. A slot clear does not call this. */
+void agent_log_life(uint64_t actor_id, uint64_t entity_id);
 
 void agent_script_configure(const char *cnf, const char *database, const char *core);
 

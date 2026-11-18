@@ -39,6 +39,7 @@ struct hlog_slot {
     char action[33];
     char target[65];
     char outcome[33];
+    int error;
 };
 
 struct slot_spec {
@@ -197,11 +198,27 @@ static int db_name_ok(const char *s) {
     return 1;
 }
 
+/* A fail, a failed reload, or a reap that did not exit 0. */
+static int host_fault(const char *action, const char *outcome) {
+    if (action != NULL && strcmp(action, "fail") == 0) {
+        return 1;
+    }
+    if (outcome != NULL && strcmp(outcome, "failed") == 0) {
+        return 1;
+    }
+    if (action != NULL && strcmp(action, "reap") == 0 &&
+        (outcome == NULL || strcmp(outcome, "ok") != 0)) {
+        return 1;
+    }
+    return 0;
+}
+
 static void host_log(const char *kind, const char *action, const char *target, const char *outcome) {
     struct hlog_slot slot;
     memset(&slot, 0, sizeof slot);
     slot.sim_tick = 0;
     slot.generation = 0;
+    slot.error = host_fault(action, outcome);
     copy_str(slot.event_kind, sizeof slot.event_kind, kind);
     copy_str(slot.action, sizeof slot.action, action);
     copy_str(slot.target, sizeof slot.target, target);
@@ -236,6 +253,48 @@ static void bind_u64(MYSQL_BIND *b, uint64_t *value) {
     b->buffer_type = MYSQL_TYPE_LONGLONG;
     b->buffer = value;
     b->is_unsigned = 1;
+}
+
+static int insert_error(MYSQL *db, const struct hlog_slot *slot) {
+    static const char sql[] =
+        "INSERT INTO agent_error_log "
+        "(sim_tick, generation, event_kind, action, target, outcome) "
+        "VALUES (?, ?, ?, ?, ?, ?)";
+    MYSQL_STMT *st;
+    MYSQL_BIND b[6];
+    unsigned long lens[4];
+    char target[33];
+    size_t n;
+    uint64_t tick;
+    uint64_t generation;
+
+    tick = slot->sim_tick;
+    generation = slot->generation;
+    n = strlen(slot->target);
+    if (n >= sizeof target) {
+        n = sizeof target - 1;
+    }
+    memcpy(target, slot->target, n);
+    target[n] = '\0';
+    st = mysql_stmt_init(db);
+    if (!st) {
+        return -1;
+    }
+    bind_u64(&b[0], &tick);
+    bind_u64(&b[1], &generation);
+    bind_str(&b[2], slot->event_kind, &lens[0]);
+    bind_str(&b[3], slot->action, &lens[1]);
+    bind_str(&b[4], target, &lens[2]);
+    bind_str(&b[5], slot->outcome, &lens[3]);
+    if (mysql_stmt_prepare(st, sql, (unsigned long)strlen(sql)) != 0 ||
+        mysql_stmt_bind_param(st, b) != 0 ||
+        mysql_stmt_execute(st) != 0) {
+        note("agent_error_log: %s\n", mysql_stmt_error(st));
+        mysql_stmt_close(st);
+        return -1;
+    }
+    mysql_stmt_close(st);
+    return 0;
 }
 
 static int insert_log(MYSQL *db, const struct hlog_slot *slot) {
@@ -541,7 +600,7 @@ static void *logger_main(void *unused) {
                 if (!db) {
                     db = connect_game();
                 }
-                if (db && insert_log(db, &slot) == 0) {
+                if (db && (slot.error ? insert_error(db, &slot) : insert_log(db, &slot)) == 0) {
                     break;
                 }
                 if (db) {
