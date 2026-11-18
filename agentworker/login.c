@@ -802,9 +802,75 @@ static int send_map_request(const struct proto_view_map_request *req) {
     return send_all(msg, sizeof msg);
 }
 
+static const char *reject_word(uint16_t reason) {
+    switch (reason) {
+    case PROTO_VIEW_REJECT_BAD_TOKEN:
+        return "bad-token";
+    case PROTO_VIEW_REJECT_NOT_ALLOWED:
+        return "not-allowed";
+    case PROTO_VIEW_REJECT_FLOOD:
+        return "flood";
+    case PROTO_VIEW_REJECT_BAD_FIELD:
+        return "bad-field";
+    case PROTO_VIEW_REJECT_QUEUE_FULL:
+        return "queue-full";
+    case PROTO_VIEW_REJECT_STALE:
+        return "stale";
+    case PROTO_VIEW_REJECT_EXPIRED:
+        return "expired";
+    case PROTO_VIEW_REJECT_BAD_SCHEMA:
+        return "bad-schema";
+    case PROTO_VIEW_REJECT_UNKNOWN:
+        return "unknown";
+    case PROTO_VIEW_REJECT_BUSY:
+        return "busy";
+    default:
+        return "reject";
+    }
+}
+
+static int quiet_reason[AGENT_SLOT_MAX];
+static uint16_t quiet_len[AGENT_SLOT_MAX];
+static uint8_t quiet_token[AGENT_SLOT_MAX][PROTO_RESUME_TOKEN_MAX];
+
+/* Same reason and the same token stay quiet. A different command logs. */
+static void note_view_reject(uint16_t reason, const uint8_t *token, uint16_t token_len) {
+    int slot = agent_current_slot();
+    char line[16 + PROTO_RESUME_TOKEN_MAX];
+    char tok[PROTO_RESUME_TOKEN_MAX + 1];
+    uint16_t n = token_len;
+
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        return;
+    }
+    if (n > PROTO_RESUME_TOKEN_MAX) {
+        n = (uint16_t)PROTO_RESUME_TOKEN_MAX;
+    }
+    if (token == NULL) {
+        n = 0;
+    }
+    if (quiet_reason[slot] == (int)reason && quiet_len[slot] == n &&
+        (n == 0 || memcmp(quiet_token[slot], token, n) == 0)) {
+        return;
+    }
+    quiet_reason[slot] = (int)reason;
+    quiet_len[slot] = n;
+    if (n != 0) {
+        memcpy(quiet_token[slot], token, n);
+    }
+    if (n == 0) {
+        agent_log_error(reject_word(reason));
+        return;
+    }
+    memcpy(tok, token, n);
+    tok[n] = '\0';
+    snprintf(line, sizeof line, "%s %s", reject_word(reason), tok);
+    agent_log_error(line);
+}
+
 static int belief_failed(void) {
     fprintf(stderr, "belief map load failed\n");
-    agent_log(1, "belief map load failed");
+    agent_log_error("belief-map failed");
     agent_belief_fail(agent_current_slot());
     return -1;
 }
@@ -1344,11 +1410,20 @@ static int drive(void) {
             if (!pull(&note, sizeof note)) {
                 return 0;
             }
-            if (note.reserved != 0 ||
-                (note.op != PROTO_ROSTER_BIRTH && note.op != PROTO_ROSTER_DEATH) ||
-                agent_roster_apply(agent_current_slot(), note.op, note.actor_id,
-                                   note.object_id) != 0) {
-                return -1;
+            {
+                int had = 0;
+                if (note.op == PROTO_ROSTER_DEATH) {
+                    had = agent_roster_has(agent_current_slot(), note.actor_id);
+                }
+                if (note.reserved != 0 ||
+                    (note.op != PROTO_ROSTER_BIRTH && note.op != PROTO_ROSTER_DEATH) ||
+                    agent_roster_apply(agent_current_slot(), note.op, note.actor_id,
+                                       note.object_id) != 0) {
+                    return -1;
+                }
+                if (had) {
+                    agent_log_life(note.actor_id, note.object_id);
+                }
             }
             rx_state = ST_FRAME;
             continue;
@@ -1415,7 +1490,7 @@ static int drive(void) {
             map_need = 0;
             if (rc < 0) {
                 fprintf(stderr, "belief map load failed\n");
-                agent_log(1, "belief map load failed");
+                agent_log_error("belief-map failed");
                 return -1;
             }
             if (first) {
@@ -1430,6 +1505,7 @@ static int drive(void) {
                 return 0;
             }
             push_echo(2, (int)rej.reason, rej.resume_token, rej.token_len, 0, 0);
+            note_view_reject(rej.reason, rej.resume_token, rej.token_len);
             if (rej.reason == PROTO_VIEW_REJECT_NOT_ALLOWED ||
                 rej.reason == PROTO_VIEW_REJECT_STALE ||
                 rej.reason == PROTO_VIEW_REJECT_EXPIRED ||

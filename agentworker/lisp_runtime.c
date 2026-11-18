@@ -39,6 +39,7 @@ static void *agent_c_entries[] = {
     (void *)agent_command_capability_actor,
     (void *)agent_log,
     (void *)agent_log_narrate,
+    (void *)agent_log_error,
     (void *)agent_script_path,
     (void *)agent_map_copy_slot,
     (void *)agent_view_objects_slot,
