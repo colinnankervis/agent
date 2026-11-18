@@ -89,6 +89,34 @@ static void on_desire(const uint8_t *token, uint16_t token_len, const uint8_t *g
 	}
 }
 
+static int req_calls;
+
+static void on_request(uint64_t actor_id, uint64_t from_account, uint8_t kind,
+		       const uint8_t *token, uint16_t token_len)
+{
+	const char *sentence = "harvesting";
+
+	req_calls++;
+	if (kind == 0)
+		expect("handler queues inspect",
+		       agent_inspect(actor_id, from_account, kind, token, token_len, sentence,
+				     10) == 0);
+}
+
+static uint32_t put_request(unsigned char *rec, uint64_t from, uint64_t actor, uint8_t kind,
+			    const char *token)
+{
+	uint16_t token_n = (uint16_t)strlen(token);
+
+	memset(rec, 0, 64);
+	memcpy(rec, &from, 8);
+	memcpy(rec + 8, &actor, 8);
+	rec[16] = kind;
+	memcpy(rec + 17, &token_n, 2);
+	memcpy(rec + 19, token, token_n);
+	return 19u + (uint32_t)token_n;
+}
+
 static uint32_t put_desire(unsigned char *rec, uint64_t actor, uint8_t compulsion)
 {
 	memset(rec, 0, 64);
@@ -188,6 +216,52 @@ int main(void)
 	got.calls = 0;
 	agent_desire_drain();
 	expect("eight desires", got.calls == 8);
+
+	{
+		struct proto_inspect_view view;
+		uint64_t account = 15;
+
+		rec_n = put_request(rec, account, 9, 0, "token1");
+		expect("unbound request stays", agent_inspect_request_offer(0, rec, rec_n) == 0);
+		expect("second request stays", agent_inspect_request_offer(0, rec, rec_n) == 0);
+		agent_inspect_request_drain_one(0);
+		expect("unbound request does not call", req_calls == 0);
+		expect("request bind", agent_inspect_request_bind((void *)on_request) == 0);
+		agent_inspect_request_drain_one(0);
+		expect("one request per think", req_calls == 1);
+		n = 0;
+		expect("request inspect popped", agent_inspect_pop(0, out, sizeof out, &n) == 1);
+		expect("request inspect open", proto_inspect_open(out, n, &view) == 1);
+		expect("request from actor", view.from_actor_id == 9);
+		expect("request to account", view.to_account == account);
+		expect("request kind", view.kind == 0);
+		expect("request token",
+		       view.token_len == 6 && view.token != NULL &&
+			       memcmp(view.token, "token1", 6) == 0);
+		expect("request sentence",
+		       view.body_len == 10 && view.body != NULL &&
+			       memcmp(view.body, "harvesting", 10) == 0);
+		expect("second pod is still queued", agent_inspect_pop(0, out, sizeof out, &n) == 0);
+		agent_inspect_request_drain_one(0);
+		expect("second think drains one more", req_calls == 2);
+		n = 0;
+		expect("second inspect popped", agent_inspect_pop(0, out, sizeof out, &n) == 1);
+		expect("second inspect is the same body",
+		       proto_inspect_open(out, n, &view) == 1 && view.from_actor_id == 9);
+
+		rec_n = put_request(rec, account, 8, 0, "token1");
+		expect("request wrong actor dropped", agent_inspect_request_offer(0, rec, rec_n) == 1);
+		n = 0;
+		expect("wrong actor wrote no inspect", agent_inspect_pop(0, out, sizeof out, &n) == 0);
+
+		rec_n = put_request(rec, account, 9, 4, "token1");
+		expect("request bad kind dropped", agent_inspect_request_offer(0, rec, rec_n) == 1);
+
+		rec_n = put_request(rec, account, 9, 0, "token1");
+		for (i = 0; i < 8; i++)
+			expect("fill request", agent_inspect_request_offer(0, rec, rec_n) == 0);
+		expect("request queue full drops", agent_inspect_request_offer(0, rec, rec_n) == 1);
+	}
 
 	return failed ? 1 : 0;
 }

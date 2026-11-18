@@ -845,6 +845,24 @@ alien definitions twice in this image loses an SBCL GC invariant.")
 (%desire-bind (sb-alien:alien-sap
                (sb-alien:alien-callable-function 'agent-desire-cb)))
 
+(sb-alien:define-alien-callable agent-inspect-request-cb sb-alien:void
+    ((actor-id (sb-alien:unsigned 64))
+     (from-account (sb-alien:unsigned 64))
+     (kind (sb-alien:unsigned 8))
+     (token (* (sb-alien:unsigned 8)))
+     (token-len (sb-alien:unsigned 16)))
+  (when (fboundp 'agent-inspect-request)
+    (agent-inspect-request actor-id from-account kind
+                           (desire-octets token token-len))))
+
+(sb-alien:define-alien-routine ("agent_inspect_request_bind" %inspect-request-bind)
+    sb-alien:int
+  (fn sb-alien:system-area-pointer))
+
+(%inspect-request-bind
+ (sb-alien:alien-sap
+  (sb-alien:alien-callable-function 'agent-inspect-request-cb)))
+
 (sb-alien:define-alien-routine ("agent_inspect_slot" %inspect-slot) sb-alien:int
   (slot sb-alien:int)
   (actor-id (sb-alien:unsigned 64))
@@ -872,6 +890,34 @@ SCRIPT-BODY|#
                        (format nil "~{~A~^ ~}"
                                (mapcar #'desire-log-text constraints)))
                       compulsion)))
+
+(sb-alien:define-alien-routine ("agent_inspect" %inspect) sb-alien:int
+  (actor-id (sb-alien:unsigned 64))
+  (to-account (sb-alien:unsigned 64))
+  (kind sb-alien:int)
+  (token (* (sb-alien:unsigned 8)))
+  (token-len (sb-alien:unsigned 32))
+  (body (* (sb-alien:unsigned 8)))
+  (body-len (sb-alien:unsigned 32)))
+
+(defun agent-inspect-request (actor-id from-account kind token)
+  (let ((sentence (cond ((= kind 0) "harvesting")
+                        ((= kind 1) "no doctrine")
+                        ((= kind 2) "no lineage")
+                        ((= kind 3) "carrying")
+                        (t nil))))
+    (when (and sentence token)
+      (let ((token-n (length token))
+            (body-n (length sentence)))
+        (sb-alien:with-alien ((tok (array (sb-alien:unsigned 8) 64))
+                              (text (array (sb-alien:unsigned 8) 16)))
+          (dotimes (i token-n)
+            (setf (sb-alien:deref tok i) (char-code (char token i))))
+          (dotimes (i body-n)
+            (setf (sb-alien:deref text i) (char-code (char sentence i))))
+          (%inspect actor-id from-account kind
+                    (sb-alien:cast tok (* (sb-alien:unsigned 8))) token-n
+                    (sb-alien:cast text (* (sb-alien:unsigned 8))) body-n))))))
 (let ((slot (%load-slot))
       (caste (%load-caste))
       (identity (load-identity-string)))

@@ -18,6 +18,12 @@ int agent_desire_offer(int slot, const void *payload, uint32_t nbytes);
 /* lisp-main only. Leaves the queue in place until a callback is bound. */
 void agent_desire_drain(void);
 
+/* 0 queued. 1 dropped. The socket stays up either way. */
+int agent_inspect_request_offer(int slot, const void *payload, uint32_t nbytes);
+
+/* lisp-main only. One POD for this slot. An unbound handler leaves it. */
+void agent_inspect_request_drain_one(int slot);
+
 /* 1 copied one public inspect record. 0 the queue is empty.
  * -1 the record did not fit and was discarded.
  */

@@ -227,8 +227,12 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     if (with_deer) {
         put_object(&objects[1], 200, 8, 1, 10, 0, 0);
         put_object(&objects[2], 300, 0, 0, 20, 0, 0);
+        /* project() sets this on an open hall. The script will not
+         * return cargo to a hall that lacks the bit. */
+        objects[2].flags = (uint32_t)PROTO_OBJECT_TAKES_ONE;
     } else {
         put_object(&objects[1], 300, 0, 0, 20, 0, 0);
+        objects[1].flags = (uint32_t)PROTO_OBJECT_TAKES_ONE;
     }
     memset(&names, 0, sizeof names);
     memset(&affords, 0, sizeof affords);

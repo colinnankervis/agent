@@ -61,6 +61,7 @@ EXPORTS := \
 	-Wl,--export-dynamic-symbol=agent_inspect \
 	-Wl,--export-dynamic-symbol=agent_inspect_slot \
 	-Wl,--export-dynamic-symbol=agent_desire_bind \
+	-Wl,--export-dynamic-symbol=agent_inspect_request_bind \
 	-Wl,--export-dynamic-symbol=agent_serve_loop \
 	-Wl,--export-dynamic-symbol=agent_lisp_pool_start_impl \
 	-Wl,--export-dynamic-symbol=agent_lisp_post_task_impl \
