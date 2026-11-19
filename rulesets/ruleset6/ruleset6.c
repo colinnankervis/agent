@@ -137,7 +137,7 @@ static int ruleset6_read_tail(struct agent_cursor *in, struct agent_observed *vi
     if (take(in, &affords, sizeof affords) != 0) {
         return 1;
     }
-    if (affords.reserved != 0 || affords.actor_count > PROTO_MAP5_AFFORD_ACTORS) {
+    if (affords.reserved != 0 || affords.actor_count > PROTO_MAP6_AFFORD_ACTORS) {
         return -1;
     }
     if (afford_begin_fn != NULL) {
@@ -152,19 +152,19 @@ static int ruleset6_read_tail(struct agent_cursor *in, struct agent_observed *vi
             return 1;
         }
         if (actor.reserved0 != 0 || actor.reserved1 != 0 ||
-            actor.action_count > PROTO_MAP5_AFFORD_ACTIONS) {
+            actor.action_count > PROTO_MAP6_AFFORD_ACTIONS) {
             return -1;
         }
         mine = account != 0 && actor.actor_id == account;
         for (a = 0; a < actor.action_count; a++) {
             struct proto_view_afford_action act;
-            struct proto_afford_target targets[PROTO_MAP5_AFFORD_TARGETS];
+            struct proto_afford_target targets[PROTO_MAP6_AFFORD_TARGETS];
             memset(&act, 0, sizeof act);
             memset(targets, 0, sizeof targets);
             if (take(in, &act, sizeof act) != 0) {
                 return 1;
             }
-            if (act.reserved != 0 || act.target_count > PROTO_MAP5_AFFORD_TARGETS) {
+            if (act.reserved != 0 || act.target_count > PROTO_MAP6_AFFORD_TARGETS) {
                 return -1;
             }
             if (act.target_count != 0 &&
@@ -186,7 +186,7 @@ static int ruleset6_read_tail(struct agent_cursor *in, struct agent_observed *vi
                 if (!mine) {
                     continue;
                 }
-                if (view->afford_count >= PROTO_MAP5_AFFORD_ACTIONS) {
+                if (view->afford_count >= PROTO_MAP6_AFFORD_ACTIONS) {
                     return -1;
                 }
                 view->affords[view->afford_count] = noted;
@@ -204,7 +204,7 @@ static int ruleset6_read_tail(struct agent_cursor *in, struct agent_observed *vi
     if (cargo_note_fn != NULL) {
         cargo_note_fn(cargo.account_id);
     }
-    if (cargo.cap != PROTO_MAP5_CARGO_CAP || cargo.count > PROTO_MAP5_CARGO_CAP) {
+    if (cargo.cap != PROTO_MAP6_CARGO_CAP || cargo.count > PROTO_MAP6_CARGO_CAP) {
         return -1;
     }
     for (i = 0; i < cargo.count; i++) {
@@ -223,7 +223,7 @@ static int ruleset6_read_tail(struct agent_cursor *in, struct agent_observed *vi
         if (skip_pad(in, item.name_len) != 0) {
             return 1;
         }
-        if (view->cargo_count < PROTO_MAP5_CARGO_CAP) {
+        if (view->cargo_count < PROTO_MAP6_CARGO_CAP) {
             view->cargo_kind[view->cargo_count] = item.designation_id;
             view->cargo_id[view->cargo_count++] = item.object_id;
         }

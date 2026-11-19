@@ -243,7 +243,7 @@ if [[ "$mismatch" != 2 ]]; then
     exit 1
 fi
 grep -q "clear slot 0 harvester-01 ready" "$log"
-grep -q "ruleset: ruleset5 abi 1" "$log"
+grep -q "ruleset: ruleset6 abi 1" "$log"
 grep -q "agent_log: no database, inserts skipped" "$log"
 if grep -q "agent_log dropped" "$log"; then
     echo "slice-two: logger dropped a line" >&2

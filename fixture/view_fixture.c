@@ -1,5 +1,5 @@
 /* One peer for the slice. It accepts a single agent login, sends one
-   ruleset5 view, and records the commands. It does not link a ruleset. */
+   ruleset6 9 by 9 view, and records the commands. It does not link a ruleset. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -170,11 +170,11 @@ static int take_caste(int fd) {
     return 0;
 }
 
-static void put_cell(struct proto_map_cell *cell, int x, int y) {
+static void put_cell(struct proto_map6_cell *cell, int x, int y) {
     memset(cell, 0, sizeof *cell);
     cell->x = x;
     cell->y = y;
-    cell->material_id = (x == 2 && y != 9) ? PROTO_TERRAIN_WATER : PROTO_TERRAIN_PLAINS;
+    cell->terrain_id = (x == 2 && y != 8) ? PROTO_TERRAIN_WATER : PROTO_TERRAIN_PLAINS;
 }
 
 static void put_object(struct proto_map_object *obj, uint64_t id, int x, int y,
@@ -190,7 +190,8 @@ static void put_object(struct proto_map_object *obj, uint64_t id, int x, int y,
 
 static int send_view(int fd, uint64_t account, int with_deer) {
     struct proto_view_snapshot snap;
-    struct proto_map_cell cells[100];
+    struct proto_view6_window win;
+    struct proto_map6_cell cells[81];
     struct proto_map_object objects[3];
     struct proto_view_names names;
     struct proto_view_affords affords;
@@ -214,12 +215,13 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     memset(&snap, 0, sizeof snap);
     snap.generation = generation;
     snap.flags = 0;
-    snap.cell_count = 100;
+    snap.cell_count = 81;
     snap.object_count = with_deer ? 3u : 2u;
-    snap.ruleset_id = 5;
+    snap.ruleset_id = 6;
     snap.sim_tick = sim_tick;
-    for (y = 0; y < 10; y++) {
-        for (x = 0; x < 10; x++) {
+    memset(&win, 0, sizeof win);
+    for (y = 0; y < 9; y++) {
+        for (x = 0; x < 9; x++) {
             put_cell(&cells[n++], x, y);
         }
     }
@@ -261,7 +263,7 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     memset(&cargo, 0, sizeof cargo);
     cargo.account_id = unit;
     cargo.count = have_cargo ? 1u : 0u;
-    cargo.cap = PROTO_MAP5_CARGO_CAP;
+    cargo.cap = PROTO_MAP6_CARGO_CAP;
     memset(&item, 0, sizeof item);
     item.object_id = 400;
     item.designation_id = 11;
@@ -275,6 +277,7 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     ids[4] = PROTO_ACTION_HARVEST;
     ids[5] = PROTO_ACTION_DEPOSIT;
     if (send_frame(fd, PROTO_VIEW_SNAPSHOT, &snap, sizeof snap) != 0 ||
+        send_all(fd, &win, sizeof win) != 0 ||
         send_all(fd, cells, sizeof cells) != 0 ||
         send_all(fd, objects, (size_t)snap.object_count * sizeof objects[0]) != 0 ||
         send_all(fd, &names, sizeof names) != 0 ||
@@ -325,6 +328,7 @@ static int send_object_replace(int fd, uint64_t account, uint64_t gen, uint64_t 
                                uint64_t world, int x, int y) {
     struct proto_frame frame;
     struct proto_view_delta hdr;
+    struct proto_view6_window win;
     struct proto_delta_op op;
     struct proto_map_object obj;
     uint8_t body[sizeof obj + 4u];
@@ -339,7 +343,7 @@ static int send_object_replace(int fd, uint64_t account, uint64_t gen, uint64_t 
     memset(&hdr, 0, sizeof hdr);
     hdr.generation = gen;
     hdr.op_count = 1;
-    hdr.ruleset_id = 5;
+    hdr.ruleset_id = 6;
     hdr.sim_tick = gen;
     hdr.base_world_version = base;
     hdr.world_version = world;
@@ -356,8 +360,10 @@ static int send_object_replace(int fd, uint64_t account, uint64_t gen, uint64_t 
     frame.magic = PROTO_VIEW_MAGIC;
     frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
     frame.type = (uint16_t)PROTO_VIEW_DELTA;
-    frame.nbytes = (uint32_t)(sizeof hdr + sizeof op + sizeof body);
+    memset(&win, 0, sizeof win);
+    frame.nbytes = (uint32_t)(sizeof hdr + sizeof win + sizeof op + sizeof body);
     if (send_all(fd, &frame, sizeof frame) != 0 || send_all(fd, &hdr, sizeof hdr) != 0 ||
+        send_all(fd, &win, sizeof win) != 0 ||
         send_all(fd, &op, sizeof op) != 0 || send_all(fd, body, sizeof body) != 0) {
         return -1;
     }
@@ -623,7 +629,7 @@ static int cell_blocked(int x, int y, int tx, int ty) {
     if (x == tx && y == ty) {
         return 0;
     }
-    if (x == 2 && y != 9) {
+    if (x == 2 && y != 8) {
         return 1;
     }
     if (deer_present && x == 8 && y == 1) {
@@ -640,8 +646,8 @@ static int cell_blocked(int x, int y, int tx, int ty) {
 static int fixture_step(uint64_t target, int *nx, int *ny) {
     int tx;
     int ty;
-    int parent[100];
-    int queue[100];
+    int parent[81];
+    int queue[81];
     int qh = 0;
     int qt = 0;
     int start;
@@ -657,17 +663,17 @@ static int fixture_step(uint64_t target, int *nx, int *ny) {
     } else {
         return -1;
     }
-    if (ax < 0 || ay < 0 || ax >= 10 || ay >= 10) {
+    if (ax < 0 || ay < 0 || ax >= 9 || ay >= 9) {
         return -1;
     }
-    start = ay * 10 + ax;
+    start = ay * 9 + ax;
     memset(parent, 0xff, sizeof parent);
     parent[start] = start;
     queue[qt++] = start;
     while (qh < qt) {
         int cur = queue[qh++];
-        int cx = cur % 10;
-        int cy = cur / 10;
+        int cx = cur % 9;
+        int cy = cur / 9;
         int d;
         if (cur != start && cheby(cx, cy, tx, ty) <= 1 && !(cx == tx && cy == ty)) {
             found = cur;
@@ -677,10 +683,10 @@ static int fixture_step(uint64_t target, int *nx, int *ny) {
             int x = cx + dxs[d];
             int y = cy + dys[d];
             int ni;
-            if (x < 0 || y < 0 || x >= 10 || y >= 10) {
+            if (x < 0 || y < 0 || x >= 9 || y >= 9) {
                 continue;
             }
-            ni = y * 10 + x;
+            ni = y * 9 + x;
             if (parent[ni] != -1) {
                 continue;
             }
@@ -708,8 +714,8 @@ static int fixture_step(uint64_t target, int *nx, int *ny) {
         if (prev != start) {
             return -1;
         }
-        *nx = cur % 10;
-        *ny = cur / 10;
+        *nx = cur % 9;
+        *ny = cur / 9;
         if (*nx == tx && *ny == ty) {
             return -1;
         }

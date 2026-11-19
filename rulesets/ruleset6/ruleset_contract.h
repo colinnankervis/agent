@@ -6,15 +6,15 @@
  * header. The worker framework does not define a second copy.
  * docs/architecture/ruleset.md.
  *
- * The snapshot carries ruleset_id. 5 is ruleset5. 6 is ruleset6.
+ * The snapshot carries ruleset_id. 6 is ruleset6.
  * Registration is the explicit export. There is no constructor
  * and no linker-only table. AGENT_RULESET_VERSION is the shape of
  * struct agent_ruleset, not the snapshot id.
  *
  * Ruleset 6 adds the viewport at the end of the observed image.
  * origin is the world coordinate of local (0,0). Cells stay in
- * world coordinates. cell_watermark[i] matches cells[i]. A
- * ruleset 5 image leaves have_window at 0.
+ * world coordinates. cell_watermark[i] matches cells[i]. An
+ * image with no window leaves have_window at 0.
  */
 #ifndef AGENT_RULESET_CONTRACT_H
 #define AGENT_RULESET_CONTRACT_H
@@ -34,7 +34,7 @@ struct agent_afford {
     uint16_t action_id;
     uint16_t target_count;
     uint32_t reserved;
-    struct proto_afford_target targets[PROTO_MAP5_AFFORD_TARGETS];
+    struct proto_afford_target targets[PROTO_MAP6_AFFORD_TARGETS];
 };
 
 /* Cells and objects are protocol records. affords, cargo_id, and
@@ -53,10 +53,10 @@ struct agent_observed {
     uint64_t sim_tick;
     uint64_t world_version;
     uint64_t agent_version;
-    struct agent_afford affords[PROTO_MAP5_AFFORD_ACTIONS];
+    struct agent_afford affords[PROTO_MAP6_AFFORD_ACTIONS];
     uint32_t afford_count;
-    uint64_t cargo_id[PROTO_MAP5_CARGO_CAP];
-    uint32_t cargo_kind[PROTO_MAP5_CARGO_CAP];
+    uint64_t cargo_id[PROTO_MAP6_CARGO_CAP];
+    uint32_t cargo_kind[PROTO_MAP6_CARGO_CAP];
     uint32_t cargo_count;
     uint16_t actions[PROTO_VIEW_MAX_ACTIONS];
     uint32_t action_count;

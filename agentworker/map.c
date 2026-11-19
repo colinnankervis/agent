@@ -4,7 +4,6 @@
 #include "agent.h"
 #include "layer.h"
 #include "log_line.h"
-#include "ruleset5.h"
 #include "ruleset6.h"
 
 #include <pthread.h>
@@ -16,7 +15,7 @@
 _Static_assert(sizeof(struct agent_object) == 32, "agent object is 32 bytes");
 _Static_assert(offsetof(struct agent_object, actor_id) == 24, "actor_id at 24");
 
-static const struct agent_ruleset *offer[2];
+static const struct agent_ruleset *offer[1];
 
 struct body_buf {
     uint64_t actor_id;
@@ -56,16 +55,16 @@ static pthread_once_t views_once = PTHREAD_ONCE_INIT;
 struct actor_affords {
     uint64_t actor_id;
     uint32_t count;
-    struct agent_afford acts[PROTO_MAP5_AFFORD_ACTIONS];
+    struct agent_afford acts[PROTO_MAP6_AFFORD_ACTIONS];
     uint32_t cargo_count;
-    uint64_t cargo_id[PROTO_MAP5_CARGO_CAP];
-    uint32_t cargo_kind[PROTO_MAP5_CARGO_CAP];
+    uint64_t cargo_id[PROTO_MAP6_CARGO_CAP];
+    uint32_t cargo_kind[PROTO_MAP6_CARGO_CAP];
 };
 
 struct afford_tab {
     int n;
     uint64_t cargo_account;
-    struct actor_affords row[PROTO_MAP5_AFFORD_ACTORS];
+    struct actor_affords row[PROTO_MAP6_AFFORD_ACTORS];
 };
 
 static struct afford_tab afford_live[AGENT_SLOT_MAX];
@@ -107,7 +106,7 @@ static int tab_create(struct afford_tab *tab, uint64_t actor_id) {
     if (idx >= 0) {
         return idx;
     }
-    if (tab->n >= (int)PROTO_MAP5_AFFORD_ACTORS) {
+    if (tab->n >= (int)PROTO_MAP6_AFFORD_ACTORS) {
         return -1;
     }
     idx = tab->n++;
@@ -135,7 +134,7 @@ static void afford_note(uint64_t actor_id, const struct agent_afford *act) {
         return;
     }
     row = &afford_stage[slot].row[idx];
-    if (row->count >= PROTO_MAP5_AFFORD_ACTIONS) {
+    if (row->count >= PROTO_MAP6_AFFORD_ACTIONS) {
         return;
     }
     row->acts[row->count++] = *act;
@@ -162,8 +161,8 @@ static void stage_cargo_from_view(int slot, const struct agent_observed *view) {
     }
     row = &tab->row[idx];
     n = view->cargo_count;
-    if (n > PROTO_MAP5_CARGO_CAP) {
-        n = PROTO_MAP5_CARGO_CAP;
+    if (n > PROTO_MAP6_CARGO_CAP) {
+        n = PROTO_MAP6_CARGO_CAP;
     }
     memset(row->cargo_id, 0, sizeof row->cargo_id);
     memset(row->cargo_kind, 0, sizeof row->cargo_kind);
@@ -210,8 +209,8 @@ static void afford_on_death(int slot, uint64_t actor_id, int was_earliest) {
         }
         if (row >= 0 && tab->row[row].count > 0) {
             uint32_t c = tab->row[row].count;
-            if (c > PROTO_MAP5_AFFORD_ACTIONS) {
-                c = PROTO_MAP5_AFFORD_ACTIONS;
+            if (c > PROTO_MAP6_AFFORD_ACTIONS) {
+                c = PROTO_MAP6_AFFORD_ACTIONS;
             }
             memcpy(view->pub.affords, tab->row[row].acts, (size_t)c * sizeof view->pub.affords[0]);
             view->pub.afford_count = c;
@@ -226,8 +225,8 @@ static void afford_on_death(int slot, uint64_t actor_id, int was_earliest) {
             tab->cargo_account = early;
             if (row >= 0) {
                 n = tab->row[row].cargo_count;
-                if (n > PROTO_MAP5_CARGO_CAP) {
-                    n = PROTO_MAP5_CARGO_CAP;
+                if (n > PROTO_MAP6_CARGO_CAP) {
+                    n = PROTO_MAP6_CARGO_CAP;
                 }
                 if (n != 0) {
                     memcpy(view->pub.cargo_id, tab->row[row].cargo_id,
@@ -466,21 +465,15 @@ static int rules_ok(const struct agent_ruleset *rules) {
 }
 
 void agent_ruleset_announce(void) {
-    const struct agent_ruleset *rules5 = agent_ruleset5_export();
     const struct agent_ruleset *rules6 = agent_ruleset6_export();
-    if (!rules_ok(rules5) || !rules_ok(rules6)) {
+    if (!rules_ok(rules6)) {
         worker_note("ruleset export refused\n");
         exit(1);
     }
-    offer[0] = rules5;
-    offer[1] = rules6;
-    agent_ruleset5_on_afford_begin(afford_begin);
-    agent_ruleset5_on_afford(afford_note);
-    agent_ruleset5_on_cargo(afford_cargo);
+    offer[0] = rules6;
     agent_ruleset6_on_afford_begin(afford_begin);
     agent_ruleset6_on_afford(afford_note);
     agent_ruleset6_on_cargo(afford_cargo);
-    worker_note("ruleset: %s abi %u\n", rules5->name, rules5->version);
     worker_note("ruleset: %s abi %u\n", rules6->name, rules6->version);
 }
 
@@ -539,11 +532,11 @@ static void mirror_bodies_unlocked(int slot) {
             struct actor_affords *row = &afford_live[slot].row[idx];
             uint32_t c = row->count;
             uint32_t n = row->cargo_count;
-            if (c > PROTO_MAP5_AFFORD_ACTIONS) {
-                c = PROTO_MAP5_AFFORD_ACTIONS;
+            if (c > PROTO_MAP6_AFFORD_ACTIONS) {
+                c = PROTO_MAP6_AFFORD_ACTIONS;
             }
-            if (n > PROTO_MAP5_CARGO_CAP) {
-                n = PROTO_MAP5_CARGO_CAP;
+            if (n > PROTO_MAP6_CARGO_CAP) {
+                n = PROTO_MAP6_CARGO_CAP;
             }
             memset(body->front.affords, 0, sizeof body->front.affords);
             memset(body->front.cargo_id, 0, sizeof body->front.cargo_id);
@@ -643,8 +636,8 @@ static int designation_of(uint64_t object_id, uint32_t *kind) {
         return 1;
     }
     n = published.cargo_count;
-    if (n > PROTO_MAP5_CARGO_CAP) {
-        n = PROTO_MAP5_CARGO_CAP;
+    if (n > PROTO_MAP6_CARGO_CAP) {
+        n = PROTO_MAP6_CARGO_CAP;
     }
     for (i = 0; i < n; i++) {
         if (published.cargo_id[i] != object_id) {
@@ -826,8 +819,8 @@ int agent_view_cargo(uint64_t *object_ids, int cap, int32_t *count, uint32_t *ge
     if (n > (uint32_t)cap) {
         n = (uint32_t)cap;
     }
-    if (n > PROTO_MAP5_CARGO_CAP) {
-        n = PROTO_MAP5_CARGO_CAP;
+    if (n > PROTO_MAP6_CARGO_CAP) {
+        n = PROTO_MAP6_CARGO_CAP;
     }
     if (n > 0) {
         memcpy(object_ids, published.cargo_id, (size_t)n * sizeof *object_ids);
@@ -931,7 +924,7 @@ static int afford_mutate_actor(struct afford_tab *tab, uint64_t actor_id, uint16
             return -1;
         }
     }
-    return afford_mutate(tab->row[idx].acts, &tab->row[idx].count, PROTO_MAP5_AFFORD_ACTIONS, code,
+    return afford_mutate(tab->row[idx].acts, &tab->row[idx].count, PROTO_MAP6_AFFORD_ACTIONS, code,
                          action_id, target_count, target_bytes);
 }
 
@@ -955,7 +948,7 @@ static int take_object_body(const uint8_t *body, uint32_t n, struct proto_map_ob
     memcpy(obj, body, sizeof *obj);
     memcpy(&name_len, body + sizeof *obj, sizeof name_len);
     memcpy(&reserved, body + sizeof *obj + sizeof name_len, sizeof reserved);
-    if (reserved != 0 || name_len > PROTO_MAP5_NAME_MAX) {
+    if (reserved != 0 || name_len > PROTO_MAP6_NAME_MAX) {
         return -1;
     }
     if (n != (uint32_t)sizeof *obj + 4u + name_len + delta_name_pad(name_len)) {
@@ -970,8 +963,8 @@ static int cargo_apply_lists(uint64_t *ids, uint32_t *kinds, uint32_t *count, ui
     uint32_t i;
     int slot = -1;
 
-    if (n > PROTO_MAP5_CARGO_CAP) {
-        n = PROTO_MAP5_CARGO_CAP;
+    if (n > PROTO_MAP6_CARGO_CAP) {
+        n = PROTO_MAP6_CARGO_CAP;
     }
     for (i = 0; i < n; i++) {
         if (ids[i] == object_id) {
@@ -995,7 +988,7 @@ static int cargo_apply_lists(uint64_t *ids, uint32_t *kinds, uint32_t *count, ui
         kinds[slot] = designation;
         return 0;
     }
-    if (slot >= 0 || *count >= PROTO_MAP5_CARGO_CAP) {
+    if (slot >= 0 || *count >= PROTO_MAP6_CARGO_CAP) {
         return -1;
     }
     ids[*count] = object_id;
@@ -1142,7 +1135,7 @@ static int apply_one(struct agent_observed *view, struct afford_tab *tab, uint64
             memcpy(&action_id, body + 8, sizeof action_id);
             memcpy(&target_count, body + 10, sizeof target_count);
             memcpy(&reserved, body + 12, sizeof reserved);
-            if (reserved != 0 || target_count > PROTO_MAP5_AFFORD_TARGETS) {
+            if (reserved != 0 || target_count > PROTO_MAP6_AFFORD_TARGETS) {
                 return -1;
             }
             if (n != 16u + (uint32_t)target_count * (uint32_t)sizeof(struct proto_afford_target)) {
@@ -1153,7 +1146,7 @@ static int apply_one(struct agent_observed *view, struct afford_tab *tab, uint64
             if (actor_id != only_actor) {
                 return 0;
             }
-            if (afford_mutate(view->affords, &view->afford_count, PROTO_MAP5_AFFORD_ACTIONS, code,
+            if (afford_mutate(view->affords, &view->afford_count, PROTO_MAP6_AFFORD_ACTIONS, code,
                               action_id, target_count, code == PROTO_DELTA_AFFORD_REMOVE ? NULL : body + 16) !=
                 0) {
                 return -1;
@@ -1175,7 +1168,7 @@ static int apply_one(struct agent_observed *view, struct afford_tab *tab, uint64
                 is_early = 1;
             }
             if (is_early &&
-                afford_mutate(view->affords, &view->afford_count, PROTO_MAP5_AFFORD_ACTIONS, code,
+                afford_mutate(view->affords, &view->afford_count, PROTO_MAP6_AFFORD_ACTIONS, code,
                               action_id, target_count, targets) != 0) {
                 return -1;
             }
@@ -1210,7 +1203,7 @@ static int apply_one(struct agent_observed *view, struct afford_tab *tab, uint64
             memcpy(&quantity, body + 20, sizeof quantity);
             memcpy(&name_len, body + 24, sizeof name_len);
             memcpy(&reserved, body + 26, sizeof reserved);
-            if (reserved != 0 || name_len > PROTO_MAP5_NAME_MAX) {
+            if (reserved != 0 || name_len > PROTO_MAP6_NAME_MAX) {
                 return -1;
             }
             if (n != 28u + name_len + delta_name_pad(name_len)) {
@@ -1284,8 +1277,8 @@ static void refresh_actions(struct agent_observed *view) {
     uint32_t i;
     uint32_t afford_n = view->afford_count;
 
-    if (afford_n > PROTO_MAP5_AFFORD_ACTIONS) {
-        afford_n = PROTO_MAP5_AFFORD_ACTIONS;
+    if (afford_n > PROTO_MAP6_AFFORD_ACTIONS) {
+        afford_n = PROTO_MAP6_AFFORD_ACTIONS;
     }
     for (i = 0; i < afford_n; i++) {
         uint32_t j;
@@ -1552,12 +1545,12 @@ int agent_afford_has(uint64_t actor, uint16_t action, uint64_t target) {
         if (body->actor_id != actor || !body->have_front) {
             continue;
         }
-        for (a = 0; a < body->front.afford_count && a < PROTO_MAP5_AFFORD_ACTIONS; a++) {
+        for (a = 0; a < body->front.afford_count && a < PROTO_MAP6_AFFORD_ACTIONS; a++) {
             uint16_t t;
             if (body->front.affords[a].action_id != action) {
                 continue;
             }
-            for (t = 0; t < body->front.affords[a].target_count && t < PROTO_MAP5_AFFORD_TARGETS; t++) {
+            for (t = 0; t < body->front.affords[a].target_count && t < PROTO_MAP6_AFFORD_TARGETS; t++) {
                 if (body->front.affords[a].targets[t].entity_id == target) {
                     found = 1;
                 }
@@ -1572,12 +1565,12 @@ int agent_afford_has(uint64_t actor, uint16_t action, uint64_t target) {
         if (tab->row[i].actor_id != actor) {
             continue;
         }
-        for (a = 0; a < tab->row[i].count && a < PROTO_MAP5_AFFORD_ACTIONS; a++) {
+        for (a = 0; a < tab->row[i].count && a < PROTO_MAP6_AFFORD_ACTIONS; a++) {
             uint16_t t;
             if (tab->row[i].acts[a].action_id != action) {
                 continue;
             }
-            for (t = 0; t < tab->row[i].acts[a].target_count && t < PROTO_MAP5_AFFORD_TARGETS; t++) {
+            for (t = 0; t < tab->row[i].acts[a].target_count && t < PROTO_MAP6_AFFORD_TARGETS; t++) {
                 if (tab->row[i].acts[a].targets[t].entity_id == target) {
                     found = 1;
                 }
@@ -2050,8 +2043,8 @@ int agent_view_cargo_actor_slot(int slot, uint64_t actor_id, uint64_t *object_id
     if (n > (uint32_t)cap) {
         n = (uint32_t)cap;
     }
-    if (n > PROTO_MAP5_CARGO_CAP) {
-        n = PROTO_MAP5_CARGO_CAP;
+    if (n > PROTO_MAP6_CARGO_CAP) {
+        n = PROTO_MAP6_CARGO_CAP;
     }
     if (n > 0) {
         memcpy(object_ids, front->cargo_id, (size_t)n * sizeof *object_ids);

@@ -1,6 +1,6 @@
 ;;;; Deer and hall. One command per actor per generation. Every admitted
 ;;;; body is visited, up to the spawn cap. A send that does not stage
-;;;; does not hold that body. Designations 10 and 20 are the ruleset5
+;;;; does not hold that body. Designations 10 and 20 are the ruleset6
 ;;;; names for this scene. Goals come from find-nearest at this body's
 ;;;; cell. The C layer uses the belief map when the connection has one.
 (in-package #:agent-lisp)
