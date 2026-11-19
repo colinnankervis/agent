@@ -91,6 +91,6 @@ After HELLO the same socket speaks the view frames. The snapshot frame's `nbytes
 
 ## Components the C layer reads
 
-Living agents carry two components together. Halls, stores, terrain, loose items, deer, and corpses do not. A version-5 entity with neither component still loads. `OBJ5` stays version 5.
+Living bodies carry vitals and identity together. A hall, an item, and a corpse store neither. The entity prefix is `PROTO_OBJ6_ENTITY_BYTES`. Component types are `PROTO_COMP_*`.
 
 Vitals are health, thirst, and hunger, each 0 through 100, stored as four bytes with a reserved byte. A new body starts at health 100, thirst 0, and hunger 0. No ruleset reads or writes those values. The published object is 40 bytes. `agent_mark` is 1 when both components are present. The three vital bytes and `actor_id` follow. A mark of 0 forces those fields to 0. The C layer reads them from its own object in the snapshot. It does not simulate decay. The cognitive schema's hunger desire is a different name and is not this byte

@@ -1118,7 +1118,7 @@ static int store_bundle_snapshot(const uint8_t *p, uint32_t n) {
         p += id_bytes;
     }
     rules = agent_ruleset_for(snap.ruleset_id);
-    if (snap.ruleset_id == 5u || snap.ruleset_id == 6u) {
+    if (snap.ruleset_id == 6u) {
         if (!rules) {
             return -1;
         }

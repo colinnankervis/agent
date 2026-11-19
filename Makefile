@@ -2,7 +2,7 @@
 # link a ruleset and does not link SBCL.
 CC := cc
 CFLAGS := -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread
-INCLUDES := -Iinclude -Iagenthost -Iagentworker -Irulesets/ruleset5 -Irulesets/ruleset6 -I../protocol
+INCLUDES := -Iinclude -Iagenthost -Iagentworker -Irulesets/ruleset6 -I../protocol
 MYSQL_CFLAGS := $(shell pkg-config --cflags libmariadb)
 MYSQL_LIBS := $(shell pkg-config --libs libmariadb)
 
@@ -88,7 +88,7 @@ WORKER_OBJS := \
 
 .PHONY: all clean ring-test ruleset-test ruleset6-step-test slice fasl lisp-install route-test belief-test delta-test
 
-all: build/agenthost build/libruleset5.a build/agentworker build/agent.core build/view_fixture
+all: build/agenthost build/agentworker build/agent.core build/view_fixture
 
 build:
 	mkdir -p build
@@ -105,12 +105,6 @@ build/log_line.o: log_line.c include/log_line.h | build
 build/agenthost: build/agenthost.o build/lisp_plane.o build/log_line.o
 	$(CC) $(CFLAGS) -o $@ build/agenthost.o build/lisp_plane.o build/log_line.o $(MYSQL_LIBS)
 
-build/ruleset5.o: rulesets/ruleset5/ruleset5.c rulesets/ruleset5/ruleset5.h rulesets/ruleset5/ruleset_contract.h | build
-	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ rulesets/ruleset5/ruleset5.c
-
-build/libruleset5.a: build/ruleset5.o
-	ar rcs $@ build/ruleset5.o
-
 build/ruleset6.o: rulesets/ruleset6/ruleset6.c rulesets/ruleset6/ruleset6.h rulesets/ruleset6/ruleset_contract.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ rulesets/ruleset6/ruleset6.c
 
@@ -126,10 +120,10 @@ build/lisp_runtime.o: agentworker/lisp_runtime.c | build
 build/login.o: agentworker/login.c agentworker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/login.c
 
-build/map.o: agentworker/map.c agentworker/layer.h rulesets/ruleset5/ruleset5.h rulesets/ruleset6/ruleset6.h | build
+build/map.o: agentworker/map.c agentworker/layer.h rulesets/ruleset6/ruleset6.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/map.c
 
-build/command.o: agentworker/command.c agentworker/layer.h rulesets/ruleset5/ruleset_contract.h | build
+build/command.o: agentworker/command.c agentworker/layer.h rulesets/ruleset6/ruleset_contract.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/command.c
 
 build/log.o: agentworker/log.c agentworker/layer.h | build
@@ -172,8 +166,8 @@ build/agent.core: lisp/image.lisp | build
 		--load lisp/image.lisp \
 		--eval '(agent-lisp:save-image "build/agent.core")'
 
-build/agentworker: $(WORKER_OBJS) build/sbcl-nomain.o build/agent.core build/libruleset5.a build/libruleset6.a
-	$(CC) $(CFLAGS) -o $@ $(WORKER_OBJS) build/sbcl-nomain.o build/libruleset5.a build/libruleset6.a \
+build/agentworker: $(WORKER_OBJS) build/sbcl-nomain.o build/agent.core build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ $(WORKER_OBJS) build/sbcl-nomain.o build/libruleset6.a \
 		$(MYSQL_LIBS) -ldl -lm $(EXPORTS)
 
 build/view_fixture.o: fixture/view_fixture.c | build
@@ -188,17 +182,17 @@ build/ring_test.o: fixture/ring_test.c include/lisp_plane.h | build
 build/ring_test: build/ring_test.o build/lisp_plane.o build/log_line.o
 	$(CC) $(CFLAGS) -o $@ build/ring_test.o build/lisp_plane.o build/log_line.o
 
-build/ruleset_test.o: fixture/ruleset_test.c rulesets/ruleset5/ruleset5.h | build
+build/ruleset_test.o: fixture/ruleset_test.c rulesets/ruleset6/ruleset6.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/ruleset_test.c
 
-build/ruleset_test: build/ruleset_test.o build/libruleset5.a
-	$(CC) $(CFLAGS) -o $@ build/ruleset_test.o build/libruleset5.a
+build/ruleset_test: build/ruleset_test.o build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ build/ruleset_test.o build/libruleset6.a
 
 build/delta_test.o: fixture/delta_test.c agentworker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/delta_test.c
 
-build/delta_test: build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
-	$(CC) $(CFLAGS) -o $@ build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
+build/delta_test: build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset6.a
 
 ring-test: build/ring_test
 	./build/ring_test
@@ -247,8 +241,8 @@ delta-test: build/delta_test
 build/belief_test.o: fixture/belief_test.c agentworker/belief.h include/agent.h agentworker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/belief_test.c
 
-build/belief_test: build/belief_test.o build/belief.o build/belief_use.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
-	$(CC) $(CFLAGS) -o $@ build/belief_test.o build/belief.o build/belief_use.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
+build/belief_test: build/belief_test.o build/belief.o build/belief_use.o build/map.o build/slot.o build/log_line.o build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ build/belief_test.o build/belief.o build/belief_use.o build/map.o build/slot.o build/log_line.o build/libruleset6.a
 
 belief-test: build/belief_test
 	./build/belief_test
@@ -256,8 +250,8 @@ belief-test: build/belief_test
 build/route_test.o: fixture/route_test.c agentworker/layer.h include/agent.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/route_test.c
 
-build/route_test: build/route_test.o build/command.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
-	$(CC) $(CFLAGS) -o $@ build/route_test.o build/command.o build/map.o build/slot.o build/log_line.o build/libruleset5.a build/libruleset6.a
+build/route_test: build/route_test.o build/command.o build/map.o build/slot.o build/log_line.o build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ build/route_test.o build/command.o build/map.o build/slot.o build/log_line.o build/libruleset6.a
 
 route-test: build/route_test
 	./build/route_test

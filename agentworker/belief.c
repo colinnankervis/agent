@@ -20,9 +20,9 @@ struct belief_cache {
 	uint32_t chunks;
 	struct proto_map6_cell *cells;
 	uint8_t *filled;
-	struct proto_map_object objects[PROTO_MAP5_OBJECT_CAP];
-	uint16_t name_len[PROTO_MAP5_OBJECT_CAP];
-	char name[PROTO_MAP5_OBJECT_CAP][PROTO_VIEW_NAME_MAX + 1];
+	struct proto_map_object objects[PROTO_MAP6_OBJECT_CAP];
+	uint16_t name_len[PROTO_MAP6_OBJECT_CAP];
+	char name[PROTO_MAP6_OBJECT_CAP][PROTO_VIEW_NAME_MAX + 1];
 	uint32_t object_count;
 };
 
@@ -195,7 +195,7 @@ static int upsert_object(struct belief_cache *map, const struct proto_map_object
 			memcpy(map->name[i], text, text_n);
 		return 0;
 	}
-	if (map->object_count >= PROTO_MAP5_OBJECT_CAP)
+	if (map->object_count >= PROTO_MAP6_OBJECT_CAP)
 		return 0;
 	slot = map->object_count++;
 	map->objects[slot] = *obj;
@@ -323,7 +323,7 @@ int belief_cache_image(struct belief_cache *map, const void *payload, uint32_t n
 	if (take_bytes(&p, end, &snap, sizeof snap) != 0 || snap.reserved != 0 ||
 	    snap.ruleset_id != 6u || snap.cell_count == 0 ||
 	    snap.cell_count > PROTO_VIEW_MAX_CELLS ||
-	    snap.object_count > PROTO_MAP5_OBJECT_CAP) {
+	    snap.object_count > PROTO_MAP6_OBJECT_CAP) {
 		rc = -1;
 		goto out;
 	}
@@ -413,7 +413,7 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 	const uint8_t *end;
 	struct proto_view_map_delta hdr;
 	struct proto_view6_window win;
-	uint64_t replaced[PROTO_MAP5_OBJECT_CAP];
+	uint64_t replaced[PROTO_MAP6_OBJECT_CAP];
 	uint32_t nreplaced = 0;
 	uint32_t i;
 	int rc = 0;
@@ -492,7 +492,7 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 			}
 			text = body + sizeof obj + 4u;
 			upsert_object(map, &obj, (const char *)text, name_n);
-			if (nreplaced < PROTO_MAP5_OBJECT_CAP)
+			if (nreplaced < PROTO_MAP6_OBJECT_CAP)
 				replaced[nreplaced++] = obj.object_id;
 		} else {
 			rc = -1;

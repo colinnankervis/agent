@@ -68,15 +68,51 @@ static void fill_grid(struct agent_observed *view) {
     int x;
 
     memset(view, 0, sizeof *view);
-    for (y = 0; y < 10; y++) {
-        for (x = 0; x < 10; x++) {
+    view->have_window = 1;
+    view->origin_x = 0;
+    view->origin_y = 0;
+    view->ruleset_id = 6;
+    for (y = 0; y < 9; y++) {
+        for (x = 0; x < 9; x++) {
             view->cells[i].x = x;
             view->cells[i].y = y;
             view->cells[i].material_id = PROTO_TERRAIN_PLAINS;
             i++;
         }
     }
-    view->cell_count = 100;
+    view->cell_count = 81;
+}
+
+/* strip_view6 requires the window before the ops, including an empty delta. */
+static int apply6(const struct proto_view_delta *delta, const uint8_t *ops, uint32_t n) {
+    uint8_t buf[8192];
+    struct proto_view6_window win;
+
+    if ((uint32_t)sizeof win + n > sizeof buf) {
+        return 1;
+    }
+    memset(&win, 0, sizeof win);
+    memcpy(buf, &win, sizeof win);
+    if (n != 0 && ops != NULL) {
+        memcpy(buf + sizeof win, ops, n);
+    }
+    return agent_view_apply_delta(delta, buf, (uint32_t)sizeof win + n);
+}
+
+static int bundle6(uint64_t actor, const struct proto_view_delta *delta, const uint8_t *ops,
+                   uint32_t n) {
+    uint8_t buf[8192];
+    struct proto_view6_window win;
+
+    if ((uint32_t)sizeof win + n > sizeof buf) {
+        return 1;
+    }
+    memset(&win, 0, sizeof win);
+    memcpy(buf, &win, sizeof win);
+    if (n != 0 && ops != NULL) {
+        memcpy(buf + sizeof win, ops, n);
+    }
+    return agent_view_bundle_delta(actor, delta, buf, (uint32_t)sizeof win + n);
 }
 
 int main(void) {
@@ -94,7 +130,7 @@ int main(void) {
     view.objects[0].y = 3;
     view.objects[0].designation_id = 10;
     view.generation = 1;
-    view.ruleset_id = 5;
+    view.ruleset_id = 6;
     view.world_version = 7;
     view.agent_version = 2;
     expect(agent_view_publish(&view) == 0, "publish base");
@@ -102,7 +138,7 @@ int main(void) {
     memset(&delta, 0, sizeof delta);
     delta.generation = 2;
     delta.op_count = 1;
-    delta.ruleset_id = 5;
+    delta.ruleset_id = 6;
     delta.sim_tick = 2;
     delta.base_world_version = 7;
     delta.world_version = 8;
@@ -113,7 +149,7 @@ int main(void) {
     memset(ops, 0, sizeof ops);
     memcpy(ops, &op, sizeof op);
     memcpy(ops + sizeof op, &id, sizeof id);
-    expect(agent_view_apply_delta(&delta, ops, (uint32_t)sizeof ops) == 0, "remove applies");
+    expect(apply6(&delta, ops, (uint32_t)sizeof ops) == 0, "remove applies");
     expect(agent_view_copy(&view) == 0, "copy after remove");
     expect(view.object_count == 0, "deer gone");
     expect(view.world_version == 8, "world advanced");
@@ -123,7 +159,7 @@ int main(void) {
     delta.generation = 3;
     delta.base_world_version = 7;
     delta.world_version = 9;
-    expect(agent_view_apply_delta(&delta, ops, (uint32_t)sizeof ops) == 1, "stale base");
+    expect(apply6(&delta, ops, (uint32_t)sizeof ops) == 1, "stale base");
     expect(agent_view_copy(&view) == 0, "copy after reject");
     expect(view.object_count == 0, "deer stays gone");
     expect(view.world_version == 8, "world stays");
@@ -142,7 +178,7 @@ int main(void) {
         expect(agent_roster_apply(0, PROTO_ROSTER_BIRTH, 42, 1) == 0, "admit harvest actor");
         fill_grid(&view);
         view.generation = 4;
-        view.ruleset_id = 5;
+        view.ruleset_id = 6;
         view.world_version = 10;
         view.agent_version = 1;
         view.object_count = 1;
@@ -161,7 +197,7 @@ int main(void) {
         memset(&delta, 0, sizeof delta);
         delta.generation = 5;
         delta.op_count = 1;
-        delta.ruleset_id = 5;
+        delta.ruleset_id = 6;
         delta.sim_tick = 5;
         delta.base_world_version = 10;
         delta.world_version = 10;
@@ -186,7 +222,7 @@ int main(void) {
         memcpy(add + add_n, &target, sizeof target);
         add_n += (uint32_t)sizeof target;
         expect(add_n == (uint32_t)sizeof add, "afford add size");
-        expect(agent_view_apply_delta(&delta, add, add_n) == 0, "harvest afford applies");
+        expect(apply6(&delta, add, add_n) == 0, "harvest afford applies");
         expect(agent_view_copy(&view) == 0, "copy after afford");
         expect(view.afford_count == 2, "harvest afford stored");
         expect(view.action_count == 2, "harvest action listed");
@@ -209,7 +245,7 @@ int main(void) {
         expect(agent_roster_apply(0, PROTO_ROSTER_BIRTH, second, 11) == 0, "admit second");
         fill_grid(&view);
         view.generation = 6;
-        view.ruleset_id = 5;
+        view.ruleset_id = 6;
         view.world_version = 11;
         view.agent_version = 1;
         view.object_count = 2;
@@ -232,7 +268,7 @@ int main(void) {
         memset(&delta, 0, sizeof delta);
         delta.generation = 7;
         delta.op_count = 1;
-        delta.ruleset_id = 5;
+        delta.ruleset_id = 6;
         delta.sim_tick = 7;
         delta.base_world_version = 11;
         delta.world_version = 11;
@@ -257,7 +293,7 @@ int main(void) {
         memcpy(add + add_n, &target, sizeof target);
         add_n += (uint32_t)sizeof target;
         expect(add_n == (uint32_t)sizeof add, "second afford size");
-        expect(agent_view_apply_delta(&delta, add, add_n) == 0, "second afford applies");
+        expect(apply6(&delta, add, add_n) == 0, "second afford applies");
         expect(agent_view_copy(&view) == 0, "copy after second afford");
         expect(view.afford_count == 1, "flat list stays the earliest");
         expect(view.affords[0].action_id == (uint16_t)PROTO_ACTION_W, "earliest afford unchanged");
@@ -293,7 +329,7 @@ int main(void) {
         expect(agent_roster_apply(0, PROTO_ROSTER_BIRTH, second, 11) == 0, "cargo admit second");
         fill_grid(&view);
         view.generation = 8;
-        view.ruleset_id = 5;
+        view.ruleset_id = 6;
         view.world_version = 12;
         view.agent_version = 1;
         view.object_count = 2;
@@ -312,14 +348,14 @@ int main(void) {
         memset(&delta, 0, sizeof delta);
         delta.generation = 9;
         delta.op_count = 1;
-        delta.ruleset_id = 5;
+        delta.ruleset_id = 6;
         delta.sim_tick = 9;
         delta.base_world_version = 12;
         delta.world_version = 12;
         delta.agent_version = 2;
         op_n = cargo_add(opbuf, (uint32_t)sizeof opbuf, first, 77, 11);
         expect(op_n != 0, "first cargo size");
-        expect(agent_view_apply_delta(&delta, opbuf, op_n) == 0, "earliest cargo add");
+        expect(apply6(&delta, opbuf, op_n) == 0, "earliest cargo add");
         expect(agent_view_copy(&view) == 0, "copy earliest cargo");
         expect(view.cargo_count == 1 && view.cargo_id[0] == 77 && view.cargo_kind[0] == 11,
                "flat list is the earliest item");
@@ -332,7 +368,7 @@ int main(void) {
         delta.generation = 10;
         delta.agent_version = 3;
         op_n = cargo_add(opbuf, (uint32_t)sizeof opbuf, second, 88, 11);
-        expect(agent_view_apply_delta(&delta, opbuf, op_n) == 0, "second cargo add");
+        expect(apply6(&delta, opbuf, op_n) == 0, "second cargo add");
         expect(agent_view_copy(&view) == 0, "copy second cargo");
         expect(view.cargo_count == 1 && view.cargo_id[0] == 77, "flat list stays the earliest");
         expect(agent_self_actor_slot(0, second, &x, &y, &carry, &gen) == 0 && carry == 1,
@@ -342,7 +378,7 @@ int main(void) {
 
         delta.generation = 11;
         op_n = cargo_remove(opbuf, (uint32_t)sizeof opbuf, second, 77);
-        expect(agent_view_apply_delta(&delta, opbuf, op_n) != 0, "missing item fails the delta");
+        expect(apply6(&delta, opbuf, op_n) != 0, "missing item fails the delta");
         expect(agent_view_copy(&view) == 0, "copy after failed remove");
         expect(view.cargo_count == 1 && view.cargo_id[0] == 77 && view.generation == 10,
                "failed remove leaves the view");
@@ -351,7 +387,7 @@ int main(void) {
 
         delta.generation = 11;
         op_n = cargo_add(opbuf, (uint32_t)sizeof opbuf, stranger, 99, 11);
-        expect(agent_view_apply_delta(&delta, opbuf, op_n) == 0, "stranger cargo is skipped");
+        expect(apply6(&delta, opbuf, op_n) == 0, "stranger cargo is skipped");
         expect(agent_view_copy(&view) == 0, "copy after stranger");
         expect(view.cargo_count == 1 && view.cargo_id[0] == 77, "stranger leaves the flat list");
         expect(agent_self_actor_slot(0, first, &x, &y, &carry, &gen) == 0 && carry == 1,
@@ -388,7 +424,7 @@ int main(void) {
         expect(agent_roster_apply(0, PROTO_ROSTER_BIRTH, second, 31) == 0, "bundle admit second");
         fill_grid(&body);
         body.generation = 30;
-        body.ruleset_id = 5;
+        body.ruleset_id = 6;
         body.sim_tick = 30;
         body.world_version = 20;
         body.agent_version = 4;
@@ -425,7 +461,7 @@ int main(void) {
         memset(&delta, 0, sizeof delta);
         delta.generation = 31;
         delta.op_count = 1;
-        delta.ruleset_id = 5;
+        delta.ruleset_id = 6;
         delta.sim_tick = 31;
         delta.base_world_version = 20;
         delta.world_version = 20;
@@ -433,10 +469,10 @@ int main(void) {
         op_n = cargo_add(opbuf, (uint32_t)sizeof opbuf, first, 99, 11);
         expect(op_n != 0, "bundle cargo size");
         expect(agent_view_bundle_begin(31, 2) == 0, "delta bundle begin");
-        expect(agent_view_bundle_delta(first, &delta, opbuf, op_n) == 0, "first cargo delta");
+        expect(bundle6(first, &delta, opbuf, op_n) == 0, "first cargo delta");
         delta.op_count = 0;
         delta.agent_version = 5;
-        expect(agent_view_bundle_delta(second, &delta, NULL, 0) == 0, "second empty delta");
+        expect(bundle6(second, &delta, NULL, 0) == 0, "second empty delta");
         expect(agent_view_bundle_commit() == 0, "delta bundle commit");
         agent_view_clock(&tick, &gen);
         expect(gen == 31, "one delta bundle advances once");
@@ -451,7 +487,7 @@ int main(void) {
 
         fill_grid(&body);
         body.generation = 32;
-        body.ruleset_id = 5;
+        body.ruleset_id = 6;
         body.sim_tick = 32;
         body.world_version = 20;
         body.agent_version = 9;
@@ -464,7 +500,7 @@ int main(void) {
         delta.agent_version = 5;
         expect(agent_view_bundle_begin(32, 2) == 0, "failed bundle begin");
         expect(agent_view_bundle_snapshot(first, &body) == 0, "failed bundle writes a back");
-        expect(agent_view_bundle_delta(second, &delta, NULL, 0) != 0, "bad base fails the entry");
+        expect(bundle6(second, &delta, NULL, 0) != 0, "bad base fails the entry");
         expect(agent_view_bundle_commit() != 0, "failed bundle does not commit");
         agent_view_clock(&tick, &gen);
         expect(gen == 31, "failed bundle leaves the generation");
