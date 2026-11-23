@@ -25,7 +25,7 @@ load testagent1 harvest 1
 unload testagent1 harvest-1
 ```
 
-The host takes the lowest empty slot. It does not take a worker name on `load`. `<script>` is `scripts/<script>.lisp`, and that file loads the sibling `<script>.fasl`. Both files are in the game's `agent/scripts/` directory. `make fasl SCRIPT=<name>` builds the fasl. `make lisp-install SCRIPT=<name> GAME=<gamename>` copies both. Every ready connection stays open to births. The roster starts empty. The reply names the placement, `caste.id`, and the display name.
+The host takes the lowest empty slot. It does not take a worker name on `load`. `<script>` is `scripts/<script>.lisp`, and that file loads the sibling `<script>.fasl`. Both files are in the game's `agent/scripts/` directory. `make fasl SCRIPT=<name>` builds the fasl in the source tree. Copy both files into that directory before loading them into a running game. Every ready connection stays open to births. The roster starts empty. The reply names the placement, `caste.id`, and the display name.
 
 `spawnunit <caste_id> <x> <y>` is a view command, not this channel. It is action 20. It goes to the simulation. `<caste_id>` is `caste.id`. `spawnunit <display_name>` is the same action after the client resolves that stored name and the game master confirms the cursor cell. See `agent-spawn.md`.
 
