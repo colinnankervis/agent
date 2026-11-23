@@ -86,7 +86,7 @@ WORKER_OBJS := \
 	build/log_line.o \
 	build/desire.o
 
-.PHONY: all clean ring-test ruleset-test ruleset6-step-test slice fasl lisp-install route-test belief-test delta-test
+.PHONY: all clean ring-test ruleset-test ruleset6-step-test slice fasl route-test belief-test delta-test
 
 all: build/agenthost build/agentworker build/agent.core build/view_fixture
 
@@ -224,16 +224,6 @@ lisp/scripts/%.fasl: lisp/scripts/%.lisp lisp/scripts/compile-script.lisp
 		--noinform --disable-debugger --no-userinit --no-sysinit \
 		--non-interactive --load lisp/scripts/compile-script.lisp \
 		--eval '(agent-lisp:compile-script "$*")'
-
-# GAME is one directory under /home/gamed. Copies the source and the fasl
-# into that game's agent scripts directory, under the script name.
-lisp-install:
-	@test -n "$(SCRIPT)" && test -n "$(GAME)" || { echo "usage: make lisp-install SCRIPT=<name> GAME=<gamename>"; exit 1; }
-	@printf '%s\n' "$(SCRIPT)" | grep -Eq '^[A-Za-z][A-Za-z0-9_-]*$$' || { echo "usage: make lisp-install SCRIPT=<name> GAME=<gamename>"; exit 1; }
-	@printf '%s\n' "$(GAME)" | grep -Eq '^[A-Za-z][A-Za-z0-9_-]*$$' || { echo "usage: make lisp-install SCRIPT=<name> GAME=<gamename>"; exit 1; }
-	@$(MAKE) lisp/scripts/$(SCRIPT).fasl
-	cp lisp/scripts/$(SCRIPT).lisp lisp/scripts/$(SCRIPT).fasl \
-		/home/gamed/$(GAME)/agent/scripts/
 
 delta-test: build/delta_test
 	./build/delta_test
