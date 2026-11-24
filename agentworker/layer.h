@@ -67,6 +67,9 @@ void agent_roster_reset(int slot);
 /* 0 applied. -1 the slot or the op is unusable. A full roster ignores a birth. */
 int agent_roster_apply(int slot, uint32_t op, uint64_t actor_id, uint64_t object_id);
 int agent_roster_has(int slot, uint64_t actor_id);
+/* 1 and *object_id is the body paired with actor_id. 0 when that actor
+   is absent or the stored object id is 0. */
+int agent_roster_object(int slot, uint64_t actor_id, uint64_t *object_id);
 /* 1 and *actor_id is the earliest admitted actor. 0 when the roster is empty. */
 int agent_roster_earliest(int slot, uint64_t *actor_id);
 /* 1 when an admitted actor is in the view. Writes that actor and its cell. */
@@ -140,6 +143,11 @@ void agent_log_configure(const char *cnf, const char *database);
 void agent_log_start(void);
 void agent_log_stop(void);
 void agent_log_set_agent(long long agent_id, int known);
+/* Same row as agent_log_error. have_actor and have_entity are 0 to store
+   SQL NULL. A zero id is stored as NULL. Not an alien. */
+int agent_log_error_ids(const char *text,
+                        unsigned long long actor_id, int have_actor,
+                        unsigned long long entity_id, int have_entity);
 /* One agent_log row for a roster death. A slot clear does not call this. */
 void agent_log_life(uint64_t actor_id, uint64_t entity_id);
 

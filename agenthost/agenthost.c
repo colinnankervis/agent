@@ -1,7 +1,7 @@
 /* Per-game supervisor. No SBCL, no view socket, no .key read.
    The control thread is the only publisher and the only consumer
-   of every ring. The logger thread inserts, reads occupancy, and
-   does not publish. */
+   of every ring. The logger thread inserts, reads occupancy and
+   GC counts, and does not publish. */
 #include "lisp_plane.h"
 #include "login/login.h"
 #include "view/view.h"
@@ -397,8 +397,12 @@ static uint32_t admin_threshold(uint32_t max_occ, uint32_t cap) {
 }
 
 static MYSQL_STMT *admin_stmt;
+static MYSQL_STMT *admin_gc_stmt;
 static MYSQL *admin_conn;
 static int admin_told;
+static int gc_told;
+static pid_t gc_pid[PLANE_WORKERS_MAX];
+static uint64_t gc_seen[PLANE_WORKERS_MAX];
 
 static void admin_fail(void) {
     if (!admin_told) {
@@ -407,10 +411,21 @@ static void admin_fail(void) {
     }
 }
 
+static void gc_fail(void) {
+    if (!gc_told) {
+        note("admin_log gc was not written\n");
+        gc_told = 1;
+    }
+}
+
 static void admin_detach(void) {
     if (admin_stmt) {
         mysql_stmt_close(admin_stmt);
         admin_stmt = NULL;
+    }
+    if (admin_gc_stmt) {
+        mysql_stmt_close(admin_gc_stmt);
+        admin_gc_stmt = NULL;
     }
     admin_conn = NULL;
 }
@@ -436,13 +451,13 @@ static int admin_insert(MYSQL *db, const char *region, uint32_t current, uint32_
     if (!admin_stmt) {
         admin_stmt = mysql_stmt_init(db);
         if (!admin_stmt) {
-            admin_conn = NULL;
+            admin_detach();
             return -1;
         }
         if (mysql_stmt_prepare(admin_stmt, sql, (unsigned long)(sizeof sql - 1)) != 0) {
             mysql_stmt_close(admin_stmt);
             admin_stmt = NULL;
-            admin_conn = NULL;
+            admin_detach();
             return -1;
         }
     }
@@ -470,9 +485,77 @@ static int admin_insert(MYSQL *db, const char *region, uint32_t current, uint32_
     b[4].buffer = &pct;
     b[4].is_unsigned = 1;
     if (mysql_stmt_bind_param(admin_stmt, b) != 0 || mysql_stmt_execute(admin_stmt) != 0) {
-        mysql_stmt_close(admin_stmt);
-        admin_stmt = NULL;
-        admin_conn = NULL;
+        admin_detach();
+        return -1;
+    }
+    return 0;
+}
+
+static int admin_gc_insert(MYSQL *db, const char *region, uint64_t count, uint64_t pause_ns,
+                           uint64_t tasks, uint64_t mailbox, uint64_t bytes) {
+    static const char sql[] =
+        "INSERT INTO admin_log "
+        "(process_name, region_name, gc_count, gc_pause_ns, gc_tasks, "
+        "gc_mailbox_full, gc_bytes) "
+        "VALUES (?,?,?,?,?,?,?)";
+    MYSQL_BIND b[7];
+    unsigned long plen;
+    unsigned long rlen;
+    char process[] = "agenthost";
+    uint64_t ncount;
+    uint64_t npause;
+    uint64_t ntasks;
+    uint64_t nmailbox;
+    uint64_t nbytes;
+
+    if (admin_conn != db) {
+        admin_detach();
+        admin_conn = db;
+    }
+    if (!admin_gc_stmt) {
+        admin_gc_stmt = mysql_stmt_init(db);
+        if (!admin_gc_stmt) {
+            admin_detach();
+            return -1;
+        }
+        if (mysql_stmt_prepare(admin_gc_stmt, sql, (unsigned long)(sizeof sql - 1)) != 0) {
+            admin_detach();
+            return -1;
+        }
+    }
+    plen = (unsigned long)strlen(process);
+    rlen = (unsigned long)strlen(region);
+    ncount = count;
+    npause = pause_ns;
+    ntasks = tasks;
+    nmailbox = mailbox;
+    nbytes = bytes;
+    memset(b, 0, sizeof b);
+    b[0].buffer_type = MYSQL_TYPE_STRING;
+    b[0].buffer = process;
+    b[0].buffer_length = plen;
+    b[0].length = &plen;
+    b[1].buffer_type = MYSQL_TYPE_STRING;
+    b[1].buffer = (char *)region;
+    b[1].buffer_length = rlen;
+    b[1].length = &rlen;
+    b[2].buffer_type = MYSQL_TYPE_LONGLONG;
+    b[2].buffer = &ncount;
+    b[2].is_unsigned = 1;
+    b[3].buffer_type = MYSQL_TYPE_LONGLONG;
+    b[3].buffer = &npause;
+    b[3].is_unsigned = 1;
+    b[4].buffer_type = MYSQL_TYPE_LONGLONG;
+    b[4].buffer = &ntasks;
+    b[4].is_unsigned = 1;
+    b[5].buffer_type = MYSQL_TYPE_LONGLONG;
+    b[5].buffer = &nmailbox;
+    b[5].is_unsigned = 1;
+    b[6].buffer_type = MYSQL_TYPE_LONGLONG;
+    b[6].buffer = &nbytes;
+    b[6].is_unsigned = 1;
+    if (mysql_stmt_bind_param(admin_gc_stmt, b) != 0 || mysql_stmt_execute(admin_gc_stmt) != 0) {
+        admin_detach();
         return -1;
     }
     return 0;
@@ -513,6 +596,37 @@ static int admin_ring(MYSQL **db, int worker, int inbound, const char *which) {
     return 0;
 }
 
+static int admin_gc(MYSQL **db, int worker) {
+    struct plane_sample sample;
+    pid_t pid;
+    char region[32];
+
+    if (worker < 0 || worker >= PLANE_WORKERS_MAX) {
+        return 0;
+    }
+    pid = plane_worker_pid(plane, worker);
+    if (pid <= 0 || plane_stats(plane, worker, &sample) != 0) {
+        return 0;
+    }
+    if (pid != gc_pid[worker]) {
+        gc_pid[worker] = pid;
+        gc_seen[worker] = 0;
+    }
+    if (sample.gc_count == 0 || sample.gc_count <= gc_seen[worker]) {
+        return 0;
+    }
+    snprintf(region, sizeof region, "worker-%d-gc", worker);
+    if (admin_live(db) != 0 ||
+        admin_gc_insert(*db, region, sample.gc_count, sample.gc_pause_ns_last,
+                        sample.tasks_completed, sample.mailbox_full,
+                        sample.bytes_since_ready) != 0) {
+        gc_fail();
+        return -1;
+    }
+    gc_seen[worker] = sample.gc_count;
+    return 0;
+}
+
 static void admin_sample(MYSQL **db) {
     int n;
     int i;
@@ -526,6 +640,11 @@ static void admin_sample(MYSQL **db) {
             return;
         }
         if (admin_ring(db, i, 0, "out") != 0) {
+            return;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        if (admin_gc(db, i) != 0) {
             return;
         }
     }

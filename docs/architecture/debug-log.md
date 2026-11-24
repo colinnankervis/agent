@@ -53,7 +53,7 @@ A pool thread can record a debug line and return at once. A slow or dead databas
 
 - `agent_log(level, text)` copies and returns. 0 queued, 1 dropped. The seven narrating columns are NULL. `actor_id` and `entity_id` are NULL.
 - `agent_log_narrate(level, text, sketch_id, cursor, revision, have_revision, resume_token, reject_reason, affordance_id, request_seq, have_request_seq, actor_id, have_actor, entity_id, have_entity)` is the same copy. A null or empty string stores SQL NULL. `have_revision`, `have_request_seq`, `have_actor`, and `have_entity` are 0 to store SQL NULL. 0 queued, 1 dropped.
-- `agent_log_error(text)` queues one `agent_error_log` row. 0 queued, 1 dropped. It stores no mind. The same word split fills `action`, `target`, and `comment`. `outcome` is NULL.
+- `agent_log_error(text)` queues one `agent_error_log` row. 0 queued, 1 dropped. The public alien stores no mind. The socket reject path stores a mind and a body when the sent token still holds them. `request-full` is an `agent_error_log` row with both ids null, and it is not printed. The same word split fills `action`, `target`, and `comment`. `outcome` is NULL.
 - Slot: `sim_tick`, `generation`, `target_kind` when the target is a published object, length, truncated text, and the narrating fields the caller supplied. Both counters are 0 when no view is published.
 - Capacity 256. Overflow drops the new line. A drop that fits in the drop ring becomes one `agent_error_log` row with `event_kind` `log_drop`. The drop count is not written into a later think row.
 - The first drop is one stderr line, `agent_log dropped`.
