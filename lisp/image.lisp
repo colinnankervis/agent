@@ -87,6 +87,8 @@
   (arenas 0 :type sb-ext:word))
 
 (defvar *counters* nil)
+(defvar *slot-busy* nil)
+(defvar *think-max* nil)
 
 (sb-alien:define-alien-routine ("agent_pin_self" %pin-self) sb-alien:int
   (cpu sb-alien:int))
@@ -111,6 +113,10 @@
 (defun ensure-runtime ()
   (unless *counters*
     (setf *counters* (make-agent-counters)))
+  (unless *slot-busy*
+    (setf *slot-busy* (make-array +pool-max+ :initial-element 0)))
+  (unless *think-max*
+    (setf *think-max* (make-array +pool-max+ :initial-element nil)))
   (unless *task-lock*
     (setf *task-lock* (sb-thread:make-mutex :name "agent-tasks")
           *task-cv* (sb-thread:make-waitqueue :name "agent-tasks")
@@ -155,9 +161,32 @@ so two images compile independently and two callers in one image do not."
   (sb-thread:with-mutex (*compile-gate*)
     (load path)))
 
+(sb-alien:define-alien-routine ("agent_log_error" %agent-log-error) sb-alien:int
+  (text sb-alien:c-string))
+
+(sb-alien:define-alien-routine ("agent_alien_slot_set" %alien-slot-set) sb-alien:void
+  (slot sb-alien:int))
+
+(defun slot-busy-set (slot value)
+  (let ((mail (svref *mails* slot)))
+    (sb-thread:with-mutex ((agent-mail-lock mail))
+      (setf (svref *slot-busy* slot) value))))
+
+(defun note-think-max (slot ms)
+  ;; "wcet slot N M" keeps the slot in the comment. An integer second
+  ;; word would be parsed as a command and dropped on agent_error_log.
+  (when (and (>= slot 0) (< slot +pool-max+))
+    (let ((prev (svref *think-max* slot)))
+      (when (or (null prev) (> ms prev))
+        (setf (svref *think-max* slot) ms)
+        (%alien-slot-set slot)
+        (%agent-log-error (format nil "wcet slot ~D ~D" slot ms))))))
+
 (defun mailbox-post (id op a b)
   ;; Slot a is the mailbox index. Out of range drops the task so the
-  ;; ring advances. A full mailbox returns 1 and the ring keeps it.
+  ;; ring advances. Return 1 only when a non-think must stay on the ring.
+  ;; Return 2 when a THINK is discarded: the ring moves on, and the
+  ;; ingress loop does not drain an inspect request for it.
   (ensure-runtime)
   (let ((slot a))
     (unless (and (>= slot 0) (< slot *pool-n*))
@@ -168,7 +197,9 @@ so two images compile independently and two callers in one image do not."
           (return-from mailbox-post -1))
         (when (>= (- (agent-mail-tail mail) (agent-mail-head mail)) +slot-mail-cap+)
           (sb-ext:atomic-incf (agent-counters-mailbox-full *counters*))
-          (return-from mailbox-post 1))
+          (return-from mailbox-post (if (= op 1) 2 1)))
+        (when (and (= op 1) (plusp (svref *slot-busy* slot)))
+          (return-from mailbox-post 2))
         (let ((cell (svref (agent-mail-cells mail)
                            (logand (agent-mail-tail mail) +slot-mail-mask+))))
           (setf (agent-cell-id cell) id
@@ -336,12 +367,19 @@ so two images compile independently and two callers in one image do not."
   #-arena-allocator
   nil)
 
+(defun think-ms (t0)
+  (let* ((units internal-time-units-per-second)
+         (delta (max 0 (- (get-internal-real-time) t0))))
+    (floor (* delta 1000) units)))
+
 (defun run-task (arena op a b)
   ;; *in-tick* is thread-local once bound. compile-off-tick sees it and
   ;; refuses. The integer result is copied out before the arena rewinds.
+  ;; The third value is the script duration in milliseconds, or nil.
   (let ((*in-tick* t)
         (result 0)
-        (status 0))
+        (status 0)
+        (t0 (when (= op 1) (get-internal-real-time))))
     (handler-case
         (progn
           #+arena-allocator
@@ -358,7 +396,7 @@ so two images compile independently and two callers in one image do not."
             (multiple-value-setq (result status) (fit-i32 value st))))
       (error ()
         (setf result 0 status -1)))
-    (values result status)))
+    (values result status (when t0 (think-ms t0)))))
 
 (defun worker-loop (ordinal cpu)
   (when (>= cpu 0)
@@ -384,9 +422,16 @@ so two images compile independently and two callers in one image do not."
            (multiple-value-bind (id op a b ok) (take-task mail)
              (unless ok
                (return))
-             (multiple-value-bind (result status) (run-task arena op a b)
+             (when (= op 1)
+               (slot-busy-set a 1))
+             (multiple-value-bind (result status ms)
+                 (unwind-protect (run-task arena op a b)
+                   (when (= op 1)
+                     (slot-busy-set a 0)))
                (push-reply id status result)
-               (sb-ext:atomic-incf (agent-counters-tasks *counters*)))))
+               (sb-ext:atomic-incf (agent-counters-tasks *counters*))
+               (when ms
+                 (note-think-max a ms)))))
       #+arena-allocator
       (when (sb-vm:arena-p arena)
         (sb-vm:destroy-arena arena)))))
@@ -409,6 +454,9 @@ so two images compile independently and two callers in one image do not."
           (agent-counters-arenas *counters*) 0
           *workers-ready* 0
           *bytes-base* nil)
+    (dotimes (i +pool-max+)
+      (setf (svref *slot-busy* i) 0
+            (svref *think-max* i) nil))
     (sb-thread:with-mutex (*gc-lock*)
       (setf *gc-prev-real* sb-ext:*gc-real-time*
             *gc-last-ns* 0
