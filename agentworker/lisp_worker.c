@@ -168,14 +168,18 @@ static uint32_t pump_inbound(struct serve_ctx *ctx) {
             accepted = i + 1;
             continue;
         }
-        /* 1 means the mailbox is full. Leave the rest in the ring.
-           Fullness is only known from that return, so a request is
-           drained after the think is accepted. */
-        if (agent_lisp_post_task_impl(batch[i].id, batch[i].op, batch[i].a, batch[i].b) != 0) {
-            break;
+        /* 1 keeps this message on the ring. 2 is a discarded THINK:
+           commit past it and do not drain an inspect request. 0 is an
+           accepted task. A negative return is the image stopping. */
+        {
+            int posted = agent_lisp_post_task_impl(batch[i].id, batch[i].op,
+                                                   batch[i].a, batch[i].b);
+            if (posted < 0 || posted == 1) {
+                break;
+            }
+            if (posted == 0 && batch[i].op == PLANE_OP_THINK)
+                agent_inspect_request_drain_one(batch[i].a);
         }
-        if (batch[i].op == PLANE_OP_THINK)
-            agent_inspect_request_drain_one(batch[i].a);
         accepted = i + 1;
     }
     if (accepted > 0) {

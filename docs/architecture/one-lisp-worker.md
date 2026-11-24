@@ -6,6 +6,8 @@ One `agentworker` process is one C layer and one SBCL image (`build/agent.core`,
 
 Opcode 1 is THINK. `call-dispatch` in `lisp/image.lisp` binds `*think-slot*` and `*think-caste*` from the task and funcalls `*agent-think*`. LOAD and CLEAR stay on lisp-main. If opcode 3 or 4 reaches the pool, the callable returns status -1 and does not load or clear. There is no opcode 5 and no `*think-actor*`.
 
+The host phases the slots of one worker across that worker's period. The period is `10000 / rate` milliseconds. The step is the period divided by the worker's configured slot count. One pass posts the earliest due slot, and only when a caste is loaded there. Any other slot already due on that pass moves to its next phase with no think. A `THINK` that arrives while that slot is inside `*agent-think*`, or that finds the mailbox already full, is discarded. The full-mailbox count stays on the garbage-collection sample. A new per-slot maximum writes one `agent_error_log` row, action `wcet`, comment `slot N M`.
+
 CLEAR on lisp-main funcalls `*slot-clear*` with the slot when the script has set it.
 
 ## Load

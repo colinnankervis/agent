@@ -2092,21 +2092,121 @@ static void send_one_think(int index, int32_t slot, int32_t caste) {
     plane_try_send(plane, index, &msg, 1, &accepted);
 }
 
-static void send_thinks(int index) {
-    uint32_t state = 0;
+/* One grid per worker. Slot s is due at origin + n * period + s * step.
+   A pass posts only the earliest due slot, and only when it is ready. */
+static int think_gap_ms(int rate);
+static int think_live[PLANE_WORKERS_MAX];
+static int64_t think_due[PLANE_WORKERS_MAX][PLANE_POOL_MAX];
+
+static void think_grid_clear(int index) {
+    if (index >= 0 && index < PLANE_WORKERS_MAX) {
+        think_live[index] = 0;
+    }
+}
+
+static void think_grid_clear_all(void) {
+    int i;
+    for (i = 0; i < PLANE_WORKERS_MAX; i++) {
+        think_live[i] = 0;
+    }
+}
+
+static int think_period_ms(int index) {
+    return think_gap_ms(specs[index].think_hz);
+}
+
+static void think_advance(int index, int slot, int64_t now, int period) {
+    int64_t due = think_due[index][slot];
+    int64_t late;
+    int64_t jumps;
+    if (now < due) {
+        return;
+    }
+    if (period < 1) {
+        period = 1;
+    }
+    late = now - due;
+    jumps = late / period + 1;
+    think_due[index][slot] = due + jumps * period;
+}
+
+static void think_arm(int index, int64_t now) {
+    int nslots = specs[index].nslots;
+    int period = think_period_ms(index);
+    int step;
     int s;
-    if (plane_worker_state(plane, index, &state) != 0 || state != PLANE_STATE_READY) {
+    if (nslots < 1) {
+        nslots = 1;
+    }
+    if (nslots > PLANE_POOL_MAX) {
+        nslots = PLANE_POOL_MAX;
+    }
+    step = period / nslots;
+    for (s = 0; s < nslots; s++) {
+        think_due[index][s] = now + (int64_t)s * step;
+    }
+    think_live[index] = 1;
+}
+
+static void think_worker(int index, int64_t now) {
+    int nslots = specs[index].nslots;
+    int period;
+    int earliest = -1;
+    int s;
+    if (nslots < 1 || nslots > PLANE_POOL_MAX) {
+        think_live[index] = 0;
         return;
     }
-    if (!specs[index].phase1 || specs[index].boot != 6) {
-        return;
+    period = think_period_ms(index);
+    if (!think_live[index]) {
+        think_arm(index, now);
     }
-    for (s = 0; s < specs[index].nslots; s++) {
-        if (!specs[index].slots[s].ready) {
+    for (s = 0; s < nslots; s++) {
+        if (now < think_due[index][s]) {
             continue;
         }
-        send_one_think(index, specs[index].slots[s].slot, specs[index].slots[s].caste_id);
+        if (earliest < 0 || think_due[index][s] < think_due[index][earliest]) {
+            earliest = s;
+        }
     }
+    if (earliest >= 0 && specs[index].slots[earliest].ready) {
+        send_one_think(index, specs[index].slots[earliest].slot,
+                       specs[index].slots[earliest].caste_id);
+    }
+    for (s = 0; s < nslots; s++) {
+        think_advance(index, s, now, period);
+    }
+}
+
+static int think_wait_ms(int64_t now) {
+    int wait_ms = 200;
+    int i;
+    int s;
+    for (i = 0; i < nspecs; i++) {
+        int nslots;
+        if (!think_live[i]) {
+            continue;
+        }
+        nslots = specs[i].nslots;
+        if (nslots > PLANE_POOL_MAX) {
+            nslots = PLANE_POOL_MAX;
+        }
+        for (s = 0; s < nslots; s++) {
+            int64_t gap = think_due[i][s] - now;
+            int g;
+            if (gap <= 0) {
+                g = 0;
+            } else if (gap > 200) {
+                g = 200;
+            } else {
+                g = (int)gap;
+            }
+            if (g < wait_ms) {
+                wait_ms = g;
+            }
+        }
+    }
+    return wait_ms;
 }
 
 static int write_full(int fd, const void *buf, size_t n) {
@@ -3030,6 +3130,7 @@ static void reap_workers(void) {
                 }
             }
             specs[i].expect_exit = 0;
+            think_grid_clear(i);
         }
     }
 }
@@ -3056,6 +3157,7 @@ static int open_plane(void) {
 }
 
 static void reload_conf(void) {
+    think_grid_clear_all();
     stop_workers();
     grid_close();
     database[0] = '\0';
@@ -3106,34 +3208,13 @@ static int think_gap_ms(int rate) {
 }
 
 static void control_loop(void) {
-    int64_t next_think[PLANE_WORKERS_MAX];
-    int w;
-    int64_t started = mono_ms();
-    for (w = 0; w < PLANE_WORKERS_MAX; w++) {
-        next_think[w] = started;
-    }
     while (!shutting_down) {
-        int wait_ms;
         int64_t now;
         int i;
         if (reload_req) {
             reload_conf();
-            now = mono_ms();
-            for (w = 0; w < PLANE_WORKERS_MAX; w++) {
-                next_think[w] = now;
-            }
         }
         now = mono_ms();
-        wait_ms = 200;
-        for (i = 0; i < nspecs; i++) {
-            int gap = (int)(next_think[i] - now);
-            if (gap < 0) {
-                gap = 0;
-            }
-            if (gap < wait_ms) {
-                wait_ms = gap;
-            }
-        }
         {
             struct pollfd pfds[3];
             int np = 0;
@@ -3151,7 +3232,7 @@ static void control_loop(void) {
                 pfds[np].events = POLLIN;
                 np++;
             }
-            poll(pfds, (nfds_t)np, wait_ms);
+            poll(pfds, (nfds_t)np, think_wait_ms(now));
             for (p = 0; p < np; p++) {
                 if (pfds[p].fd == gm_listen_fd && (pfds[p].revents & POLLIN)) {
                     gm_accept();
@@ -3188,10 +3269,16 @@ static void control_loop(void) {
         }
         now = mono_ms();
         for (i = 0; i < nspecs; i++) {
-            if (now >= next_think[i]) {
-                send_thinks(i);
-                next_think[i] = now + think_gap_ms(specs[i].think_hz);
+            uint32_t state = 0;
+            pid_t pid = plane_worker_pid(plane, i);
+            int live = pid > 0 && plane_worker_state(plane, i, &state) == 0 &&
+                       state == PLANE_STATE_READY && specs[i].phase1 &&
+                       specs[i].boot == 6;
+            if (!live) {
+                think_grid_clear(i);
+                continue;
             }
+            think_worker(i, now);
         }
     }
 }
