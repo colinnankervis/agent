@@ -65,7 +65,7 @@ Game-instance rows go to `<database>.agent_log`. Columns are `sim_tick`, `genera
 
 ## Admin log
 
-The host's existing logger thread also samples the plane rings it owns. It reads each ring's `max_occupancy`, computes the highest threshold crossed, updates `last_threshold` when higher, and inserts an `admin_log` row. The control thread (producer) only updates `max_occupancy`. See `include/lisp_plane.h` and `protocol/docs/architecture/control-region.md`.
+The host's existing logger thread also samples the plane rings it owns. It reads each ring's `max_occupancy`, computes the highest threshold crossed, updates `last_threshold` when higher, and inserts an `admin_log` row. The control thread (producer) only updates `max_occupancy`. The same wake reads `plane_stats`. When `gc_count` for that worker process is higher than the count already logged, it inserts one `worker-N-gc` row. A worker that stays at 0 collections writes nothing. Column meanings are in the historian schema note. See `include/lisp_plane.h` and `protocol/docs/architecture/control-region.md`.
 
 ## Launchers
 
