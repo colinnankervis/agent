@@ -185,7 +185,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
   (if (or (null *last-applied*) (>= gen *last-applied*))
       (progn (setf *last-applied* gen) t)
       (progn
-        (%agent-log 1 "request-full")
+        (%agent-log-error "request-full")
         nil)))
 
 (defun cursor-name (cursor)

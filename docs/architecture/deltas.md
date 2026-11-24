@@ -8,8 +8,9 @@ Companion to protocol `docs/architecture/deltas.md`.
   world_version.
 - On a match, apply the ops and advance the stored world_version and
   agent_version.
-- On a mismatch, ignore the delta, log "request-full", and request a
-  full snapshot. Do not apply a partial update.
+- On a mismatch, ignore the delta, write `request-full` on
+  `agent_error_log`, and request a full snapshot. Do not print it.
+  Do not apply a partial update.
 
 ## Done
 

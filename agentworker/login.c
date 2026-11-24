@@ -61,6 +61,7 @@ enum {
 struct sent_token {
     uint16_t len;
     uint8_t bytes[PROTO_RESUME_TOKEN_MAX];
+    uint64_t actor_id;
 };
 
 struct echo_item {
@@ -287,8 +288,7 @@ static int request_full(void) {
     frame.magic = PROTO_VIEW_MAGIC;
     frame.version = (uint16_t)PROTO_LAYOUT_VERSION;
     frame.type = (uint16_t)PROTO_VIEW_REQUEST_FULL;
-    (void)agent_log(1, "request-full");
-    worker_note("request-full\n");
+    (void)agent_log_error("request-full");
     return send_all(&frame, sizeof frame);
 }
 
@@ -320,6 +320,7 @@ static void remember_sent(const struct proto_action *action) {
     }
     memset(slot, 0, sizeof *slot);
     slot->len = n;
+    slot->actor_id = action->actor_id;
     if (n != 0) {
         memcpy(slot->bytes, action->resume_token, n);
     }
@@ -341,6 +342,29 @@ static int token_was_sent(const uint8_t *bytes, uint16_t len) {
     for (i = 0; i < g->sent_n; i++) {
         uint32_t idx = (g->sent_i - 1u - i) % SENT_CAP;
         if (g->sent_tok[idx].len == len && memcmp(g->sent_tok[idx].bytes, bytes, len) == 0) {
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g->echo_mu);
+    return found;
+}
+
+/* 1 and *actor_id is the mind stored with that token. Newest first.
+   0 when the token is gone or the stored mind is 0. */
+static int sent_actor(const uint8_t *bytes, uint16_t len, uint64_t *actor_id) {
+    struct conn_gate *g = echo_gate();
+    uint32_t i;
+    int found = 0;
+    if (actor_id == NULL || bytes == NULL || len == 0 || len > PROTO_RESUME_TOKEN_MAX) {
+        return 0;
+    }
+    pthread_mutex_lock(&g->echo_mu);
+    for (i = 0; i < g->sent_n; i++) {
+        uint32_t idx = (g->sent_i - 1u - i) % SENT_CAP;
+        struct sent_token *tok = &g->sent_tok[idx];
+        if (tok->len == len && tok->actor_id != 0 && memcmp(tok->bytes, bytes, len) == 0) {
+            *actor_id = tok->actor_id;
             found = 1;
             break;
         }
@@ -865,14 +889,26 @@ static void note_view_reject(uint16_t reason, const uint8_t *token, uint16_t tok
     if (n != 0) {
         memcpy(quiet_token[slot], token, n);
     }
-    if (n == 0) {
-        agent_log_error(reject_word(reason));
-        return;
+    {
+        uint64_t actor = 0;
+        uint64_t entity = 0;
+        int have_actor = 0;
+        int have_entity = 0;
+        if (n != 0 && sent_actor(token, n, &actor)) {
+            have_actor = 1;
+            if (agent_roster_object(slot, actor, &entity)) {
+                have_entity = 1;
+            }
+        }
+        if (n == 0) {
+            agent_log_error_ids(reject_word(reason), 0, 0, 0, 0);
+            return;
+        }
+        memcpy(tok, token, n);
+        tok[n] = '\0';
+        snprintf(line, sizeof line, "%s %s", reject_word(reason), tok);
+        agent_log_error_ids(line, actor, have_actor, entity, have_entity);
     }
-    memcpy(tok, token, n);
-    tok[n] = '\0';
-    snprintf(line, sizeof line, "%s %s", reject_word(reason), tok);
-    agent_log_error(line);
 }
 
 static int belief_failed(void) {

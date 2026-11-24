@@ -250,11 +250,25 @@ int agent_log_narrate(int level, const char *text,
     return queue_slot(&slot);
 }
 
-int agent_log_error(const char *text) {
+int agent_log_error_ids(const char *text,
+                        unsigned long long actor_id, int have_actor,
+                        unsigned long long entity_id, int have_entity) {
     struct log_slot slot;
     fill_stamp(&slot, text, 0);
     slot.error = 1;
+    if (have_actor && actor_id != 0) {
+        slot.have_actor = 1;
+        slot.actor_id = actor_id;
+    }
+    if (have_entity && entity_id != 0) {
+        slot.have_entity = 1;
+        slot.entity_id = entity_id;
+    }
     return queue_slot(&slot);
+}
+
+int agent_log_error(const char *text) {
+    return agent_log_error_ids(text, 0, 0, 0, 0);
 }
 
 void agent_log_life(uint64_t actor_id, uint64_t entity_id) {

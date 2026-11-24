@@ -356,6 +356,28 @@ int agent_roster_apply(int slot, uint32_t op, uint64_t actor_id, uint64_t object
     return 0;
 }
 
+int agent_roster_object(int slot, uint64_t actor_id, uint64_t *object_id) {
+    int i;
+    if (object_id == NULL || slot < 0 || slot >= AGENT_SLOT_MAX || actor_id == 0) {
+        return 0;
+    }
+    pthread_mutex_lock(&roster_mu);
+    for (i = 0; i < (int)PROTO_ACTOR_CAP; i++) {
+        if (rosters[slot].actor[i] != actor_id) {
+            continue;
+        }
+        if (rosters[slot].object[i] == 0) {
+            pthread_mutex_unlock(&roster_mu);
+            return 0;
+        }
+        *object_id = rosters[slot].object[i];
+        pthread_mutex_unlock(&roster_mu);
+        return 1;
+    }
+    pthread_mutex_unlock(&roster_mu);
+    return 0;
+}
+
 int agent_roster_has(int slot, uint64_t actor_id) {
     int i;
     int found = 0;

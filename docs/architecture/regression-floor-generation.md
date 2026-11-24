@@ -26,7 +26,7 @@ The running `apply-view` is:
   (if (or (null *last-applied*) (>= gen *last-applied*))
       (progn (setf *last-applied* gen) t)
       (progn
-        (%agent-log 1 "request-full")
+        (%agent-log-error "request-full")
         nil)))
 ```
 
@@ -34,7 +34,7 @@ The running `apply-view` is:
 
 The current protocol sends only full snapshots. Implement the policy anyway:
 
-Call `apply-view` after a map copy that returned 0. If it returns nil, the think stops. The log line is `request-full`.
+Call `apply-view` after a map copy that returned 0. If it returns nil, the think stops. The row is `request-full` on `agent_error_log`.
 
 Do not invent a delta parser. Do not change the C view path.
 
@@ -42,7 +42,7 @@ Do not invent a delta parser. Do not change the C view path.
 
 - Single-agent test still completes the gather loop and still recovers from a disappearing deer or hall.
 - Two-clone test: two runs (or two agents) with the same seed and command log produce matching simulation event logs and matching `agent_log` rows (ordered by `sim_tick`, `generation`, `id`).
-- A generation older than `*last-applied*` logs `request-full` and skips the think. A RESULT is not dropped because its generation is older than `*outstanding*`.
+- A generation older than `*last-applied*` writes `request-full` on `agent_error_log` and skips the think. That word does not appear on `agent_log`. A RESULT is not dropped because its generation is older than `*outstanding*`.
 
 If the unit stops depositing, revert this change before continuing.
 
