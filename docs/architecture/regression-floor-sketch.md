@@ -1,12 +1,14 @@
-# Regression floor: sketch record and cursor dispatch
+# Regression floor: plan record and intention (cursor) dispatch
 
 Companion to `regression-floor.md`. This file is the implementation brief for the first of the three agent-side steps.
 
+Vocabulary note (see terminology-alignment.md): the “sketch” is a plan in the plan library; the “cursor” is the current position in an intention. Wire fields keep historical names.
+
 ## Goal
 
-Replace the implicit cond in `lisp/scripts/harvest.lisp` with an explicit sketch record and a cursor dispatch. Keep calling the same aliens (`%map-copy`, `%view-objects`, `%self`, `%view-cargo`, `%move-to`, `%harvest`, `%deposit`, `%agent-log`). The unit must still complete move → harvest → deposit and must still recover when the deer or hall disappears while a request is in flight.
+Replace the implicit cond in `lisp/scripts/harvest.lisp` with an explicit plan record and a cursor (intention-stack position) dispatch. Keep calling the same aliens (`%map-copy`, `%view-objects`, `%self`, `%view-cargo`, `%move-to`, `%harvest`, `%deposit`, `%agent-log`). The unit must still complete move → harvest → deposit and must still recover when the deer or hall disappears while a request is in flight.
 
-## Sketch record
+## Plan record
 
 ```lisp
 (defvar *sketch*
@@ -31,7 +33,7 @@ Helpers:
                 new)))
 ```
 
-The authored steps (do not invent new kinds):
+The authored steps (do not invent new kinds) of this plan:
 
 - `locate-source` — bind `?source` from the current view (designation 10). On success → `request-travel`.
 - `request-travel` — capability `move-to` toward `?source`. On rejection (target gone) → rebind or abandon.
@@ -46,12 +48,12 @@ Keep the existing view copy, object scan, self, and cargo logic. After the scan:
 
 1. Bind `?store` and `?source` from the objects just seen (designation 20 and 10). Update the bindings in `*sketch*`.
 2. Dispatch on `(sketch-cursor)` instead of the outer cond that currently tests `(> carrying 0)` then `deer-id`.
-3. For the current cursor, decide the verb and target exactly as the old cond did, then call the same alien.
+3. For the current cursor (intention position), decide the verb and target exactly as the old cond did, then call the same alien.
 4. On success (rc 0 or 1 as appropriate), advance the cursor.
 5. On a missing target, rebind `?source` from the current view or set the cursor to a clean idle/abandon state. Do not crash.
-6. Persist only the sketch record. Do not serialize a stack.
+6. Persist only the plan record. Do not serialize a stack.
 
-## Cursor transitions (minimal)
+## Cursor (intention position) transitions (minimal)
 
 | current cursor | condition | next cursor |
 |----------------|-----------|-------------|

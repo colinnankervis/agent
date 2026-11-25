@@ -2,6 +2,8 @@
 
 Companion to protocol inspect-request.md.
 
+Vocabulary note (see terminology-alignment.md): inspector sentences speak in beliefs, current intention, and the reason a desire was adopted or rejected.
+
 ## Inbound
 
 The caste socket may receive PROTO_VIEW_INSPECT_REQUEST.
@@ -30,15 +32,14 @@ existing outbound alien agent_inspect:
 - token = the echoed token
 - body = the sentence
 
-Fixed sentences for the first cut:
+Fixed sentences for the first cut (later to be generated from beliefs and current intention):
 
-- 0 thought: "harvesting"
-- 1 doctrine: "no doctrine"
+- 0 thought: "harvesting" (current intention step)
+- 1 doctrine: "no doctrine" (shared beliefs / culture)
 - 2 lineage: "no lineage"
 - 3 status: "carrying"
 
-No cursor change. No accept/defer/reject. The harvest path
-stays green.
+No cursor (intention position) change. No accept/defer/reject. The harvest path stays green.
 
 ## Alien
 

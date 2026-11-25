@@ -1,6 +1,6 @@
 ## Project instructions
 
-- Binding architecture is docs/architecture/context.md. Read it before changing interfaces.
+- Start with docs/architecture/terminology-alignment.md for the standard BDI/HTN + Quality-Diversity vocabulary. Binding architecture is docs/architecture/context.md. Read both before changing interfaces.
 - docs/architecture/agent-schema.md pins field names. docs/architecture/schema-spec.md binds them for the contract milestone.
 - Plane process records, still ahead of the code: docs/architecture/daemon.md, docs/architecture/map-copy.md, docs/architecture/debug-log.md. The supervisor ring is administration. The map and the debug log do not cross it.
 - agenthost/ is the host sources, including agenthost/agenthost.c. agentworker/ is the worker sources. The master is the parent of agenthost.
@@ -30,3 +30,4 @@ Each decision has one owner. Another repository keeps a note only when that proc
 
 This repository owns agent. Do not restate another owner's decision. Do not move or delete architecture notes unless this session was asked to sort documents. An unbuilt phase stays.
 
+Standard vocabulary (online BDI cycle and offline QD archive) is in docs/architecture/terminology-alignment.md. Supporting documents include plan-library.md and qd-archive.md.

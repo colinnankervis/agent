@@ -1,7 +1,9 @@
 # Resume-token (agent)
 
 Companion to protocol `docs/architecture/resume-token.md`.
-The Lisp sketch already builds a resume-token. This step puts it on the wire.
+The Lisp plan already builds a resume-token. This step puts it on the wire.
+
+Vocabulary note (see terminology-alignment.md): resume-token identifies the current intention step (plan + cursor position).
 
 ## Agent command path
 
@@ -14,7 +16,7 @@ The Lisp sketch already builds a resume-token. This step puts it on the wire.
 
 ## Lisp
 
-- The sketch's `:resume-token` is the value that goes on the wire.
+- The plan's `:resume-token` is the value that goes on the wire.
 - On a RESULT or REJECT, match the echoed token to `*outstanding*`.
 - The existing narrating log lines stay; they now have a wire echo to
   compare against.
@@ -23,5 +25,5 @@ The Lisp sketch already builds a resume-token. This step puts it on the wire.
 
 - Harvest still completes.
 - Destroying the deer still produces a reject whose echoed token matches
-  the one the sketch sent.
+  the one the plan sent.
 - Slice fixture sends a synthetic non-empty token and stays green.
