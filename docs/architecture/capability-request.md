@@ -2,11 +2,13 @@
 
 Companion to protocol `docs/architecture/capability-request.md`.
 
+Vocabulary note (see terminology-alignment.md): capability-request is emitted from the current intention step (plan + cursor). Sketch-id and cursor remain wire fields.
+
 ## Send
 
-- Lisp builds the capability-request s-expression from the sketch (affordance, target, resume-token, versions, expiry, sketch-id, cursor). Harvest stores the body id in `:agent-id`. The s-expression has no `:actor-id` field.
+- Lisp builds the capability-request s-expression from the current intention (affordance, target, resume-token, versions, expiry, sketch-id / plan id, cursor / intention position). Harvest stores the body id in `:agent-id`. The s-expression has no `:actor-id` field.
 - On a caste socket the C layer sends `PROTO_VIEW_CAPABILITY` as a CAP1 header (16 bytes: magic, reserved 0, `actor_id`) followed by that s-expression. It does not also send a binary command. Communication keeps the s-expression alone in the session annex.
-- Resume-token is the sketch token (1..64). Harvest embeds the body id in the token so two bodies do not share one.
+- Resume-token is the plan token (1..64). Harvest embeds the body id in the token so two bodies do not share one.
 
 ## Match
 
