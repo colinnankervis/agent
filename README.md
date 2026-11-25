@@ -2,6 +2,8 @@
 
 For AI agents, running, training, and the C and Lisp agent plane
 
+Start with `docs/architecture/terminology-alignment.md` for the standard vocabulary (online BDI/HTN cycle and offline Quality-Diversity archive). Binding decisions are in `docs/architecture/context.md`.
+
 Lanes:
 
 - `main` is the integration branch.
