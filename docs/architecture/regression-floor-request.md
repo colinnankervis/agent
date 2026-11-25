@@ -1,6 +1,8 @@
 # Regression floor: request record and narrating lines
 
-Companion to `regression-floor.md`. This file is the implementation brief for the second of the three agent-side steps. Do this after the sketch record and cursor dispatch are green.
+Companion to `regression-floor.md`. This file is the implementation brief for the second of the three agent-side steps. Do this after the plan record and cursor (intention position) dispatch are green.
+
+Vocabulary note (see terminology-alignment.md): sketch_id / cursor remain the wire column names; they map to plan id and intention-stack position.
 
 ## Goal
 
@@ -24,7 +26,7 @@ The `agent_log` columns (`sketch_id`, `cursor`, `revision`, `resume_token`, `rej
 
 ## Integration
 
-In the cursor dispatch:
+In the cursor (intention position) dispatch:
 
 1. Build the request for the current cursor and target.
 2. Call the corresponding alien (`%move-to`, `%harvest`, or `%deposit`).
@@ -50,8 +52,8 @@ Use the existing `%agent-log`:
 
 When the logger accepts the extra columns, also supply:
 
-- sketch_id
-- cursor
+- sketch_id (plan id)
+- cursor (intention position)
 - resume_token
 - reject_reason (on reject rows)
 - affordance_id / request_seq if available
