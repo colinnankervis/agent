@@ -44,7 +44,7 @@ The hierarchical ontology (different minds by rank, castes as species, networks 
 - The player never issues waypoints. Player verbs are push-desire, set-constraint, inspect, and flag-notable. Orders are want-shaped pressure.
 - A living agent's topology is never rewritten. Weights may nudge on eligible connections only.
 - Culture may insert beliefs and emit suggestion-level standing bias. It never writes topology.
-- First contact keys on entity kind, not instance.
+- First contact keys on `target_kind`, the designation seen, not the instance. The watcher stays the subject.
 - Cognition, inference, consolidation, and evolution never run on the simulation thread. A late mind keeps the last valid action.
 - One OS thread per unit is forbidden. Use mailboxes, budgets, and batched eval.
 

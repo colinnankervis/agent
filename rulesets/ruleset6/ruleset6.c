@@ -494,6 +494,32 @@ static int ruleset6_fill_deposit(const struct agent_observed *view, uint64_t obj
     return 4;
 }
 
+static int ruleset6_fill_withdraw(const struct agent_observed *view, uint64_t object_id,
+                                  struct proto_action *out) {
+    uint32_t i;
+    if (!out || !object_known(view, object_id) || !action_listed(view, PROTO_ACTION_WITHDRAW)) {
+        return 4;
+    }
+    for (i = 0; i < view->afford_count; i++) {
+        uint16_t t;
+        if (view->affords[i].action_id != PROTO_ACTION_WITHDRAW) {
+            continue;
+        }
+        for (t = 0; t < view->affords[i].target_count; t++) {
+            if (view->affords[i].targets[t].entity_id != object_id) {
+                continue;
+            }
+            memset(out, 0, sizeof *out);
+            out->action_id = PROTO_ACTION_WITHDRAW;
+            out->x = 0;
+            out->y = 0;
+            out->target_id = object_id;
+            return 0;
+        }
+    }
+    return 4;
+}
+
 static const struct agent_ruleset ruleset6_export = {
     AGENT_RULESET_VERSION,
     "ruleset6",
@@ -503,7 +529,8 @@ static const struct agent_ruleset ruleset6_export = {
     ruleset6_project,
     ruleset6_next_step,
     ruleset6_fill_harvest,
-    ruleset6_fill_deposit
+    ruleset6_fill_deposit,
+    ruleset6_fill_withdraw
 };
 
 const struct agent_ruleset *agent_ruleset6_export(void) {
