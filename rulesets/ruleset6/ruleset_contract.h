@@ -23,7 +23,7 @@
 
 #include <stdint.h>
 
-#define AGENT_RULESET_VERSION 1u
+#define AGENT_RULESET_VERSION 2u
 
 struct agent_cursor {
     const uint8_t *p;
@@ -90,6 +90,12 @@ struct agent_ruleset {
                         struct proto_action *out);
     int (*fill_deposit)(const struct agent_observed *view, uint64_t object_id,
                         struct proto_action *out);
+    /* 0 filled. 4 the target is not in the published set. Withdraw
+     * names an item the affordance already lists, the same way
+     * harvest names a corpse. No caller sends it yet.
+     */
+    int (*fill_withdraw)(const struct agent_observed *view, uint64_t object_id,
+                         struct proto_action *out);
 };
 
 #endif
