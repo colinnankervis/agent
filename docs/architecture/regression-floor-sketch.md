@@ -35,7 +35,7 @@ Helpers:
 
 The authored steps (do not invent new kinds) of this plan:
 
-- `locate-source` — bind `?source` from the current view (designation 10). On success → `request-travel`.
+- `locate-source` — bind `?source` from the current view (designation 51). On success → `request-travel`.
 - `request-travel` — capability `move-to` toward `?source`. On rejection (target gone) → rebind or abandon.
 - `acquire` — capability `harvest` on `?source`. On success → `request-return`.
 - `request-return` — capability `move-to` toward `?store` (designation 20).

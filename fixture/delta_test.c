@@ -128,7 +128,7 @@ int main(void) {
     view.objects[0].object_id = 1;
     view.objects[0].x = 6;
     view.objects[0].y = 3;
-    view.objects[0].designation_id = 10;
+    view.objects[0].designation_id = 51;
     view.generation = 1;
     view.ruleset_id = 6;
     view.world_version = 7;
@@ -185,7 +185,7 @@ int main(void) {
         view.objects[0].object_id = 1;
         view.objects[0].x = 6;
         view.objects[0].y = 3;
-        view.objects[0].designation_id = 10;
+        view.objects[0].designation_id = 51;
         view.afford_count = 1;
         view.affords[0].action_id = (uint16_t)PROTO_ACTION_W;
         view.affords[0].target_count = 1;

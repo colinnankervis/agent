@@ -1,6 +1,6 @@
 ;;;; Deer and hall. One command per actor per generation. Every admitted
 ;;;; body is visited, up to the spawn cap. A send that does not stage
-;;;; does not hold that body. Designations 10 and 20 are the ruleset6
+;;;; does not hold that body. Designations 51 and 20 are the ruleset6
 ;;;; names for this scene. Goals come from find-nearest at this body's
 ;;;; cell. The C layer uses the belief map when the connection has one.
 (in-package #:agent-lisp)
@@ -763,7 +763,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
           (multiple-value-bind (sx sy) (actor-at (lisp-int count) actor)
             (when (null sx)
               (return-from think-body nil))
-            (multiple-value-bind (deer-id deer-x deer-y) (nearest-goal 10 sx sy 0)
+            (multiple-value-bind (deer-id deer-x deer-y) (nearest-goal 51 sx sy 0)
               (multiple-value-bind (hall-id hall-x hall-y)
                   (nearest-goal 20 sx sy +takes-one+)
                 (call-body row actor sx sy (lisp-int ccount) nil (lisp-int ccount)

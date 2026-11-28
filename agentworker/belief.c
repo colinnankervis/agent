@@ -751,7 +751,7 @@ static char object_glyph(const struct belief_cache *map, int32_t x, int32_t y)
 				best_player = glyph;
 			continue;
 		}
-		if (obj->designation_id == 10u)
+		if (obj->designation_id == 51u)
 			deer = 1;
 		else if (obj->designation_id == 20u)
 			hall = 1;
