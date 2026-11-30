@@ -99,6 +99,9 @@ int agent_belief_take_map(int slot);
  * 0 stored, or a later refresh finished. -1 the bytes are bad.
  */
 int agent_belief_image(int slot, const void *payload, uint32_t nbytes, int *first_ready);
+/* 0 applied. 2 world_gen does not match and the cache is unchanged.
+ * -1 the bytes are bad or the image is not ready, and the cache is freed.
+ */
 int agent_belief_delta(int slot, const void *payload, uint32_t nbytes);
 int agent_belief_ready(int slot);
 /* 0 stored. 1 nothing to store. -1 world_gen does not match. */

@@ -1589,7 +1589,19 @@ static int drive(void) {
             map_buf = NULL;
             map_fill = 0;
             map_need = 0;
-            if (rc < 0) {
+            /* A team delta for another world_gen asks once and leaves
+             * the cache, the same as a viewport mismatch.
+             */
+            if (rc == 2) {
+                struct proto_view_map_request req;
+                int slot = agent_current_slot();
+
+                if (agent_belief_note_refresh(slot) == 0 &&
+                    (agent_belief_request(slot, &req) != 0 ||
+                     send_map_request(&req) != 0)) {
+                    return belief_failed();
+                }
+            } else if (rc < 0) {
                 fprintf(stderr, "belief map load failed\n");
                 agent_log_error("belief-map failed");
                 return -1;
