@@ -140,6 +140,62 @@ static uint32_t build_image(uint8_t *buf, uint32_t cap)
 	return n;
 }
 
+static uint32_t pack_delta(uint8_t *buf, uint32_t cap, uint64_t world_gen,
+			  const struct proto_map6_cell *cells, uint32_t ncells,
+			  const struct proto_map_object *objs, uint32_t nobjs)
+{
+	struct proto_view_map_delta hdr;
+	struct proto_view6_window win;
+	uint32_t n = 0;
+	uint32_t i;
+
+	memset(&hdr, 0, sizeof hdr);
+	memset(&win, 0, sizeof win);
+	hdr.world_gen = world_gen;
+	hdr.op_count = ncells + nobjs;
+	hdr.ruleset_id = 6;
+	win.world_gen = world_gen;
+	if (sizeof hdr + sizeof win > cap)
+		return 0;
+	memcpy(buf + n, &hdr, sizeof hdr);
+	n += (uint32_t)sizeof hdr;
+	memcpy(buf + n, &win, sizeof win);
+	n += (uint32_t)sizeof win;
+	for (i = 0; i < ncells; i++) {
+		struct proto_delta_op op;
+
+		memset(&op, 0, sizeof op);
+		op.code = (uint16_t)PROTO_DELTA_CELL_REPLACE;
+		op.nbytes = (uint32_t)sizeof cells[i];
+		if (n + sizeof op + sizeof cells[i] > cap)
+			return 0;
+		memcpy(buf + n, &op, sizeof op);
+		n += (uint32_t)sizeof op;
+		memcpy(buf + n, &cells[i], sizeof cells[i]);
+		n += (uint32_t)sizeof cells[i];
+	}
+	for (i = 0; i < nobjs; i++) {
+		struct proto_delta_op op;
+		uint16_t name_len = 0;
+		uint16_t name_reserved = 0;
+
+		memset(&op, 0, sizeof op);
+		op.code = (uint16_t)PROTO_DELTA_OBJECT_REPLACE;
+		op.nbytes = (uint32_t)sizeof objs[i] + 4u;
+		if (n + sizeof op + op.nbytes > cap)
+			return 0;
+		memcpy(buf + n, &op, sizeof op);
+		n += (uint32_t)sizeof op;
+		memcpy(buf + n, &objs[i], sizeof objs[i]);
+		n += (uint32_t)sizeof objs[i];
+		memcpy(buf + n, &name_len, sizeof name_len);
+		n += (uint32_t)sizeof name_len;
+		memcpy(buf + n, &name_reserved, sizeof name_reserved);
+		n += (uint32_t)sizeof name_reserved;
+	}
+	return n;
+}
+
 static void expect_hit(int (*fn)(uint32_t, uint64_t *, int32_t *, int32_t *),
 		       uint32_t designation, uint64_t want_id, int32_t want_x, int32_t want_y,
 		       const char *msg)
@@ -226,6 +282,74 @@ int main(void)
 	expect(agent_acquire_target(51, &id, &x, &y) == 1, "forgotten deer is gone");
 	rc = agent_find_nearest_slot(0, 7, 1, 1, 0, &id, &x, &y);
 	expect(rc == 0 && id == 10 && x == 2 && y == 1, "slot search still sees the near body");
+
+	{
+		struct proto_map6_cell cells[3];
+		struct proto_map_object objs[3];
+		struct proto_view_map_request req;
+		uint8_t payload[1024];
+		uint32_t n;
+
+		memset(cells, 0, sizeof cells);
+		memset(objs, 0, sizeof objs);
+		cells[0].x = 10;
+		cells[0].y = 10;
+		cells[0].terrain_id = PROTO_TERRAIN_FOREST;
+		cells[0].watermark = 3;
+		cells[1].x = 11;
+		cells[1].y = 10;
+		cells[1].terrain_id = PROTO_TERRAIN_PLAINS;
+		cells[1].watermark = 3;
+		cells[2].x = 14;
+		cells[2].y = 10;
+		cells[2].terrain_id = PROTO_TERRAIN_PLAINS;
+		cells[2].watermark = 3;
+		objs[0].object_id = 70;
+		objs[0].x = 10;
+		objs[0].y = 10;
+		objs[0].designation_id = 51;
+		objs[1].object_id = 81;
+		objs[1].x = 11;
+		objs[1].y = 10;
+		objs[1].designation_id = 20;
+		objs[2].object_id = 80;
+		objs[2].x = 14;
+		objs[2].y = 10;
+		objs[2].designation_id = 20;
+		objs[2].flags = (uint32_t)PROTO_OBJECT_TAKES_ONE;
+		n = pack_delta(payload, (uint32_t)sizeof payload, 4, cells, 3, objs, 3);
+		expect(n != 0, "team window packed");
+		expect(agent_belief_delta(0, payload, n) == 0, "team window applied");
+		rc = agent_find_nearest(51, 1, 1, 0, &id, &x, &y);
+		expect(rc == 0 && id == 70 && x == 10 && y == 10, "team deer outside the 9x9");
+		rc = agent_find_nearest(20, 11, 10, 0, &id, &x, &y);
+		expect(rc == 0 && id == 81 && x == 11 && y == 10, "nearer team hall has no bit");
+		rc = agent_find_nearest(20, 11, 10, (uint32_t)PROTO_OBJECT_TAKES_ONE, &id, &x, &y);
+		expect(rc == 0 && id == 80 && x == 14 && y == 10, "team hall keeps the bit");
+		rc = agent_find_nearest(40, 1, 1, 0, &id, &x, &y);
+		expect(rc == 0 && id == 100 && x == 1 && y == 1, "own body stays");
+		n = pack_delta(payload, (uint32_t)sizeof payload, 9, cells, 1, NULL, 0);
+		expect(n != 0, "mismatched window packed");
+		agent_belief_clear_refresh(0);
+		expect(agent_belief_delta(0, payload, n) == 2, "wrong world_gen");
+		rc = agent_find_nearest(51, 1, 1, 0, &id, &x, &y);
+		expect(rc == 0 && id == 70 && x == 10 && y == 10, "mismatch leaves the deer");
+		expect(agent_belief_ready(0) == 1, "mismatch leaves the cache");
+		memset(&req, 0, sizeof req);
+		expect(agent_belief_note_refresh(0) == 0, "mismatch can arm one refresh");
+		expect(agent_belief_request(0, &req) == 0, "mismatch names the base");
+		expect(req.world_gen == 4 && req.have_base == 1, "mismatch keeps world_gen");
+		n = pack_delta(payload, (uint32_t)sizeof payload, 4, cells, 1, NULL, 0);
+		expect(n != 0, "cell window packed");
+		expect(agent_belief_delta(0, payload, n) == 0, "cell with no object");
+		expect(agent_find_nearest(51, 1, 1, 0, &id, &x, &y) == 1, "team deer left");
+		rc = agent_find_nearest(20, 11, 10, (uint32_t)PROTO_OBJECT_TAKES_ONE, &id, &x, &y);
+		expect(rc == 0 && id == 80 && x == 14 && y == 10, "hall outside that cell stays");
+		rc = agent_find_nearest(7, 1, 1, 0, &id, &x, &y);
+		expect(rc == 0 && id == 10 && x == 2 && y == 1, "untouched body stays");
+		rc = agent_find_nearest(40, 1, 1, 0, &id, &x, &y);
+		expect(rc == 0 && id == 100 && x == 1 && y == 1, "own body still stays");
+	}
 
 	agent_belief_saw_other(1);
 	expect(agent_belief_forget_slot(1, 11) == 0, "forget on a clear flag");

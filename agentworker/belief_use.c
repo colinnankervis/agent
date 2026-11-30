@@ -211,6 +211,23 @@ int agent_belief_delta(int slot, const void *payload, uint32_t nbytes)
 	pthread_mutex_unlock(&s->mu);
 	if (map == NULL)
 		return -1;
+	/* A different world_gen is rejected before any op is stored.
+	 * Leave the cache so the caller can ask for a new image.
+	 */
+	if (payload != NULL && belief_cache_ready(map) &&
+	    nbytes >= sizeof(struct proto_view_map_delta) + sizeof(struct proto_view6_window)) {
+		struct proto_view_map_delta hdr;
+		struct proto_view6_window win;
+
+		memcpy(&hdr, payload, sizeof hdr);
+		memcpy(&win, (const uint8_t *)payload + sizeof hdr, sizeof win);
+		if (hdr.reserved == 0 && hdr.ruleset_id == 6u &&
+		    (hdr.flags & (uint32_t)PROTO_VIEW_MORE) == 0 &&
+		    win.reserved0 == 0 && win.reserved1 == 0 &&
+		    win.world_gen == hdr.world_gen &&
+		    hdr.world_gen != belief_cache_world_gen(map))
+			return 2;
+	}
 	rc = belief_cache_delta(map, payload, nbytes);
 	if (rc < 0)
 		agent_belief_fail(slot);
