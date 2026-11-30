@@ -1307,7 +1307,8 @@ static int drive(void) {
                 agent_belief_saw_other(agent_current_slot());
             }
             if (frame.type == (uint16_t)PROTO_VIEW_ACCOUNT) {
-                if (frame.nbytes != sizeof(struct proto_view_account)) {
+                if (frame.nbytes < sizeof(struct proto_view_account) ||
+                    frame.nbytes > sizeof(struct proto_view_account) + PROTO_TEAM_NAME_MAX) {
                     return -1;
                 }
                 rx_state = ST_ACCOUNT;
@@ -1523,15 +1524,34 @@ static int drive(void) {
             continue;
         }
         if (rx_state == ST_ACCOUNT) {
+            uint8_t raw[sizeof(struct proto_view_account) + PROTO_TEAM_NAME_MAX];
             struct proto_view_account body;
+            uint32_t extra;
             int opened;
 
-            if (!pull(&body, sizeof body)) {
+            if (rx_frame.nbytes > sizeof raw) {
+                return -1;
+            }
+            /* pull returns 0 without consuming. The name bytes must
+             * be available with the body, or the next drive reads
+             * them as a new frame.
+             */
+            if (!pull(raw, rx_frame.nbytes)) {
                 return 0;
             }
-            if (body.belief_map != 1 || body.reserved0 != 0 || body.reserved1 != 0 ||
-                body.reserved2 != 0) {
+            memcpy(&body, raw, sizeof body);
+            extra = rx_frame.nbytes - (uint32_t)sizeof body;
+            if (body.reserved1 != 0 || body.reserved2 != 0 || body.team_len != extra ||
+                (body.belief_map != 0 && body.belief_map != 1) ||
+                (body.belief_map == 0 && body.team_len == 0) ||
+                (body.team_len != 0 &&
+                 !proto_team_name_ok(raw + sizeof body, body.team_len))) {
                 return belief_failed();
+            }
+            if (body.belief_map == 0) {
+                agent_belief_saw_other(agent_current_slot());
+                rx_state = ST_FRAME;
+                continue;
             }
             opened = agent_belief_open(agent_current_slot());
             if (opened < 0) {

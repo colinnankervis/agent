@@ -4,7 +4,7 @@
 C-layer can hand the per-actor 9×9 straight to Lisp. Scripts that never call belief-map aliens see only the live viewport. An account with the flag clear never allocates a cache and never sends a system-channel request. `agent_view_objects` is unchanged.
 
 ## Belief map (Phase 2)
-After caste registration the server sends PROTO_VIEW_ACCOUNT when the flag is set. The worker allocates one in-memory cache for that connection, sends PROTO_VIEW_MAP_REQUEST with an empty body, and assembles PROTO_VIEW_MAP_IMAGE chunks while roster and bundle frames continue to be parsed. The slot is not marked ready, so the host does not think, until the final chunk or until a flag-clear stream has shown it will not send an account frame.
+After caste registration the server sends PROTO_VIEW_ACCOUNT when the flag is set, and also when the login has a team name. The frame may carry that name after the 8-byte body. `belief_map` 0 marks the slot clear and does not open a cache. The worker does not display the name. When `belief_map` is 1 the worker allocates one in-memory cache for that connection, sends PROTO_VIEW_MAP_REQUEST with an empty body, and assembles PROTO_VIEW_MAP_IMAGE chunks while roster and bundle frames continue to be parsed. The slot is not marked ready, so the host does not think, until the final chunk or until a flag-clear stream has shown it will not send an account frame.
 
 Success writes one `agent_log` line, `belief map loaded`. Failure writes `belief map load failed` to `agent_log` and to stderr, then drops the socket the way a bad view frame does. The worker never opens or writes a belief-map file.
 
