@@ -27,6 +27,8 @@ Each decision has one owner. Another repository keeps a note only when that proc
 | Tables and grants | historian |
 | Process spawn and game.conf | master |
 | Shared maps and desires, once those exist | message |
+| Utility to create map-trees and stores | map_creator |
+
 
 This repository owns agent. Do not restate another owner's decision. Do not move or delete architecture notes unless this session was asked to sort documents. An unbuilt phase stays.
 
