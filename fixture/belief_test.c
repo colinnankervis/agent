@@ -138,7 +138,7 @@ int main(void)
 	view.objects[0].actor_id = 5;
 	add_obj(&view, 10, 2, 1, 7, 0);
 	add_obj(&view, 40, 1, 2, 20, 0);
-	add_obj(&view, 41, 1, 4, 20, (uint32_t)PROTO_OBJECT_TAKES_ONE);
+	add_obj(&view, 41, 1, 4, 20, 0);
 	expect(agent_view_publish(&view) == 0, "publish viewport");
 	expect(agent_roster_apply(0, PROTO_ROSTER_BIRTH, 5, 100) == 0, "admit self");
 
@@ -152,8 +152,8 @@ int main(void)
 	expect(agent_find_nearest(8, 1, 1, 0, &id, &x, &y) == 1, "tie pair is not in the 9x9");
 	rc = agent_find_nearest(20, 1, 1, 0, &id, &x, &y);
 	expect(rc == 0 && id == 40 && x == 1 && y == 2, "mask 0 keeps the nearer hall");
-	rc = agent_find_nearest(20, 1, 1, (uint32_t)PROTO_OBJECT_TAKES_ONE, &id, &x, &y);
-	expect(rc == 0 && id == 41 && x == 1 && y == 4, "viewport mask skips the nearer hall");
+	rc = agent_find_open_slot(0, 20, 1, 1, &id, &x, &y);
+	expect(rc == 1, "no cache means no open hall");
 
 	expect(agent_belief_open(0) == 1, "open cache");
 	expect(agent_belief_ready(0) == 0, "not ready before the first viewport");
@@ -182,11 +182,39 @@ int main(void)
 		obj.designation_id = 51;
 		n = pack_delta(payload, (uint32_t)sizeof payload, 4, &cell, 1, &obj, 1);
 		expect(n != 0, "early delta packed");
+		{
+			struct proto_view_map_delta hdr;
+			struct proto_delta_op op;
+			unsigned char raw[28];
+			uint64_t account = 41;
+			uint64_t object = 0;
+			uint32_t kind = 0;
+			int32_t qty = 0;
+
+			expect(n + sizeof op + sizeof raw <= sizeof payload, "early cargo fits");
+			memcpy(&hdr, payload, sizeof hdr);
+			hdr.op_count++;
+			memcpy(payload, &hdr, sizeof hdr);
+			memset(&op, 0, sizeof op);
+			memset(raw, 0, sizeof raw);
+			op.code = (uint16_t)PROTO_DELTA_CARGO_REPLACE;
+			op.nbytes = 28u;
+			memcpy(raw, &account, sizeof account);
+			memcpy(raw + 8, &object, sizeof object);
+			memcpy(raw + 16, &kind, sizeof kind);
+			memcpy(raw + 20, &qty, sizeof qty);
+			memcpy(payload + n, &op, sizeof op);
+			n += (uint32_t)sizeof op;
+			memcpy(payload + n, raw, sizeof raw);
+			n += (uint32_t)sizeof raw;
+		}
 		expect(agent_belief_delta(0, payload, n) == 0, "delta before the first viewport");
 		expect(agent_belief_ready(0) == 0, "early delta stays loading");
 		expect_at(70, 10, 10, "early deer is stored");
 		expect(agent_find_nearest(51, 1, 1, 0, &id, &x, &y) == 1,
 		       "loading still searches the 9x9");
+		expect(agent_find_open_slot(0, 20, 1, 1, &id, &x, &y) == 1,
+		       "loading does not offer an open hall");
 	}
 
 	fill_at(&view, 0, 0, 4);
@@ -194,7 +222,7 @@ int main(void)
 	view.objects[0].actor_id = 5;
 	add_obj(&view, 10, 2, 1, 7, 0);
 	add_obj(&view, 40, 1, 2, 20, 0);
-	add_obj(&view, 41, 1, 4, 20, (uint32_t)PROTO_OBJECT_TAKES_ONE);
+	add_obj(&view, 41, 1, 4, 20, 0);
 	add_obj(&view, 20, 1, 3, 8, 0);
 	add_obj(&view, 21, 3, 1, 8, 0);
 	expect(agent_belief_merge_observed(0, &view) == 2, "first viewport opens the cache");
@@ -202,14 +230,63 @@ int main(void)
 	expect(agent_belief_wait(0) == 0, "wait sees ready");
 	expect(agent_find_nearest(51, 1, 1, 0, &id, &x, &y) == 0 && id == 70 && x == 10 && y == 10,
 	       "deer outside the 9x9");
+	rc = agent_find_nearest(7, 4, 4, 0, &id, &x, &y);
+	expect(rc == 0 && id == 10 && x == 2 && y == 1, "center returns the same cell");
 	rc = agent_find_nearest(7, 1, 1, 0, &id, &x, &y);
 	expect(rc == 0 && id == 10 && x == 2 && y == 1, "near target still the viewport body");
 	rc = agent_find_nearest(8, 1, 1, 0, &id, &x, &y);
 	expect(rc == 0 && id == 20 && x == 1 && y == 3, "tie keeps the lower id");
 	rc = agent_find_nearest(20, 1, 1, 0, &id, &x, &y);
 	expect(rc == 0 && id == 40 && x == 1 && y == 2, "cache mask 0 keeps the nearer hall");
-	rc = agent_find_nearest(20, 1, 1, (uint32_t)PROTO_OBJECT_TAKES_ONE, &id, &x, &y);
-	expect(rc == 0 && id == 41 && x == 1 && y == 4, "cache mask skips the nearer hall");
+	rc = agent_find_open_slot(0, 20, 1, 1, &id, &x, &y);
+	expect(rc == 0 && id == 41 && x == 1 && y == 4, "empty pack stored while loading is open");
+	{
+		uint64_t ids[8];
+		uint32_t kinds[8];
+		int32_t qtys[8];
+		uint32_t i;
+		struct proto_view_map_delta hdr;
+		struct proto_view6_window win;
+		struct proto_delta_op op;
+		unsigned char raw[28];
+		uint64_t account = 40;
+		uint64_t object = 0;
+		uint32_t n;
+
+		memset(ids, 0, sizeof ids);
+		memset(kinds, 0, sizeof kinds);
+		memset(qtys, 0, sizeof qtys);
+		for (i = 0; i < 8; i++)
+			ids[i] = 1100u + i;
+		expect(agent_belief_set_pack(40, 8, 8, ids, kinds, qtys) == 0, "full hall pack");
+		expect(agent_belief_set_pack(41, 0, 8, NULL, NULL, NULL) == 0, "empty hall pack");
+		rc = agent_find_open_slot(0, 20, 1, 1, &id, &x, &y);
+		expect(rc == 0 && id == 41 && x == 1 && y == 4, "full nearer hall is skipped");
+		memset(&hdr, 0, sizeof hdr);
+		memset(&win, 0, sizeof win);
+		memset(&op, 0, sizeof op);
+		memset(raw, 0, sizeof raw);
+		hdr.world_gen = 4;
+		hdr.op_count = 1;
+		hdr.ruleset_id = 6;
+		win.world_gen = 4;
+		op.code = (uint16_t)PROTO_DELTA_CARGO_REPLACE;
+		op.nbytes = 28u;
+		memcpy(raw, &account, sizeof account);
+		memcpy(raw + 8, &object, sizeof object);
+		n = 0;
+		memcpy(payload + n, &hdr, sizeof hdr);
+		n += (uint32_t)sizeof hdr;
+		memcpy(payload + n, &win, sizeof win);
+		n += (uint32_t)sizeof win;
+		memcpy(payload + n, &op, sizeof op);
+		n += (uint32_t)sizeof op;
+		memcpy(payload + n, raw, sizeof raw);
+		n += (uint32_t)sizeof raw;
+		expect(agent_belief_delta(0, payload, n) == 0, "empty marker reopens the hall");
+		rc = agent_find_open_slot(0, 20, 1, 1, &id, &x, &y);
+		expect(rc == 0 && id == 40 && x == 1 && y == 2, "nearer open hall wins");
+	}
 
 	fill_at(&view, 0, 0, 4);
 	add_obj(&view, 100, 1, 1, 40, 0);
@@ -292,6 +369,14 @@ int main(void)
 		expect(agent_find_nearest(51, 1, 1, 0, &id, &x, &y) == 1, "forgotten deer is gone");
 	}
 
+	fill_at(&view, 0, 0, 99);
+	add_obj(&view, 40, 1, 2, 20, 0);
+	expect(agent_belief_merge_observed(0, &view) == 0, "hall returns after the generation");
+	rc = agent_find_nearest(20, 1, 1, 0, &id, &x, &y);
+	expect(rc == 0 && id == 40 && x == 1 && y == 2, "the hall is back");
+	expect(agent_find_open_slot(0, 20, 1, 1, &id, &x, &y) == 1,
+	       "a generation change drops the pack");
+
 	fill_at(&view, 0, 0, 0);
 	add_obj(&view, 50, 8, 8, 12, 0);
 	expect(agent_belief_open(2) == 1, "open a second cache");
@@ -313,6 +398,30 @@ int main(void)
 	agent_belief_fail(3);
 	expect(agent_belief_wait(3) == -1, "fail closes the admit");
 	agent_belief_reset(3);
+
+	agent_alien_slot_set(0);
+	fill_at(&view, 795, 795, 100);
+	view.generation = 2;
+	add_obj(&view, 800, 799, 799, 40, 0);
+	add_obj(&view, 801, 800, 799, 51, 0);
+	add_obj(&view, 802, 799, 800, 20, 0);
+	expect(agent_view_publish(&view) == 0, "publish the corner window");
+	expect(agent_belief_merge_observed(0, &view) == 0, "corner window stored");
+	{
+		struct agent_observed got;
+
+		expect(agent_view_copy(&got) == 0 && got.origin_x == 795 && got.origin_y == 795,
+		       "corner window is the acting view");
+	}
+	expect_at(801, 0, 799, "corner deer wraps to (0, 799)");
+	expect_at(802, 799, 0, "corner hall wraps to (799, 0)");
+	expect(agent_belief_set_pack(802, 0, 8, NULL, NULL, NULL) == 0, "corner hall is open");
+	rc = agent_find_nearest(51, 799, 799, 0, &id, &x, &y);
+	expect(rc == 0 && id == 801 && x == 800 && y == 799, "corner deer uses the window cell");
+	rc = agent_find_open_slot(0, 20, 799, 799, &id, &x, &y);
+	expect(rc == 0 && id == 802 && x == 799 && y == 800, "corner hall uses the window cell");
+	expect_at(801, 0, 799, "corner deer stays wrapped in the cache");
+	expect_at(802, 799, 0, "corner hall stays wrapped in the cache");
 
 	agent_belief_saw_other(1);
 	expect(agent_belief_forget_slot(1, 11) == 0, "forget on a clear flag");

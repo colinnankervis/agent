@@ -229,11 +229,13 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     if (with_deer) {
         put_object(&objects[1], 200, 8, 1, 10, 0, 0);
         put_object(&objects[2], 300, 0, 0, 20, 0, 0);
-        /* project() sets this on an open hall. The script will not
-         * return cargo to a hall that lacks the bit. */
+        /* The script deposits when this hall's pack is present and
+         * its count is below cap. The flag is not that signal. */
         objects[2].flags = (uint32_t)PROTO_OBJECT_TAKES_ONE;
     } else {
         put_object(&objects[1], 300, 0, 0, 20, 0, 0);
+        /* The script deposits when this hall's pack is present and
+         * its count is below cap. The flag is not that signal. */
         objects[1].flags = (uint32_t)PROTO_OBJECT_TAKES_ONE;
     }
     memset(&names, 0, sizeof names);
@@ -297,6 +299,21 @@ static int send_view(int fd, uint64_t account, int with_deer) {
     }
     if (have_cargo && send_all(fd, &item, sizeof item) != 0) {
         return -1;
+    }
+    {
+        struct proto_view_containers boxes;
+        struct proto_view_cargo hall;
+
+        memset(&boxes, 0, sizeof boxes);
+        memset(&hall, 0, sizeof hall);
+        boxes.count = 1;
+        hall.account_id = 300;
+        hall.count = 0;
+        hall.cap = PROTO_MAP6_CARGO_CAP;
+        if (send_all(fd, &boxes, sizeof boxes) != 0 ||
+            send_all(fd, &hall, sizeof hall) != 0) {
+            return -1;
+        }
     }
     if (send_frame(fd, PROTO_VIEW_ACTIONS, &actions, sizeof actions) != 0 ||
         send_all(fd, ids, sizeof ids) != 0) {

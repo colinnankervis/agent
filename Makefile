@@ -57,6 +57,7 @@ EXPORTS := \
 	-Wl,--export-dynamic-symbol=agent_acquire_target \
 	-Wl,--export-dynamic-symbol=agent_find_nearest \
 	-Wl,--export-dynamic-symbol=agent_find_nearest_slot \
+	-Wl,--export-dynamic-symbol=agent_find_open_slot \
 	-Wl,--export-dynamic-symbol=agent_belief_forget_slot \
 	-Wl,--export-dynamic-symbol=agent_inspect \
 	-Wl,--export-dynamic-symbol=agent_inspect_slot \
@@ -191,8 +192,8 @@ build/ruleset_test: build/ruleset_test.o build/libruleset6.a
 build/delta_test.o: fixture/delta_test.c agentworker/layer.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/delta_test.c
 
-build/delta_test: build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset6.a
-	$(CC) $(CFLAGS) -o $@ build/delta_test.o build/map.o build/slot.o build/log_line.o build/libruleset6.a
+build/delta_test: build/delta_test.o build/map.o build/slot.o build/log_line.o build/belief.o build/belief_use.o build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ build/delta_test.o build/map.o build/slot.o build/log_line.o build/belief.o build/belief_use.o build/libruleset6.a
 
 ring-test: build/ring_test
 	./build/ring_test

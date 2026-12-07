@@ -6,6 +6,18 @@
 
 _Static_assert(BELIEF_WORLD_SIDE == 800u, "belief world side");
 
+#define BELIEF_PACK_KEEP 64u
+
+/* Container packs stay in this process. They are not written to a file. */
+struct belief_pack {
+	uint64_t object_id;
+	uint32_t count;
+	uint32_t cap;
+	uint64_t item_id[PROTO_MAP6_CARGO_CAP];
+	uint32_t item_kind[PROTO_MAP6_CARGO_CAP];
+	int32_t item_qty[PROTO_MAP6_CARGO_CAP];
+};
+
 struct belief_cache {
 	pthread_mutex_t mu;
 	uint32_t width;
@@ -19,6 +31,8 @@ struct belief_cache {
 	uint16_t name_len[PROTO_MAP6_OBJECT_CAP];
 	char name[PROTO_MAP6_OBJECT_CAP][PROTO_VIEW_NAME_MAX + 1];
 	uint32_t object_count;
+	struct belief_pack packs[BELIEF_PACK_KEEP];
+	uint32_t pack_n;
 };
 
 static struct proto_map6_cell *cell_at(struct belief_cache *map, uint32_t x, uint32_t y)
@@ -61,10 +75,17 @@ static void wipe_objects(struct belief_cache *map)
 	map->object_count = 0;
 }
 
+static void wipe_packs(struct belief_cache *map)
+{
+	memset(map->packs, 0, sizeof map->packs);
+	map->pack_n = 0;
+}
+
 static void clear_cells(struct belief_cache *map, uint64_t world_gen)
 {
 	memset(map->cells, 0, (size_t)map->width * (size_t)map->height * sizeof *map->cells);
 	wipe_objects(map);
+	wipe_packs(map);
 	map->watermark = 0;
 	map->world_gen = world_gen;
 	map->known_gen = 1;
@@ -301,6 +322,116 @@ static void drop_at(struct belief_cache *map, int32_t x, int32_t y, const uint64
 	}
 }
 
+/* Caller holds map->mu. id 0 and count above the cap are skipped. */
+static int set_pack_locked(struct belief_cache *map, uint64_t object_id, uint32_t count,
+			   uint32_t cap, const uint64_t *item_id, const uint32_t *item_kind,
+			   const int32_t *item_qty)
+{
+	struct belief_pack *slot = NULL;
+	uint32_t i;
+
+	if (object_id == 0 || count > PROTO_MAP6_CARGO_CAP)
+		return 1;
+	if (count > 0 && (item_id == NULL || item_kind == NULL || item_qty == NULL))
+		return 1;
+	for (i = 0; i < map->pack_n; i++) {
+		if (map->packs[i].object_id == object_id) {
+			slot = &map->packs[i];
+			break;
+		}
+	}
+	if (slot == NULL) {
+		if (map->pack_n >= BELIEF_PACK_KEEP) {
+			memmove(&map->packs[0], &map->packs[1],
+				(BELIEF_PACK_KEEP - 1u) * sizeof map->packs[0]);
+			map->pack_n = BELIEF_PACK_KEEP - 1u;
+		}
+		slot = &map->packs[map->pack_n++];
+	}
+	memset(slot, 0, sizeof *slot);
+	slot->object_id = object_id;
+	slot->count = count;
+	slot->cap = cap;
+	for (i = 0; i < count; i++) {
+		slot->item_id[i] = item_id[i];
+		slot->item_kind[i] = item_kind[i];
+		slot->item_qty[i] = item_qty[i];
+	}
+	return 0;
+}
+
+static struct belief_pack *pack_of(struct belief_cache *map, uint64_t object_id)
+{
+	uint32_t i;
+
+	for (i = 0; i < map->pack_n; i++) {
+		if (map->packs[i].object_id == object_id)
+			return &map->packs[i];
+	}
+	return NULL;
+}
+
+/* The first CARGO_REPLACE for an account replaces the pack. Later
+ * rows with object_id 0 are the empty marker and add nothing.
+ */
+static void cargo_replace_locked(struct belief_cache *map, uint64_t *seen, uint32_t *nseen,
+				 uint64_t account, uint64_t object, uint32_t kind, int32_t qty)
+{
+	struct belief_pack *slot;
+	uint32_t i;
+	int first = 1;
+
+	if (account == 0)
+		return;
+	for (i = 0; i < *nseen; i++) {
+		if (seen[i] == account) {
+			first = 0;
+			break;
+		}
+	}
+	if (first) {
+		if (*nseen >= BELIEF_PACK_KEEP)
+			return;
+		seen[(*nseen)++] = account;
+		set_pack_locked(map, account, 0, PROTO_MAP6_CARGO_CAP, NULL, NULL, NULL);
+	}
+	if (object == 0)
+		return;
+	slot = pack_of(map, account);
+	if (slot == NULL || slot->count >= PROTO_MAP6_CARGO_CAP)
+		return;
+	slot->item_id[slot->count] = object;
+	slot->item_kind[slot->count] = kind;
+	slot->item_qty[slot->count] = qty;
+	slot->count++;
+	if (slot->cap == 0)
+		slot->cap = PROTO_MAP6_CARGO_CAP;
+}
+
+/* Body is 28 bytes plus a name and pad to 4. name_len 0 is 28. */
+static int cargo_body(const uint8_t *body, uint32_t n, uint64_t *account, uint64_t *object,
+		      uint32_t *kind, int32_t *qty)
+{
+	uint16_t name_len;
+	uint16_t reserved;
+	uint32_t pad;
+
+	if (n < 28u)
+		return -1;
+	memcpy(account, body, sizeof *account);
+	memcpy(object, body + 8, sizeof *object);
+	memcpy(kind, body + 16, sizeof *kind);
+	memcpy(qty, body + 20, sizeof *qty);
+	memcpy(&name_len, body + 24, sizeof name_len);
+	memcpy(&reserved, body + 26, sizeof reserved);
+	if (reserved != 0 || name_len > PROTO_VIEW_NAME_MAX)
+		return -1;
+	pad = (4u - ((uint32_t)name_len % 4u)) % 4u;
+	if (n != 28u + (uint32_t)name_len + pad)
+		return -1;
+	return 0;
+}
+
 int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t nbytes)
 {
 	const uint8_t *p;
@@ -309,6 +440,8 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 	struct proto_view6_window win;
 	uint64_t replaced[PROTO_MAP6_OBJECT_CAP];
 	uint32_t nreplaced = 0;
+	uint64_t cleared[BELIEF_PACK_KEEP];
+	uint32_t ncleared = 0;
 	uint32_t i;
 	int rc = 0;
 
@@ -401,6 +534,25 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 			upsert_object(map, &obj, (const char *)text, name_n);
 			if (nreplaced < PROTO_MAP6_OBJECT_CAP)
 				replaced[nreplaced++] = obj.object_id;
+		} else if (op.code == (uint16_t)PROTO_DELTA_CARGO_REPLACE ||
+			   op.code == (uint16_t)PROTO_DELTA_CARGO_ADD) {
+			uint64_t account_id;
+			uint64_t object_id;
+			uint32_t kind;
+			int32_t qty;
+
+			if (cargo_body(body, op.nbytes, &account_id, &object_id, &kind, &qty) != 0) {
+				rc = -1;
+				goto out;
+			}
+			if (op.code == (uint16_t)PROTO_DELTA_CARGO_REPLACE)
+				cargo_replace_locked(map, cleared, &ncleared, account_id, object_id,
+						     kind, qty);
+		} else if (op.code == (uint16_t)PROTO_DELTA_CARGO_REMOVE) {
+			if (op.nbytes != 16u) {
+				rc = -1;
+				goto out;
+			}
 		} else {
 			rc = -1;
 			goto out;
@@ -899,5 +1051,68 @@ int belief_cache_forget(struct belief_cache *map, uint64_t object_id)
 		memcpy(map->name[i], map->name[map->object_count], sizeof map->name[i]);
 	}
 	pthread_mutex_unlock((pthread_mutex_t *)&map->mu);
+	return 0;
+}
+
+int belief_cache_set_pack(struct belief_cache *map, uint64_t object_id, uint32_t count,
+			  uint32_t cap, const uint64_t *item_id, const uint32_t *item_kind,
+			  const int32_t *item_qty)
+{
+	int rc;
+
+	if (map == NULL)
+		return 1;
+	pthread_mutex_lock(&map->mu);
+	rc = set_pack_locked(map, object_id, count, cap, item_id, item_kind, item_qty);
+	pthread_mutex_unlock(&map->mu);
+	return rc;
+}
+
+int belief_cache_find_open(struct belief_cache *map, uint32_t designation, int32_t from_x,
+			   int32_t from_y, uint64_t *object_id, int32_t *x, int32_t *y)
+{
+	uint32_t i;
+	int have = 0;
+	uint64_t best_id = 0;
+	int32_t best_x = 0;
+	int32_t best_y = 0;
+	int32_t best_d = 0;
+
+	if (map == NULL || object_id == NULL || x == NULL || y == NULL)
+		return 1;
+	pthread_mutex_lock(&map->mu);
+	if (!map->ready) {
+		pthread_mutex_unlock(&map->mu);
+		return 1;
+	}
+	for (i = 0; i < map->object_count; i++) {
+		const struct proto_map_object *obj = &map->objects[i];
+		const struct belief_pack *pack;
+		int32_t dx;
+		int32_t dy;
+		int32_t dist;
+
+		if (designation != 0 && obj->designation_id != designation)
+			continue;
+		pack = pack_of(map, obj->object_id);
+		if (pack == NULL || pack->cap == 0 || pack->count >= pack->cap)
+			continue;
+		dx = axis_gap(obj->x, from_x);
+		dy = axis_gap(obj->y, from_y);
+		dist = dx > dy ? dx : dy;
+		if (!have || dist < best_d || (dist == best_d && obj->object_id < best_id)) {
+			have = 1;
+			best_d = dist;
+			best_id = obj->object_id;
+			best_x = obj->x;
+			best_y = obj->y;
+		}
+	}
+	pthread_mutex_unlock(&map->mu);
+	if (!have)
+		return 1;
+	*object_id = best_id;
+	*x = best_x;
+	*y = best_y;
 	return 0;
 }
