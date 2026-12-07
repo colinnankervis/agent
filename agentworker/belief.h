@@ -40,9 +40,28 @@ int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origi
  * stamp records world_gen, and 0 is a valid generation. A later
  * mismatch clears the cache and applies these ops. A cell replace
  * drops objects on that cell that this payload has not replaced.
+ * CARGO_REPLACE replaces that container's pack with the items in
+ * this payload. object_id 0 marks an empty pack. CARGO_ADD and
+ * CARGO_REMOVE are accepted and leave packs unchanged.
  * 0 applied. -1 the payload is unusable.
  */
 int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t nbytes);
+
+/* 0 stored. 1 the cache is missing, the id is 0, or count exceeds
+ * the pack cap. A count of 0 may pass NULL item pointers. A pack
+ * is stored while the slot is still loading.
+ */
+int belief_cache_set_pack(struct belief_cache *map, uint64_t object_id, uint32_t count,
+			  uint32_t cap, const uint64_t *item_id, const uint32_t *item_kind,
+			  const int32_t *item_qty);
+
+/* 0 found. 1 none. The nearest object of this designation whose
+ * remembered pack has count < cap. A missing pack and cap 0 are
+ * skipped. Chebyshev distance on the 800 torus. A tie keeps the
+ * lower object id.
+ */
+int belief_cache_find_open(struct belief_cache *map, uint32_t designation, int32_t from_x,
+			   int32_t from_y, uint64_t *object_id, int32_t *x, int32_t *y);
 
 /* The rectangle is the smaller of the map and the terminal. */
 void belief_cache_span(const struct belief_cache *map, uint32_t term_cols, uint32_t term_rows,

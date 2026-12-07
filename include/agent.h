@@ -159,6 +159,17 @@ int agent_find_nearest(uint32_t designation, int32_t from_x, int32_t from_y, uin
    when the cache is absent or the id is already gone. */
 int agent_find_nearest_slot(int slot, uint32_t designation, int32_t from_x, int32_t from_y,
                             uint32_t required, uint64_t *object_id, int32_t *x, int32_t *y);
+/* 0 stored. 1 no cache, id 0, or count above the pack cap.
+ * The slot may still be loading. An empty pack passes NULL items.
+ */
+int agent_belief_set_pack(uint64_t object_id, uint32_t count, uint32_t cap,
+			  const uint64_t *item_id, const uint32_t *item_kind,
+			  const int32_t *item_qty);
+/* 0 found. 1 none. Nearest designation whose remembered pack has
+ * room. Before the cache is ready this is 1. The 9x9 is not searched.
+ */
+int agent_find_open_slot(int slot, uint32_t designation, int32_t from_x, int32_t from_y,
+			 uint64_t *object_id, int32_t *x, int32_t *y);
 int agent_belief_forget_slot(int slot, uint64_t object_id);
 
 /* Inbound desire. The callback runs on lisp-main. The spans are valid

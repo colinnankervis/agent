@@ -10,6 +10,9 @@
 static void (*afford_begin_fn)(void);
 static void (*afford_note_fn)(uint64_t actor_id, const struct agent_afford *act);
 static void (*cargo_note_fn)(uint64_t account);
+static void (*container_note_fn)(uint64_t object_id, uint32_t count, uint32_t cap,
+				 const uint64_t *item_id, const uint32_t *item_kind,
+				 const int32_t *item_qty);
 
 void agent_ruleset6_on_afford_begin(void (*fn)(void)) {
     afford_begin_fn = fn;
@@ -21,6 +24,12 @@ void agent_ruleset6_on_afford(void (*fn)(uint64_t actor_id, const struct agent_a
 
 void agent_ruleset6_on_cargo(void (*fn)(uint64_t account)) {
     cargo_note_fn = fn;
+}
+
+void agent_ruleset6_on_container(void (*fn)(uint64_t object_id, uint32_t count, uint32_t cap,
+					    const uint64_t *item_id, const uint32_t *item_kind,
+					    const int32_t *item_qty)) {
+    container_note_fn = fn;
 }
 
 #define GRID 9
@@ -226,6 +235,66 @@ static int ruleset6_read_tail(struct agent_cursor *in, struct agent_observed *vi
         if (view->cargo_count < PROTO_MAP6_CARGO_CAP) {
             view->cargo_kind[view->cargo_count] = item.designation_id;
             view->cargo_id[view->cargo_count++] = item.object_id;
+        }
+    }
+    {
+        struct proto_view_containers boxes;
+        uint32_t c;
+        memset(&boxes, 0, sizeof boxes);
+        if (take(in, &boxes, sizeof boxes) != 0) {
+            return 1;
+        }
+        if (boxes.reserved != 0 || boxes.count > PROTO_VIEW_MAX_OBJECTS) {
+            return -1;
+        }
+        for (c = 0; c < boxes.count; c++) {
+            struct proto_view_cargo pack;
+            uint64_t ids[PROTO_MAP6_CARGO_CAP];
+            uint32_t kinds[PROTO_MAP6_CARGO_CAP];
+            int32_t qtys[PROTO_MAP6_CARGO_CAP];
+            uint32_t n = 0;
+            uint32_t k;
+            memset(&pack, 0, sizeof pack);
+            memset(ids, 0, sizeof ids);
+            memset(kinds, 0, sizeof kinds);
+            memset(qtys, 0, sizeof qtys);
+            if (take(in, &pack, sizeof pack) != 0) {
+                return 1;
+            }
+            if (pack.account_id == 0 || pack.cap != PROTO_MAP6_CARGO_CAP ||
+                pack.count > PROTO_MAP6_CARGO_CAP) {
+                return -1;
+            }
+            for (k = 0; k < pack.count; k++) {
+                struct proto_view_cargo_item item;
+                uint8_t text[PROTO_VIEW_NAME_MAX];
+                memset(&item, 0, sizeof item);
+                if (take(in, &item, sizeof item) != 0) {
+                    return 1;
+                }
+                if (item.reserved0 != 0 || item.reserved1 != 0 ||
+                    item.name_len > PROTO_VIEW_NAME_MAX) {
+                    return -1;
+                }
+                if (item.name_len != 0 && take(in, text, item.name_len) != 0) {
+                    return 1;
+                }
+                if (skip_pad(in, item.name_len) != 0) {
+                    return 1;
+                }
+                if (n < PROTO_MAP6_CARGO_CAP) {
+                    ids[n] = item.object_id;
+                    kinds[n] = item.designation_id;
+                    qtys[n] = item.quantity;
+                    n++;
+                }
+            }
+            if (container_note_fn != NULL) {
+                container_note_fn(pack.account_id, pack.count, pack.cap,
+                                  pack.count == 0 ? NULL : ids,
+                                  pack.count == 0 ? NULL : kinds,
+                                  pack.count == 0 ? NULL : qtys);
+            }
         }
     }
     return 0;

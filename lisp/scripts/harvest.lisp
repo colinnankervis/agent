@@ -321,6 +321,14 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (object-id (* (sb-alien:unsigned 64)))
         (x (* sb-alien:int))
         (y (* sb-alien:int)))
+      (sb-alien:define-alien-routine ("agent_find_open_slot" %find-open-slot) sb-alien:int
+        (slot sb-alien:int)
+        (designation (sb-alien:unsigned 32))
+        (from-x sb-alien:int)
+        (from-y sb-alien:int)
+        (object-id (* (sb-alien:unsigned 64)))
+        (x (* sb-alien:int))
+        (y (* sb-alien:int)))
       (sb-alien:define-alien-routine ("agent_belief_forget_slot" %belief-forget-slot) sb-alien:int
         (slot sb-alien:int)
         (object-id (sb-alien:unsigned 64)))
@@ -553,18 +561,18 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (setf verb "move-to" id deer-id)
                 (note-request "move-to" deer-id)
                 (setf rc (send-capability *outstanding* *body-actor*))
-                ;; 0 is staged and waits for its echo. 1 is already on
-                ;; the goal, and nothing was staged. Any other code
-                ;; staged nothing, so the next think must be able to send.
+                ;; 0 is staged and waits for its echo. 1 is already in
+                ;; range, so this think continues into the verb.
                 (note-decision "move-to" rc id (if (= rc 2) "no-route" nil))
                 (cond ((= rc 1)
                        (note-done)
                        (setf (sketch-cursor) 'acquire))
-                      ((= rc 2)
-                       (note-reject "no-route" deer-id))
-                      ((/= rc 0)
-                       (note-done)))
-                (return))))
+                      (t
+                       (cond ((= rc 2)
+                              (note-reject "no-route" deer-id))
+                             ((/= rc 0)
+                              (note-done)))
+                       (return))))))
         (acquire
          (cond ((null (sketch-binding '?source))
                 (note-decision "reject" 2 nil "target-invalidated")
@@ -573,8 +581,6 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (setf (sketch-cursor) 'locate-source)
                 (setf verb "idle" rc 2)
                 (return))
-               ((> (chebyshev sx sy deer-x deer-y) 1)
-                (setf (sketch-cursor) 'request-travel))
                (t
                 (setf verb "harvest" id deer-id)
                 (note-request "harvest" deer-id)
@@ -605,11 +611,12 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (cond ((= rc 1)
                        (note-done)
                        (setf (sketch-cursor) 'deposit))
-                      ((= rc 2)
-                       (note-reject "no-route" hall-id))
-                      ((/= rc 0)
-                       (note-done)))
-                (return))
+                      (t
+                       (cond ((= rc 2)
+                              (note-reject "no-route" hall-id))
+                             ((/= rc 0)
+                              (note-done)))
+                       (return))))
                (t
                 (note-done)
                 (setf (sketch-cursor) 'deposit))))
@@ -623,10 +630,6 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                 (note-reject "target-invalidated" 0)
                 (setf verb "idle" rc 2)
                 (return))
-               ((> (chebyshev sx sy hall-x hall-y) 1)
-                ;; No return: this think must issue the walk. The next
-                ;; think does not run until the view generation changes.
-                (setf (sketch-cursor) 'request-return))
                (t
                 (setf verb "deposit" id (aref *cargo* 0))
                 (note-request "deposit" (aref *cargo* 0))
@@ -684,9 +687,6 @@ alien definitions twice in this image loses an SBCL GC invariant.")
 (defconstant +spawn-cap+ 16
   "PROTO_ACTOR_CAP. spawnunit of this caste returns full past this.")
 
-(defconstant +takes-one+ 1
-  "PROTO_OBJECT_TAKES_ONE. A hall that will take one more quantity-1 item.")
-
 (defun read-admission (row)
   ;; Slots are stable. A hole returns 1 and is not a living body.
   (let ((admission nil))
@@ -720,6 +720,17 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                                    (sb-alien:addr id)
                                    (sb-alien:addr tx)
                                    (sb-alien:addr ty)))
+        (values (lisp-int id) (lisp-int tx) (lisp-int ty))
+        (values nil 0 0))))
+
+(defun nearest-open (designation x y)
+  (sb-alien:with-alien ((id (sb-alien:unsigned 64) 0)
+                        (tx sb-alien:int 0)
+                        (ty sb-alien:int 0))
+    (if (zerop (%find-open-slot *think-slot* designation x y
+                                (sb-alien:addr id)
+                                (sb-alien:addr tx)
+                                (sb-alien:addr ty)))
         (values (lisp-int id) (lisp-int tx) (lisp-int ty))
         (values nil 0 0))))
 
@@ -765,7 +776,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
               (return-from think-body nil))
             (multiple-value-bind (deer-id deer-x deer-y) (nearest-goal 51 sx sy 0)
               (multiple-value-bind (hall-id hall-x hall-y)
-                  (nearest-goal 20 sx sy +takes-one+)
+                  (nearest-open 20 sx sy)
                 (call-body row actor sx sy (lisp-int ccount) nil (lisp-int ccount)
                            deer-id deer-x deer-y hall-id hall-x hall-y)))))
       (setf (harvest-body-seen body) *seen*))))

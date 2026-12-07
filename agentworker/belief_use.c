@@ -306,6 +306,59 @@ int agent_belief_locate(int slot, uint64_t object_id, int32_t *x, int32_t *y)
 	return rc;
 }
 
+static int window_centered(const struct agent_observed *view, int32_t from_x, int32_t from_y)
+{
+	if (view->have_window == 0)
+		return 0;
+	return view->origin_x + (int32_t)PROTO_VIEW6_CENTER == from_x &&
+	       view->origin_y + (int32_t)PROTO_VIEW6_CENTER == from_y;
+}
+
+static int object_xy(const struct agent_observed *view, uint64_t id, int32_t *x, int32_t *y)
+{
+	uint32_t i;
+	uint32_t n = view->object_count;
+
+	if (n > PROTO_VIEW_MAX_OBJECTS)
+		n = PROTO_VIEW_MAX_OBJECTS;
+	for (i = 0; i < n; i++) {
+		if (view->objects[i].object_id != id)
+			continue;
+		*x = view->objects[i].x;
+		*y = view->objects[i].y;
+		return 1;
+	}
+	return 0;
+}
+
+/* Caller has released the belief mutex. View copy takes a different lock.
+ * The cache chose id. Hand back that id's cell on the window centered on
+ * from. A front wins over the published view. A centered window that
+ * lacks id keeps the cache cell. */
+static void reframe_window(int32_t from_x, int32_t from_y, uint64_t id, int32_t *x, int32_t *y)
+{
+	struct agent_observed view;
+	int i;
+	int saw = 0;
+
+	for (i = 0; i < (int)PROTO_ACTOR_CAP; i++) {
+		if (agent_view_front_at(i, &view) != 0)
+			continue;
+		if (!window_centered(&view, from_x, from_y))
+			continue;
+		saw = 1;
+		if (object_xy(&view, id, x, y))
+			return;
+	}
+	if (saw)
+		return;
+	if (agent_view_copy(&view) != 0)
+		return;
+	if (!window_centered(&view, from_x, from_y))
+		return;
+	object_xy(&view, id, x, y);
+}
+
 static int search_view(uint32_t designation, int32_t from_x, int32_t from_y, uint32_t required,
 		       uint64_t *object_id, int32_t *x, int32_t *y)
 {
@@ -372,6 +425,8 @@ int agent_find_nearest(uint32_t designation, int32_t from_x, int32_t from_y, uin
 						      object_id, x, y);
 
 			pthread_mutex_unlock(&s->mu);
+			if (rc == 0)
+				reframe_window(from_x, from_y, *object_id, x, y);
 			return rc == 0 ? 0 : 1;
 		}
 		pthread_mutex_unlock(&s->mu);
@@ -399,6 +454,51 @@ int agent_find_nearest_slot(int slot, uint32_t designation, int32_t from_x, int3
 {
 	agent_alien_slot_set(slot);
 	return agent_find_nearest(designation, from_x, from_y, required, object_id, x, y);
+}
+
+int agent_belief_set_pack(uint64_t object_id, uint32_t count, uint32_t cap,
+			  const uint64_t *item_id, const uint32_t *item_kind,
+			  const int32_t *item_qty)
+{
+	struct belief_slot *s;
+	int rc = 1;
+
+	s = slot_of(agent_current_slot());
+	if (s == NULL)
+		return 1;
+	pthread_mutex_lock(&s->mu);
+	if (s->map != NULL)
+		rc = belief_cache_set_pack(s->map, object_id, count, cap, item_id, item_kind,
+					   item_qty);
+	pthread_mutex_unlock(&s->mu);
+	return rc;
+}
+
+int agent_find_open_slot(int slot, uint32_t designation, int32_t from_x, int32_t from_y,
+			 uint64_t *object_id, int32_t *x, int32_t *y)
+{
+	struct belief_slot *s;
+	struct belief_cache *map = NULL;
+	int rc;
+
+	agent_alien_slot_set(slot);
+	if (object_id == NULL || x == NULL || y == NULL)
+		return 1;
+	s = slot_of(agent_current_slot());
+	if (s == NULL)
+		return 1;
+	pthread_mutex_lock(&s->mu);
+	if (s->phase == PHASE_READY && s->map != NULL)
+		map = s->map;
+	if (map == NULL) {
+		pthread_mutex_unlock(&s->mu);
+		return 1;
+	}
+	rc = belief_cache_find_open(map, designation, from_x, from_y, object_id, x, y);
+	pthread_mutex_unlock(&s->mu);
+	if (rc == 0)
+		reframe_window(from_x, from_y, *object_id, x, y);
+	return rc == 0 ? 0 : 1;
 }
 
 int agent_belief_forget_slot(int slot, uint64_t object_id)

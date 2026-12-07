@@ -145,6 +145,12 @@ static void afford_cargo(uint64_t account) {
     afford_stage[slot].cargo_account = account;
 }
 
+static void note_container(uint64_t object_id, uint32_t count, uint32_t cap,
+                           const uint64_t *item_id, const uint32_t *item_kind,
+                           const int32_t *item_qty) {
+    (void)agent_belief_set_pack(object_id, count, cap, item_id, item_kind, item_qty);
+}
+
 /* The snapshot's one frame is on the view. Copy it onto that actor's
    row without clearing the other rows. */
 static void stage_cargo_from_view(int slot, const struct agent_observed *view) {
@@ -496,6 +502,7 @@ void agent_ruleset_announce(void) {
     agent_ruleset6_on_afford_begin(afford_begin);
     agent_ruleset6_on_afford(afford_note);
     agent_ruleset6_on_cargo(afford_cargo);
+    agent_ruleset6_on_container(note_container);
     worker_note("ruleset: %s abi %u\n", rules6->name, rules6->version);
 }
 
@@ -1356,6 +1363,99 @@ static int strip_view6(const struct agent_observed *view, const struct proto_vie
     return 0;
 }
 
+/* A cargo op whose account is not this body's pack is a container.
+ * The first REPLACE clears that pack. Later object_id 0 rows add nothing.
+ */
+static int container_account(const struct afford_tab *tab, uint64_t session, uint64_t account_id) {
+    if (tab->cargo_account != 0 && account_id == tab->cargo_account) {
+        return 0;
+    }
+    if (tab->cargo_account == 0 && session != 0 && account_id == session) {
+        return 0;
+    }
+    if (agent_roster_has(agent_current_slot(), account_id)) {
+        return 0;
+    }
+    return 1;
+}
+
+static void remember_container_cargo(const uint8_t *ops, uint32_t op_bytes, uint32_t op_count,
+                                     uint64_t session, const struct afford_tab *tab) {
+    struct cargo_row {
+        uint64_t account;
+        uint32_t count;
+        uint64_t item_id[PROTO_MAP6_CARGO_CAP];
+        uint32_t item_kind[PROTO_MAP6_CARGO_CAP];
+        int32_t item_qty[PROTO_MAP6_CARGO_CAP];
+    } rows[32];
+    uint32_t nrows = 0;
+    uint32_t off = 0;
+    uint32_t i;
+
+    memset(rows, 0, sizeof rows);
+    for (i = 0; i < op_count; i++) {
+        struct proto_delta_op op;
+        uint64_t account_id;
+        uint64_t object_id;
+        uint32_t kind = 0;
+        int32_t qty = 0;
+        uint16_t reserved;
+        uint32_t r;
+        struct cargo_row *row = NULL;
+
+        if (off > op_bytes || sizeof op > op_bytes - off) {
+            return;
+        }
+        memcpy(&op, ops + off, sizeof op);
+        off += (uint32_t)sizeof op;
+        if (op.nbytes > op_bytes - off) {
+            return;
+        }
+        if (op.code != (uint16_t)PROTO_DELTA_CARGO_REPLACE) {
+            off += op.nbytes;
+            continue;
+        }
+        if (op.nbytes < 28u) {
+            return;
+        }
+        memcpy(&account_id, ops + off, sizeof account_id);
+        memcpy(&object_id, ops + off + 8, sizeof object_id);
+        memcpy(&kind, ops + off + 16, sizeof kind);
+        memcpy(&qty, ops + off + 20, sizeof qty);
+        memcpy(&reserved, ops + off + 26, sizeof reserved);
+        off += op.nbytes;
+        if (reserved != 0 || !container_account(tab, session, account_id)) {
+            continue;
+        }
+        for (r = 0; r < nrows; r++) {
+            if (rows[r].account == account_id) {
+                row = &rows[r];
+                break;
+            }
+        }
+        if (row == NULL) {
+            if (nrows >= (uint32_t)(sizeof rows / sizeof rows[0])) {
+                continue;
+            }
+            row = &rows[nrows++];
+            row->account = account_id;
+        }
+        if (object_id == 0 || row->count >= PROTO_MAP6_CARGO_CAP) {
+            continue;
+        }
+        row->item_id[row->count] = object_id;
+        row->item_kind[row->count] = kind;
+        row->item_qty[row->count] = qty;
+        row->count++;
+    }
+    for (i = 0; i < nrows; i++) {
+        (void)agent_belief_set_pack(rows[i].account, rows[i].count, PROTO_MAP6_CARGO_CAP,
+                                    rows[i].count == 0 ? NULL : rows[i].item_id,
+                                    rows[i].count == 0 ? NULL : rows[i].item_kind,
+                                    rows[i].count == 0 ? NULL : rows[i].item_qty);
+    }
+}
+
 int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *ops,
                            uint32_t op_bytes) {
     struct agent_observed scratch;
@@ -1385,7 +1485,11 @@ int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *
     if (strip_view6(&scratch, delta, &ops, &op_bytes) != 0) {
         return 1;
     }
-    for (i = 0; i < delta->op_count; i++) {
+    {
+        const uint8_t *cargo_ops = ops;
+        uint32_t cargo_bytes = op_bytes;
+
+        for (i = 0; i < delta->op_count; i++) {
         struct proto_delta_op op;
 
         if (off > op_bytes || sizeof op > op_bytes - off) {
@@ -1401,8 +1505,10 @@ int agent_view_apply_delta(const struct proto_view_delta *delta, const uint8_t *
         }
         off += op.nbytes;
     }
-    if (off != op_bytes) {
-        return 1;
+        if (off != op_bytes) {
+            return 1;
+        }
+        remember_container_cargo(cargo_ops, cargo_bytes, delta->op_count, account, &tab);
     }
     refresh_actions(&scratch);
     scratch.generation = delta->generation;
