@@ -1,10 +1,10 @@
-/* Agent cache. Same wire image as the client. No file is opened.
- */
 #include "belief.h"
 
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+
+_Static_assert(BELIEF_WORLD_SIDE == 800u, "belief world side");
 
 struct belief_cache {
 	pthread_mutex_t mu;
@@ -12,14 +12,9 @@ struct belief_cache {
 	uint32_t height;
 	uint64_t world_gen;
 	uint64_t watermark;
-	int assembling;
 	int ready;
 	int known_gen;
-	uint32_t max_x;
-	uint32_t max_y;
-	uint32_t chunks;
 	struct proto_map6_cell *cells;
-	uint8_t *filled;
 	struct proto_map_object objects[PROTO_MAP6_OBJECT_CAP];
 	uint16_t name_len[PROTO_MAP6_OBJECT_CAP];
 	char name[PROTO_MAP6_OBJECT_CAP][PROTO_VIEW_NAME_MAX + 1];
@@ -28,7 +23,7 @@ struct belief_cache {
 
 static struct proto_map6_cell *cell_at(struct belief_cache *map, uint32_t x, uint32_t y)
 {
-	return &map->cells[(size_t)y * PROTO_MAP6_SIDE_MAX + x];
+	return &map->cells[(size_t)y * map->width + x];
 }
 
 static int on_map(const struct belief_cache *map, int32_t x, int32_t y)
@@ -36,11 +31,26 @@ static int on_map(const struct belief_cache *map, int32_t x, int32_t y)
 	return x >= 0 && y >= 0 && (uint32_t)x < map->width && (uint32_t)y < map->height;
 }
 
+static int32_t wrap_axis(int32_t v, int32_t world)
+{
+	if (world <= 0)
+		return v;
+	v %= world;
+	if (v < 0)
+		v += world;
+	return v;
+}
+
+/* dx and dy are the wrapped distance east and north of the origin.
+ * A window that crosses 799 and 0 still matches.
+ */
 static int in_window(int32_t x, int32_t y, int32_t origin_x, int32_t origin_y)
 {
-	return x >= origin_x && y >= origin_y &&
-	       x < origin_x + (int32_t)PROTO_VIEW6_SIDE &&
-	       y < origin_y + (int32_t)PROTO_VIEW6_SIDE;
+	int32_t dx = wrap_axis(x - origin_x, (int32_t)BELIEF_WORLD_SIDE);
+	int32_t dy = wrap_axis(y - origin_y, (int32_t)BELIEF_WORLD_SIDE);
+
+	return dx >= 0 && dx < (int32_t)PROTO_VIEW6_SIDE && dy >= 0 &&
+	       dy < (int32_t)PROTO_VIEW6_SIDE;
 }
 
 static void wipe_objects(struct belief_cache *map)
@@ -51,19 +61,13 @@ static void wipe_objects(struct belief_cache *map)
 	map->object_count = 0;
 }
 
-static void begin_image(struct belief_cache *map)
+static void clear_cells(struct belief_cache *map, uint64_t world_gen)
 {
-	memset(map->filled, 0, (size_t)PROTO_MAP6_CELL_CAP);
+	memset(map->cells, 0, (size_t)map->width * (size_t)map->height * sizeof *map->cells);
 	wipe_objects(map);
-	map->assembling = 1;
-	map->ready = 0;
-	map->known_gen = 0;
-	map->max_x = 0;
-	map->max_y = 0;
-	map->chunks = 0;
 	map->watermark = 0;
-	map->width = 0;
-	map->height = 0;
+	map->world_gen = world_gen;
+	map->known_gen = 1;
 }
 
 struct belief_cache *belief_cache_new(void)
@@ -73,15 +77,19 @@ struct belief_cache *belief_cache_new(void)
 	map = calloc(1, sizeof *map);
 	if (map == NULL)
 		return NULL;
-	map->cells = calloc((size_t)PROTO_MAP6_CELL_CAP, sizeof *map->cells);
-	map->filled = calloc((size_t)PROTO_MAP6_CELL_CAP, 1);
-	if (map->cells == NULL || map->filled == NULL ||
-	    pthread_mutex_init(&map->mu, NULL) != 0) {
-		free(map->cells);
-		free(map->filled);
+	map->cells = calloc((size_t)BELIEF_WORLD_SIDE * (size_t)BELIEF_WORLD_SIDE, sizeof *map->cells);
+	if (map->cells == NULL) {
 		free(map);
 		return NULL;
 	}
+	if (pthread_mutex_init(&map->mu, NULL) != 0) {
+		free(map->cells);
+		free(map);
+		return NULL;
+	}
+	map->width = BELIEF_WORLD_SIDE;
+	map->height = BELIEF_WORLD_SIDE;
+	map->ready = 1;
 	return map;
 }
 
@@ -91,7 +99,6 @@ void belief_cache_free(struct belief_cache *map)
 		return;
 	pthread_mutex_destroy(&map->mu);
 	free(map->cells);
-	free(map->filled);
 	free(map);
 }
 
@@ -155,28 +162,6 @@ uint64_t belief_cache_watermark(const struct belief_cache *map)
 	return n;
 }
 
-uint32_t belief_cache_chunks(const struct belief_cache *map)
-{
-	uint32_t n;
-
-	if (map == NULL)
-		return 0;
-	pthread_mutex_lock((pthread_mutex_t *)&map->mu);
-	n = map->chunks;
-	pthread_mutex_unlock((pthread_mutex_t *)&map->mu);
-	return n;
-}
-
-static int take_bytes(const uint8_t **p, const uint8_t *end, void *dst, size_t n)
-{
-	if ((size_t)(end - *p) < n)
-		return -1;
-	if (n != 0)
-		memcpy(dst, *p, n);
-	*p += n;
-	return 0;
-}
-
 static int upsert_object(struct belief_cache *map, const struct proto_map_object *obj,
 			 const char *text, uint16_t text_n)
 {
@@ -206,45 +191,49 @@ static int upsert_object(struct belief_cache *map, const struct proto_map_object
 	return 0;
 }
 
-static int note_cell(struct belief_cache *map, const struct proto_map6_cell *cell)
+int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origin_y,
+		       uint64_t world_gen, const struct proto_map6_cell *cells, uint32_t ncells,
+		       const struct proto_map_object *objs, uint32_t nobjs,
+		       const char *const *names)
 {
-	size_t idx;
-
-	if (cell->x < 0 || cell->y < 0)
-		return -1;
-	if ((uint32_t)cell->x >= PROTO_MAP6_SIDE_MAX || (uint32_t)cell->y >= PROTO_MAP6_SIDE_MAX)
-		return -1;
-	idx = (size_t)cell->y * PROTO_MAP6_SIDE_MAX + (uint32_t)cell->x;
-	map->cells[idx] = *cell;
-	map->filled[idx] = 1;
-	if ((uint32_t)cell->x + 1u > map->max_x)
-		map->max_x = (uint32_t)cell->x + 1u;
-	if ((uint32_t)cell->y + 1u > map->max_y)
-		map->max_y = (uint32_t)cell->y + 1u;
-	if (cell->watermark > map->watermark)
-		map->watermark = cell->watermark;
-	return 0;
-}
-
-static int finish_image(struct belief_cache *map)
-{
-	uint32_t x;
-	uint32_t y;
 	uint32_t i;
 
-	if (map->max_x == 0 || map->max_y == 0)
+	if (map == NULL || (ncells != 0 && cells == NULL))
 		return -1;
-	for (y = 0; y < map->max_y; y++) {
-		for (x = 0; x < map->max_x; x++) {
-			if (!map->filled[(size_t)y * PROTO_MAP6_SIDE_MAX + x])
-				return -1;
-		}
+	pthread_mutex_lock(&map->mu);
+	if (!map->known_gen) {
+		map->world_gen = world_gen;
+		map->known_gen = 1;
+	} else if (world_gen != map->world_gen) {
+		clear_cells(map, world_gen);
 	}
-	map->width = map->max_x;
-	map->height = map->max_y;
+	for (i = 0; i < ncells; i++) {
+		struct proto_map6_cell cell = cells[i];
+
+		cell.x = wrap_axis(cell.x, (int32_t)BELIEF_WORLD_SIDE);
+		cell.y = wrap_axis(cell.y, (int32_t)BELIEF_WORLD_SIDE);
+		if (!on_map(map, cell.x, cell.y))
+			continue;
+		*cell_at(map, (uint32_t)cell.x, (uint32_t)cell.y) = cell;
+		if (cell.watermark > map->watermark)
+			map->watermark = cell.watermark;
+	}
 	i = 0;
 	while (i < map->object_count) {
-		if (on_map(map, map->objects[i].x, map->objects[i].y)) {
+		uint32_t o;
+		int seen = 0;
+
+		if (!in_window(map->objects[i].x, map->objects[i].y, origin_x, origin_y)) {
+			i++;
+			continue;
+		}
+		for (o = 0; o < nobjs; o++) {
+			if (objs != NULL && objs[o].object_id == map->objects[i].object_id) {
+				seen = 1;
+				break;
+			}
+		}
+		if (seen) {
 			i++;
 			continue;
 		}
@@ -253,131 +242,37 @@ static int finish_image(struct belief_cache *map)
 		map->name_len[i] = map->name_len[map->object_count];
 		memcpy(map->name[i], map->name[map->object_count], sizeof map->name[i]);
 	}
-	map->assembling = 0;
-	map->ready = 1;
-	return 0;
-}
-
-static int read_names(struct belief_cache *map, const uint8_t **p, const uint8_t *end,
-		      uint32_t expect_objects)
-{
-	struct proto_view_names hdr;
-	uint32_t i;
-
-	(void)expect_objects;
-	if (take_bytes(p, end, &hdr, sizeof hdr) != 0 || hdr.reserved != 0)
-		return -1;
-	for (i = 0; i < hdr.count; i++) {
-		struct proto_view_name one;
-		char text[PROTO_VIEW_NAME_MAX];
-		uint32_t pad;
-		uint32_t slot;
-		int found = 0;
-
-		if (take_bytes(p, end, &one, sizeof one) != 0)
-			return -1;
-		if (one.reserved != 0 || one.len > PROTO_VIEW_NAME_MAX)
-			return -1;
-		if (one.len != 0 && take_bytes(p, end, text, one.len) != 0)
-			return -1;
-		pad = (4u - ((uint32_t)one.len % 4u)) % 4u;
-		if (pad != 0) {
-			uint8_t skip[4];
-
-			if (take_bytes(p, end, skip, pad) != 0)
-				return -1;
-		}
-		for (slot = 0; slot < map->object_count; slot++) {
-			if (map->objects[slot].object_id != one.object_id)
-				continue;
-			map->name_len[slot] = one.len;
-			memset(map->name[slot], 0, sizeof map->name[slot]);
-			if (one.len != 0)
-				memcpy(map->name[slot], text, one.len);
-			found = 1;
-			break;
-		}
-		if (!found)
-			return -1;
-	}
-	return 0;
-}
-
-int belief_cache_image(struct belief_cache *map, const void *payload, uint32_t nbytes)
-{
-	const uint8_t *p;
-	const uint8_t *end;
-	struct proto_view_snapshot snap;
-	struct proto_view6_window win;
-	uint32_t i;
-	int more;
-	int rc = 0;
-
-	if (map == NULL || payload == NULL)
-		return -1;
-	pthread_mutex_lock(&map->mu);
-	if (!map->assembling)
-		begin_image(map);
-	p = payload;
-	end = p + nbytes;
-	if (take_bytes(&p, end, &snap, sizeof snap) != 0 || snap.reserved != 0 ||
-	    snap.ruleset_id != 6u || snap.cell_count == 0 ||
-	    snap.cell_count > PROTO_VIEW_MAX_CELLS ||
-	    snap.object_count > PROTO_MAP6_OBJECT_CAP) {
-		rc = -1;
-		goto out;
-	}
-	if (take_bytes(&p, end, &win, sizeof win) != 0 || win.reserved0 != 0 ||
-	    win.reserved1 != 0) {
-		rc = -1;
-		goto out;
-	}
-	if (!map->known_gen) {
-		map->world_gen = win.world_gen;
-		map->known_gen = 1;
-	} else if (win.world_gen != map->world_gen) {
-		rc = -1;
-		goto out;
-	}
-	for (i = 0; i < snap.cell_count; i++) {
-		struct proto_map6_cell cell;
-
-		if (take_bytes(&p, end, &cell, sizeof cell) != 0 || note_cell(map, &cell) != 0) {
-			rc = -1;
-			goto out;
-		}
-	}
-	for (i = 0; i < snap.object_count; i++) {
+	for (i = 0; i < nobjs; i++) {
 		struct proto_map_object obj;
+		uint16_t name_n = 0;
 
-		if (take_bytes(&p, end, &obj, sizeof obj) != 0) {
-			rc = -1;
-			goto out;
-		}
-		upsert_object(map, &obj, NULL, 0);
+		if (objs == NULL)
+			break;
+		obj = objs[i];
+		obj.x = wrap_axis(obj.x, (int32_t)BELIEF_WORLD_SIDE);
+		obj.y = wrap_axis(obj.y, (int32_t)BELIEF_WORLD_SIDE);
+		if (!in_window(obj.x, obj.y, origin_x, origin_y) || !on_map(map, obj.x, obj.y))
+			continue;
+		if (names != NULL && names[i] != NULL)
+			name_n = (uint16_t)strlen(names[i]);
+		upsert_object(map, &obj, names != NULL ? names[i] : NULL, name_n);
 	}
-	if (read_names(map, &p, end, snap.object_count) != 0 || p != end) {
-		rc = -1;
-		goto out;
-	}
-	map->chunks++;
-	more = (snap.flags & (uint32_t)PROTO_VIEW_MORE) != 0;
-	if (!more) {
-		if (finish_image(map) != 0) {
-			rc = -1;
-			goto out;
-		}
-		rc = 1;
-	}
-out:
-	if (rc < 0)
-		map->assembling = 0;
 	pthread_mutex_unlock(&map->mu);
-	return rc;
+	return 0;
 }
 
-static int drop_unreplaced(struct belief_cache *map, int32_t x, int32_t y,
-			   const uint64_t *kept, uint32_t nkept)
+static int take_bytes(const uint8_t **p, const uint8_t *end, void *dst, size_t n)
+{
+	if ((size_t)(end - *p) < n)
+		return -1;
+	memcpy(dst, *p, n);
+	*p += n;
+	return 0;
+}
+
+/* kept holds object ids this payload has already replaced. */
+static void drop_at(struct belief_cache *map, int32_t x, int32_t y, const uint64_t *kept,
+		    uint32_t nkept)
 {
 	uint32_t i = 0;
 
@@ -404,7 +299,6 @@ static int drop_unreplaced(struct belief_cache *map, int32_t x, int32_t y,
 		map->name_len[i] = map->name_len[map->object_count];
 		memcpy(map->name[i], map->name[map->object_count], sizeof map->name[i]);
 	}
-	return 0;
 }
 
 int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t nbytes)
@@ -428,15 +322,20 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 	p = payload;
 	end = p + nbytes;
 	if (take_bytes(&p, end, &hdr, sizeof hdr) != 0 || hdr.reserved != 0 ||
-	    hdr.ruleset_id != 6u || (hdr.flags & (uint32_t)PROTO_VIEW_MORE) != 0) {
+	    hdr.ruleset_id != 6u || hdr.flags != 0) {
 		rc = -1;
 		goto out;
 	}
 	if (take_bytes(&p, end, &win, sizeof win) != 0 || win.reserved0 != 0 ||
-	    win.reserved1 != 0 || win.world_gen != hdr.world_gen ||
-	    hdr.world_gen != map->world_gen) {
+	    win.reserved1 != 0 || win.world_gen != hdr.world_gen) {
 		rc = -1;
 		goto out;
+	}
+	if (!map->known_gen) {
+		map->world_gen = hdr.world_gen;
+		map->known_gen = 1;
+	} else if (hdr.world_gen != map->world_gen) {
+		clear_cells(map, hdr.world_gen);
 	}
 	for (i = 0; i < hdr.op_count; i++) {
 		struct proto_delta_op op;
@@ -457,6 +356,8 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 				goto out;
 			}
 			memcpy(&cell, body, sizeof cell);
+			cell.x = wrap_axis(cell.x, (int32_t)map->width);
+			cell.y = wrap_axis(cell.y, (int32_t)map->height);
 			if (!on_map(map, cell.x, cell.y)) {
 				rc = -1;
 				goto out;
@@ -464,7 +365,7 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 			*cell_at(map, (uint32_t)cell.x, (uint32_t)cell.y) = cell;
 			if (cell.watermark > map->watermark)
 				map->watermark = cell.watermark;
-			drop_unreplaced(map, cell.x, cell.y, replaced, nreplaced);
+			drop_at(map, cell.x, cell.y, replaced, nreplaced);
 		} else if (op.code == (uint16_t)PROTO_DELTA_OBJECT_REPLACE) {
 			struct proto_map_object obj;
 			uint16_t name_n = 0;
@@ -486,11 +387,17 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 			}
 			pad = (4u - ((uint32_t)name_n % 4u)) % 4u;
 			need = (uint32_t)sizeof obj + 4u + name_n + pad;
-			if (op.nbytes != need || !on_map(map, obj.x, obj.y)) {
+			if (op.nbytes != need) {
 				rc = -1;
 				goto out;
 			}
 			text = body + sizeof obj + 4u;
+			obj.x = wrap_axis(obj.x, (int32_t)map->width);
+			obj.y = wrap_axis(obj.y, (int32_t)map->height);
+			if (!on_map(map, obj.x, obj.y)) {
+				rc = -1;
+				goto out;
+			}
 			upsert_object(map, &obj, (const char *)text, name_n);
 			if (nreplaced < PROTO_MAP6_OBJECT_CAP)
 				replaced[nreplaced++] = obj.object_id;
@@ -506,97 +413,18 @@ out:
 	return rc;
 }
 
-int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origin_y,
-		       uint64_t world_gen, const struct proto_map6_cell *cells, uint32_t ncells,
-		       const struct proto_map_object *objs, uint32_t nobjs,
-		       const char *const *names)
-{
-	uint32_t i;
-	int rc = 0;
-
-	if (map == NULL || (ncells != 0 && cells == NULL))
-		return -1;
-	pthread_mutex_lock(&map->mu);
-	if (!map->ready || world_gen != map->world_gen) {
-		rc = -1;
-		goto out;
-	}
-	for (i = 0; i < ncells; i++) {
-		const struct proto_map6_cell *cell = &cells[i];
-
-		if (!on_map(map, cell->x, cell->y))
-			continue;
-		*cell_at(map, (uint32_t)cell->x, (uint32_t)cell->y) = *cell;
-		if (cell->watermark > map->watermark)
-			map->watermark = cell->watermark;
-	}
-	i = 0;
-	while (i < map->object_count) {
-		uint32_t o;
-		int seen = 0;
-
-		if (!in_window(map->objects[i].x, map->objects[i].y, origin_x, origin_y)) {
-			i++;
-			continue;
-		}
-		for (o = 0; o < nobjs; o++) {
-			if (objs[o].object_id == map->objects[i].object_id) {
-				seen = 1;
-				break;
-			}
-		}
-		if (seen) {
-			i++;
-			continue;
-		}
-		map->object_count--;
-		map->objects[i] = map->objects[map->object_count];
-		map->name_len[i] = map->name_len[map->object_count];
-		memcpy(map->name[i], map->name[map->object_count], sizeof map->name[i]);
-	}
-	for (i = 0; i < nobjs; i++) {
-		uint16_t name_n = 0;
-
-		if (objs == NULL)
-			break;
-		if (!in_window(objs[i].x, objs[i].y, origin_x, origin_y) ||
-		    !on_map(map, objs[i].x, objs[i].y))
-			continue;
-		if (names != NULL && names[i] != NULL)
-			name_n = (uint16_t)strlen(names[i]);
-		upsert_object(map, &objs[i], names != NULL ? names[i] : NULL, name_n);
-	}
-out:
-	pthread_mutex_unlock(&map->mu);
-	return rc;
-}
-
+/* Fold the origin into the square. A window may cross the edge. */
 static void clamp_locked(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,
 			 int32_t *view_x, int32_t *view_y)
 {
-	int32_t x = *view_x;
-	int32_t y = *view_y;
-	int32_t max_x;
-	int32_t max_y;
-
 	if (!map->ready || view_w == 0 || view_h == 0 || view_w > map->width ||
 	    view_h > map->height) {
 		*view_x = 0;
 		*view_y = 0;
 		return;
 	}
-	max_x = (int32_t)(map->width - view_w);
-	max_y = (int32_t)(map->height - view_h);
-	if (x < 0)
-		x = 0;
-	if (y < 0)
-		y = 0;
-	if (x > max_x)
-		x = max_x;
-	if (y > max_y)
-		y = max_y;
-	*view_x = x;
-	*view_y = y;
+	*view_x = wrap_axis(*view_x, (int32_t)map->width);
+	*view_y = wrap_axis(*view_y, (int32_t)map->height);
 }
 
 void belief_cache_span(const struct belief_cache *map, uint32_t term_cols, uint32_t term_rows,
@@ -634,6 +462,76 @@ void belief_cache_clamp(const struct belief_cache *map, uint32_t view_w, uint32_
 	pthread_mutex_unlock((pthread_mutex_t *)&map->mu);
 }
 
+static void include_seen(int *any, int32_t *min_x, int32_t *min_y, int32_t *max_x,
+			 int32_t *max_y, int32_t x, int32_t y)
+{
+	if (!*any) {
+		*min_x = x;
+		*max_x = x;
+		*min_y = y;
+		*max_y = y;
+		*any = 1;
+		return;
+	}
+	if (x < *min_x)
+		*min_x = x;
+	if (y < *min_y)
+		*min_y = y;
+	if (x > *max_x)
+		*max_x = x;
+	if (y > *max_y)
+		*max_y = y;
+}
+
+/* Center the view on terrain and objects. An empty map stays put. */
+static void seen_origin(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,
+			int32_t *view_x, int32_t *view_y)
+{
+	int any = 0;
+	int32_t min_x = 0;
+	int32_t min_y = 0;
+	int32_t max_x = 0;
+	int32_t max_y = 0;
+	int32_t span_x;
+	int32_t span_y;
+	uint32_t y;
+	uint32_t x;
+	uint32_t i;
+
+	if (view_w == 0 || view_h == 0)
+		return;
+	for (y = 0; y < map->height; y++) {
+		for (x = 0; x < map->width; x++) {
+			const struct proto_map6_cell *cell = &map->cells[(size_t)y * map->width + x];
+
+			if (cell->terrain_id == 0)
+				continue;
+			include_seen(&any, &min_x, &min_y, &max_x, &max_y, (int32_t)x,
+				     (int32_t)y);
+		}
+	}
+	for (i = 0; i < map->object_count; i++) {
+		int32_t ox = map->objects[i].x;
+		int32_t oy = map->objects[i].y;
+
+		if (!on_map(map, ox, oy))
+			continue;
+		include_seen(&any, &min_x, &min_y, &max_x, &max_y, ox, oy);
+	}
+	if (!any)
+		return;
+	span_x = max_x - min_x + 1;
+	span_y = max_y - min_y + 1;
+	if (span_x >= (int32_t)view_w)
+		*view_x = min_x + (span_x - (int32_t)view_w) / 2;
+	else
+		*view_x = min_x - ((int32_t)view_w - span_x) / 2;
+	if (span_y >= (int32_t)view_h)
+		*view_y = min_y + (span_y - (int32_t)view_h) / 2;
+	else
+		*view_y = min_y - ((int32_t)view_h - span_y) / 2;
+}
+
 void belief_cache_home(const struct belief_cache *map, uint32_t view_w, uint32_t view_h,
 		       int have_player, int32_t player_x, int32_t player_y, int32_t *view_x,
 		       int32_t *view_y)
@@ -650,10 +548,13 @@ void belief_cache_home(const struct belief_cache *map, uint32_t view_w, uint32_t
 	}
 	pthread_mutex_lock((pthread_mutex_t *)&map->mu);
 	if (have_player && view_w > 0 && view_h > 0) {
-		if (player_x >= (int32_t)view_w)
-			x = player_x - (int32_t)view_w + 1;
-		if (player_y >= (int32_t)view_h)
-			y = player_y - (int32_t)view_h + 1;
+		uint32_t col = view_w / 2u;
+		uint32_t row = view_h / 2u;
+
+		x = player_x - (int32_t)col;
+		y = player_y - (int32_t)((view_h - 1u) - row);
+	} else {
+		seen_origin(map, view_w, view_h, &x, &y);
 	}
 	clamp_locked(map, view_w, view_h, &x, &y);
 	pthread_mutex_unlock((pthread_mutex_t *)&map->mu);
@@ -826,21 +727,27 @@ int belief_cache_paint(const struct belief_cache *map, int32_t view_x, int32_t v
 
 		for (col = 0; col < view_w; col++) {
 			int32_t x = view_x + (int32_t)col;
+			int32_t sx = wrap_axis(x, (int32_t)map->width);
+			int32_t sy = wrap_axis(y, (int32_t)map->height);
 			size_t at = (size_t)row * view_w + col;
 			char glyph = ' ';
 			int live = 0;
 
-			if (on_map(map, x, y)) {
-				char obj = object_glyph(map, x, y);
+			if (on_map(map, sx, sy)) {
+				char obj = object_glyph(map, sx, sy);
 
 				if (obj != 0)
 					glyph = obj;
 				else
 					glyph = terrain_glyph(cell_at((struct belief_cache *)map,
-								      (uint32_t)x, (uint32_t)y)
+								      (uint32_t)sx, (uint32_t)sy)
 								      ->terrain_id);
 			}
-			if (have_player && x == player_x && y == player_y && player_glyph != 0)
+			if (have_player && player_glyph != 0 &&
+			    wrap_axis(x, (int32_t)map->width) ==
+				    wrap_axis(player_x, (int32_t)map->width) &&
+			    wrap_axis(y, (int32_t)map->height) ==
+				    wrap_axis(player_y, (int32_t)map->height))
 				glyph = player_glyph;
 			if (have_live && in_window(x, y, live_x, live_y))
 				live = 1;
@@ -852,6 +759,56 @@ int belief_cache_paint(const struct belief_cache *map, int32_t view_x, int32_t v
 	return 0;
 }
 
+int belief_walkable(uint32_t terrain)
+{
+	return terrain == PROTO_TERRAIN_COAST || terrain == PROTO_TERRAIN_PLAINS ||
+	       terrain == PROTO_TERRAIN_FOREST;
+}
+
+int32_t belief_wrap(int32_t v, uint16_t side, uint16_t wide)
+{
+	int32_t world;
+
+	if (side == 0 || wide == 0)
+		return v;
+	world = (int32_t)side * (int32_t)wide;
+	return wrap_axis(v, world);
+}
+
+int belief_leaf_index(int32_t x, int32_t y, uint16_t side, uint16_t wide, uint32_t *index)
+{
+	int32_t world;
+	int32_t sx;
+	int32_t sy;
+	int32_t gx;
+	int32_t gy;
+
+	if (index == NULL || side == 0 || wide == 0)
+		return -1;
+	world = (int32_t)side * (int32_t)wide;
+	sx = wrap_axis(x, world);
+	sy = wrap_axis(y, world);
+	gx = sx / (int32_t)side;
+	gy = sy / (int32_t)side;
+	*index = (uint32_t)gy * wide + (uint32_t)gx;
+	return 0;
+}
+
+static int32_t axis_gap(int32_t a, int32_t b)
+{
+	int32_t world = (int32_t)BELIEF_WORLD_SIDE;
+	int32_t d;
+
+	a = wrap_axis(a, world);
+	b = wrap_axis(b, world);
+	d = a - b;
+	if (d < 0)
+		d = -d;
+	if (world - d < d)
+		d = world - d;
+	return d;
+}
+
 int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t from_x,
 			 int32_t from_y, uint32_t required, uint64_t *object_id, int32_t *x,
 			 int32_t *y)
@@ -861,7 +818,7 @@ int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t
 	uint64_t best_id = 0;
 	int32_t best_x = 0;
 	int32_t best_y = 0;
-	int64_t best_d = 0;
+	int32_t best_d = 0;
 
 	if (map == NULL || object_id == NULL || x == NULL || y == NULL)
 		return 1;
@@ -872,20 +829,16 @@ int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t
 	}
 	for (i = 0; i < map->object_count; i++) {
 		const struct proto_map_object *obj = &map->objects[i];
-		int64_t dx;
-		int64_t dy;
-		int64_t dist;
+		int32_t dx;
+		int32_t dy;
+		int32_t dist;
 
 		if (designation != 0 && obj->designation_id != designation)
 			continue;
 		if (required != 0 && (obj->flags & required) != required)
 			continue;
-		dx = (int64_t)obj->x - (int64_t)from_x;
-		dy = (int64_t)obj->y - (int64_t)from_y;
-		if (dx < 0)
-			dx = -dx;
-		if (dy < 0)
-			dy = -dy;
+		dx = axis_gap(obj->x, from_x);
+		dy = axis_gap(obj->y, from_y);
 		dist = dx > dy ? dx : dy;
 		if (!have || dist < best_d || (dist == best_d && obj->object_id < best_id)) {
 			have = 1;
@@ -902,6 +855,29 @@ int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t
 	*x = best_x;
 	*y = best_y;
 	return 0;
+}
+
+int belief_cache_locate(struct belief_cache *map, uint64_t object_id, int32_t *x, int32_t *y)
+{
+	uint32_t i;
+
+	if (map == NULL || x == NULL || y == NULL)
+		return 1;
+	pthread_mutex_lock((pthread_mutex_t *)&map->mu);
+	if (!map->ready) {
+		pthread_mutex_unlock((pthread_mutex_t *)&map->mu);
+		return 1;
+	}
+	for (i = 0; i < map->object_count; i++) {
+		if (map->objects[i].object_id != object_id)
+			continue;
+		*x = wrap_axis(map->objects[i].x, (int32_t)map->width);
+		*y = wrap_axis(map->objects[i].y, (int32_t)map->height);
+		pthread_mutex_unlock((pthread_mutex_t *)&map->mu);
+		return 0;
+	}
+	pthread_mutex_unlock((pthread_mutex_t *)&map->mu);
+	return 1;
 }
 
 int belief_cache_forget(struct belief_cache *map, uint64_t object_id)

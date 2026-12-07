@@ -22,7 +22,7 @@ struct belief_slot {
 	int init;
 	struct belief_cache *map;
 	int phase;
-	int refresh;
+	int admitted;
 };
 
 static struct belief_slot slots[AGENT_SLOT_MAX];
@@ -40,6 +40,7 @@ static void init_slots(void)
 		pthread_cond_init(&slots[i].cv, &attr);
 		slots[i].init = 1;
 		slots[i].phase = PHASE_UNKNOWN;
+		slots[i].admitted = 0;
 	}
 	pthread_condattr_destroy(&attr);
 }
@@ -77,7 +78,6 @@ int agent_belief_open(int slot)
 	}
 	s->map = map;
 	s->phase = PHASE_LOADING;
-	s->refresh = 0;
 	pthread_cond_broadcast(&s->cv);
 	pthread_mutex_unlock(&s->mu);
 	return 1;
@@ -94,7 +94,7 @@ void agent_belief_reset(int slot)
 	map = s->map;
 	s->map = NULL;
 	s->phase = PHASE_UNKNOWN;
-	s->refresh = 0;
+	s->admitted = 0;
 	pthread_cond_broadcast(&s->cv);
 	pthread_mutex_unlock(&s->mu);
 	belief_cache_free(map);
@@ -111,7 +111,7 @@ void agent_belief_fail(int slot)
 	map = s->map;
 	s->map = NULL;
 	s->phase = PHASE_FAILED;
-	s->refresh = 0;
+	s->admitted = 0;
 	pthread_cond_broadcast(&s->cv);
 	pthread_mutex_unlock(&s->mu);
 	belief_cache_free(map);
@@ -129,6 +129,26 @@ void agent_belief_saw_other(int slot)
 		pthread_cond_broadcast(&s->cv);
 	}
 	pthread_mutex_unlock(&s->mu);
+}
+
+/* An empty roster has no 9×9. Think may start. The phase stays
+ * loading until a real viewport is stored.
+ */
+int agent_belief_admit(int slot)
+{
+	struct belief_slot *s = slot_of(slot);
+	int rc = 0;
+
+	if (s == NULL)
+		return 0;
+	pthread_mutex_lock(&s->mu);
+	if (s->phase == PHASE_LOADING && !s->admitted) {
+		s->admitted = 1;
+		pthread_cond_broadcast(&s->cv);
+		rc = 2;
+	}
+	pthread_mutex_unlock(&s->mu);
+	return rc;
 }
 
 int agent_belief_active(int slot)
@@ -161,43 +181,6 @@ int agent_belief_take_map(int slot)
 	return -1;
 }
 
-int agent_belief_image(int slot, const void *payload, uint32_t nbytes, int *first_ready)
-{
-	struct belief_slot *s = slot_of(slot);
-	struct belief_cache *map;
-	int rc;
-	int first = 0;
-
-	if (first_ready != NULL)
-		*first_ready = 0;
-	if (s == NULL)
-		return -1;
-	pthread_mutex_lock(&s->mu);
-	map = s->map;
-	if (map == NULL || (s->phase != PHASE_LOADING && s->phase != PHASE_READY)) {
-		pthread_mutex_unlock(&s->mu);
-		return -1;
-	}
-	pthread_mutex_unlock(&s->mu);
-	rc = belief_cache_image(map, payload, nbytes);
-	if (rc < 0) {
-		agent_belief_fail(slot);
-		return -1;
-	}
-	if (rc == 1) {
-		pthread_mutex_lock(&s->mu);
-		if (s->map == map && s->phase == PHASE_LOADING) {
-			s->phase = PHASE_READY;
-			first = 1;
-			pthread_cond_broadcast(&s->cv);
-		}
-		pthread_mutex_unlock(&s->mu);
-		if (first_ready != NULL)
-			*first_ready = first;
-	}
-	return rc;
-}
-
 int agent_belief_delta(int slot, const void *payload, uint32_t nbytes)
 {
 	struct belief_slot *s = slot_of(slot);
@@ -211,23 +194,6 @@ int agent_belief_delta(int slot, const void *payload, uint32_t nbytes)
 	pthread_mutex_unlock(&s->mu);
 	if (map == NULL)
 		return -1;
-	/* A different world_gen is rejected before any op is stored.
-	 * Leave the cache so the caller can ask for a new image.
-	 */
-	if (payload != NULL && belief_cache_ready(map) &&
-	    nbytes >= sizeof(struct proto_view_map_delta) + sizeof(struct proto_view6_window)) {
-		struct proto_view_map_delta hdr;
-		struct proto_view6_window win;
-
-		memcpy(&hdr, payload, sizeof hdr);
-		memcpy(&win, (const uint8_t *)payload + sizeof hdr, sizeof win);
-		if (hdr.reserved == 0 && hdr.ruleset_id == 6u &&
-		    (hdr.flags & (uint32_t)PROTO_VIEW_MORE) == 0 &&
-		    win.reserved0 == 0 && win.reserved1 == 0 &&
-		    win.world_gen == hdr.world_gen &&
-		    hdr.world_gen != belief_cache_world_gen(map))
-			return 2;
-	}
 	rc = belief_cache_delta(map, payload, nbytes);
 	if (rc < 0)
 		agent_belief_fail(slot);
@@ -262,7 +228,10 @@ int agent_belief_merge_observed(int slot, const struct agent_observed *view)
 	    view->cell_count != (uint32_t)PROTO_VIEW6_CELLS)
 		return 1;
 	pthread_mutex_lock(&s->mu);
-	map = s->phase == PHASE_READY ? s->map : NULL;
+	if (s->phase != PHASE_LOADING && s->phase != PHASE_READY)
+		map = NULL;
+	else
+		map = s->map;
 	pthread_mutex_unlock(&s->mu);
 	if (map == NULL || !belief_cache_ready(map))
 		return 1;
@@ -279,51 +248,16 @@ int agent_belief_merge_observed(int slot, const struct agent_observed *view)
 		n = PROTO_VIEW_MAX_OBJECTS;
 	rc = belief_cache_merge(map, view->origin_x, view->origin_y, view->world_gen, cells,
 				(uint32_t)PROTO_VIEW6_CELLS, view->objects, n, NULL);
-	return rc == 0 ? 0 : -1;
-}
-
-int agent_belief_note_refresh(int slot)
-{
-	struct belief_slot *s = slot_of(slot);
-	int armed;
-
-	if (s == NULL)
-		return 1;
-	pthread_mutex_lock(&s->mu);
-	armed = s->refresh == 0;
-	if (armed)
-		s->refresh = 1;
-	pthread_mutex_unlock(&s->mu);
-	return armed ? 0 : 1;
-}
-
-void agent_belief_clear_refresh(int slot)
-{
-	struct belief_slot *s = slot_of(slot);
-
-	if (s == NULL)
-		return;
-	pthread_mutex_lock(&s->mu);
-	s->refresh = 0;
-	pthread_mutex_unlock(&s->mu);
-}
-
-int agent_belief_request(int slot, struct proto_view_map_request *req)
-{
-	struct belief_slot *s = slot_of(slot);
-	struct belief_cache *map;
-
-	if (s == NULL || req == NULL)
+	if (rc != 0)
 		return -1;
 	pthread_mutex_lock(&s->mu);
-	map = s->map;
+	if (s->map == map && s->phase == PHASE_LOADING) {
+		s->phase = PHASE_READY;
+		pthread_cond_broadcast(&s->cv);
+		pthread_mutex_unlock(&s->mu);
+		return 2;
+	}
 	pthread_mutex_unlock(&s->mu);
-	if (map == NULL || !belief_cache_ready(map))
-		return -1;
-	memset(req, 0, sizeof *req);
-	req->world_gen = belief_cache_world_gen(map);
-	req->watermark = belief_cache_watermark(map);
-	req->have_base = 1;
 	return 0;
 }
 
@@ -332,23 +266,44 @@ int agent_belief_wait(int slot)
 	struct belief_slot *s = slot_of(slot);
 	struct timespec ts;
 	int phase;
+	int admitted;
 
 	if (s == NULL)
 		return -1;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	ts.tv_sec += 30;
 	pthread_mutex_lock(&s->mu);
-	while (s->phase == PHASE_UNKNOWN || s->phase == PHASE_LOADING) {
+	while ((s->phase == PHASE_UNKNOWN || s->phase == PHASE_LOADING) && !s->admitted) {
 		int rc = pthread_cond_timedwait(&s->cv, &s->mu, &ts);
 
 		if (rc != 0)
 			break;
 	}
 	phase = s->phase;
+	admitted = s->admitted;
 	pthread_mutex_unlock(&s->mu);
-	if (phase == PHASE_CLEAR || phase == PHASE_READY)
+	if (phase == PHASE_CLEAR || phase == PHASE_READY || admitted)
 		return 0;
 	return -1;
+}
+
+int agent_belief_locate(int slot, uint64_t object_id, int32_t *x, int32_t *y)
+{
+	struct belief_slot *s;
+	struct belief_cache *map;
+	int rc = 1;
+
+	if (x == NULL || y == NULL)
+		return 1;
+	s = slot_of(slot);
+	if (s == NULL)
+		return 1;
+	pthread_mutex_lock(&s->mu);
+	map = s->map;
+	if (map != NULL)
+		rc = belief_cache_locate(map, object_id, x, y);
+	pthread_mutex_unlock(&s->mu);
+	return rc;
 }
 
 static int search_view(uint32_t designation, int32_t from_x, int32_t from_y, uint32_t required,
@@ -455,7 +410,7 @@ int agent_belief_forget_slot(int slot, uint64_t object_id)
 	if (s == NULL)
 		return 0;
 	pthread_mutex_lock(&s->mu);
-	if (s->phase == PHASE_READY && s->map != NULL)
+	if (s->map != NULL)
 		belief_cache_forget(s->map, object_id);
 	pthread_mutex_unlock(&s->mu);
 	return 0;
