@@ -1411,6 +1411,10 @@ static int drive(void) {
                 desire_fill = 0;
                 rx_state = ST_DESIRE;
                 continue;
+            } else if (frame.type == PROTO_VIEW_LEAF_GRID) {
+                skip_left = frame.nbytes;
+                rx_state = ST_SKIP;
+                continue;
             } else if (frame.type == PROTO_VIEW_INSPECT_REQUEST) {
                 if (frame.nbytes > AGENT_ENVELOPE_MAX) {
                     skip_left = frame.nbytes;
