@@ -1,6 +1,7 @@
-/* A sealed 9x9 still queues move-to. The server searches the full map.
+/* A sealed 9x9 still queues move-to. The server searches that leaf.
    Already adjacent returns 1 and sends nothing. A missing actor cell
-   returns 2 and sends nothing. */
+   returns 2 and sends nothing. A goal on another leaf sends one
+   cardinal step from the live window. */
 #include "agent.h"
 #include "layer.h"
 #include "ruleset6.h"
@@ -30,6 +31,7 @@ int agent_layer_connections(void)
 static const uint64_t actor = 9001;
 static const uint64_t unit_object = 10;
 static const uint64_t hall = 40;
+static const uint64_t goal = 77;
 
 static void fill_window(struct agent_observed *view, uint64_t generation)
 {
@@ -55,6 +57,42 @@ static void fill_window(struct agent_observed *view, uint64_t generation)
 		}
 	}
 	view->cell_count = n;
+}
+
+static void fill_origin(struct agent_observed *view, int ox, int oy, uint64_t generation)
+{
+	int y;
+	int x;
+	uint32_t n = 0;
+
+	memset(view, 0, sizeof *view);
+	view->have_window = 1;
+	view->origin_x = ox;
+	view->origin_y = oy;
+	view->ruleset_id = 6;
+	view->generation = generation;
+	view->sim_tick = generation;
+	view->world_version = 1;
+	view->agent_version = 1;
+	for (y = 0; y < 9; y++) {
+		for (x = 0; x < 9; x++) {
+			view->cells[n].x = ox + x;
+			view->cells[n].y = oy + y;
+			view->cells[n].material_id = PROTO_TERRAIN_PLAINS;
+			n++;
+		}
+	}
+	view->cell_count = n;
+}
+
+static void set_terrain(struct agent_observed *view, int x, int y, uint32_t terrain)
+{
+	uint32_t i;
+
+	for (i = 0; i < view->cell_count; i++) {
+		if (view->cells[i].x == x && view->cells[i].y == y)
+			view->cells[i].material_id = terrain;
+	}
 }
 
 static void put_object(struct agent_observed *view, uint64_t id, int x, int y, uint64_t who)
@@ -153,6 +191,69 @@ int main(void)
 	expect(publish(&view, 3) == 0, "publish no cell");
 	expect(ask(hall) == 2, "missing actor cell");
 	expect_idle("missing cell bundle empty");
+
+	agent_command_reset_slot(0);
+	fill_origin(&view, -4, 0, 4);
+	put_object(&view, unit_object, 0, 4, actor);
+	put_object(&view, goal, 796, 4, 0);
+	expect(publish(&view, 4) == 0, "publish other leaf");
+	rc = agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok");
+	expect(rc == 0, "other leaf queues a step");
+	expect(agent_command_pop(&item) == 1, "pop other leaf");
+	expect(item.commands == 0, "cardinal is not a bundle");
+	expect(item.action.action_id == (uint16_t)PROTO_ACTION_A, "west across the seam");
+	expect(item.action.actor_id == actor, "cardinal keeps the actor");
+	expect(item.action.token_len == 3, "cardinal token");
+
+	agent_command_reset_slot(0);
+	fill_origin(&view, -4, 0, 5);
+	put_object(&view, unit_object, 0, 4, actor);
+	put_object(&view, goal, 796, 4, 0);
+	set_terrain(&view, -1, 4, PROTO_TERRAIN_WATER);
+	expect(publish(&view, 5) == 0, "publish blocked west");
+	rc = agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok");
+	expect(rc == 0, "blocked west still steps");
+	expect(agent_command_pop(&item) == 1, "pop blocked west");
+	expect(item.commands == 0 && item.action.action_id == (uint16_t)PROTO_ACTION_W,
+	       "north wins the tie");
+
+	agent_command_reset_slot(0);
+	fill_origin(&view, -4, 0, 6);
+	put_object(&view, unit_object, 0, 4, actor);
+	put_object(&view, goal, 796, 4, 0);
+	set_terrain(&view, 0, 5, PROTO_TERRAIN_WATER);
+	set_terrain(&view, -1, 4, PROTO_TERRAIN_WATER);
+	set_terrain(&view, 0, 3, PROTO_TERRAIN_WATER);
+	set_terrain(&view, 1, 4, PROTO_TERRAIN_WATER);
+	expect(publish(&view, 6) == 0, "publish no step");
+	expect(agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok") == 2,
+	       "no live step");
+	expect_idle("no step bundle empty");
+
+	agent_command_reset_slot(0);
+	fill_origin(&view, -4, 0, 7);
+	put_object(&view, unit_object, 0, 4, actor);
+	put_object(&view, goal, 796, 4, 0);
+	put_object(&view, 88, -1, 4, 50);
+	expect(publish(&view, 7) == 0, "publish occupied west");
+	rc = agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok");
+	expect(rc == 0, "occupied west sidesteps");
+	expect(agent_command_pop(&item) == 1, "pop sidestep");
+	expect(item.commands == 0 && item.action.action_id == (uint16_t)PROTO_ACTION_W,
+	       "north sidestep");
+	expect(item.action.actor_id == actor, "sidestep keeps the actor");
+
+	agent_command_reset_slot(0);
+	fill_origin(&view, -4, 0, 8);
+	put_object(&view, unit_object, 0, 4, actor);
+	put_object(&view, goal, 796, 4, 0);
+	put_object(&view, 88, -1, 4, 50);
+	put_object(&view, 89, 0, 5, 51);
+	put_object(&view, 90, 0, 3, 52);
+	expect(publish(&view, 8) == 0, "publish packed edge");
+	expect(agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok") == 2,
+	       "packed edge sends nothing");
+	expect_idle("packed edge bundle empty");
 
 	if (fails != 0) {
 		fprintf(stderr, "%d failed\n", fails);

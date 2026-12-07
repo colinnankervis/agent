@@ -1,6 +1,7 @@
 /* Pool thread copies the published view, drops map_mu, asks the
    ruleset for one action, then enqueues that POD. The socket thread
    owns the fd and is the only sender. */
+#include "belief.h"
 #include "layer.h"
 
 #include "view/view.h"
@@ -335,6 +336,146 @@ static int self_actor(uint64_t *actor) {
     return agent_roster_self(&view, NULL, NULL, actor);
 }
 
+static int fill_token(struct proto_action *action, const char *token);
+
+static int32_t torus_gap(int32_t a, int32_t b) {
+    int32_t world = (int32_t)BELIEF_WORLD_SIDE;
+    int32_t d;
+
+    a = belief_wrap(a, (uint16_t)BELIEF_LEAF_SIDE, (uint16_t)BELIEF_LEAVES_WIDE);
+    b = belief_wrap(b, (uint16_t)BELIEF_LEAF_SIDE, (uint16_t)BELIEF_LEAVES_WIDE);
+    d = a - b;
+    if (d < 0) {
+        d = -d;
+    }
+    if (world - d < d) {
+        d = world - d;
+    }
+    return d;
+}
+
+static int32_t torus_chebyshev(int32_t ax, int32_t ay, int32_t bx, int32_t by) {
+    int32_t dx = torus_gap(ax, bx);
+    int32_t dy = torus_gap(ay, by);
+    return dx > dy ? dx : dy;
+}
+
+/* 0 when the leaf cannot be named. Those goals stay on the
+ * capability path.
+ */
+static int leaves_differ(int32_t sx, int32_t sy, int32_t tx, int32_t ty) {
+    uint32_t a = 0;
+    uint32_t b = 0;
+
+    if (belief_leaf_index(sx, sy, (uint16_t)BELIEF_LEAF_SIDE, (uint16_t)BELIEF_LEAVES_WIDE, &a) !=
+        0) {
+        return 0;
+    }
+    if (belief_leaf_index(tx, ty, (uint16_t)BELIEF_LEAF_SIDE, (uint16_t)BELIEF_LEAVES_WIDE, &b) !=
+        0) {
+        return 0;
+    }
+    return a != b;
+}
+
+/* 1 when some object other than the mover stands on this world cell.
+ * Cargo is already absent from the window. The goal is not exempt.
+ */
+static int cell_holds_other(const struct agent_observed *view, int32_t x, int32_t y,
+                            uint64_t actor_id) {
+    uint32_t i;
+
+    for (i = 0; i < view->object_count && i < PROTO_VIEW_MAX_OBJECTS; i++) {
+        if (view->objects[i].x != x || view->objects[i].y != y) {
+            continue;
+        }
+        if (actor_id != 0 && view->objects[i].actor_id == actor_id) {
+            continue;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int cell_terrain(const struct agent_observed *view, int32_t x, int32_t y,
+                        uint32_t *terrain) {
+    uint32_t i;
+
+    for (i = 0; i < view->cell_count && i < PROTO_VIEW_MAX_CELLS; i++) {
+        if (view->cells[i].x != x || view->cells[i].y != y) {
+            continue;
+        }
+        *terrain = view->cells[i].material_id;
+        return 1;
+    }
+    return 0;
+}
+
+static int send_cardinal(uint64_t actor_id, uint16_t action_id, const char *token) {
+    struct proto_action action;
+    int rc;
+
+    memset(&action, 0, sizeof action);
+    action.actor_id = actor_id;
+    action.action_id = action_id;
+    if (!fill_token(&action, token)) {
+        return 2;
+    }
+    rc = agent_command_enqueue(&action);
+    if (rc == 0 || rc == 3) {
+        return rc;
+    }
+    return 2;
+}
+
+/* One step that stays inside the published window. North, west,
+ * south, then east. Skip a cell that holds another object, and
+ * skip a cell farther from the goal on the torus. An equal
+ * distance may replace a blocked closer cell. Already adjacent
+ * sends nothing.
+ */
+static int other_leaf_step(const struct agent_observed *view, uint64_t actor_id, int32_t sx,
+                           int32_t sy, int32_t tx, int32_t ty, const char *token) {
+    static const int dxs[4] = {0, -1, 0, 1};
+    static const int dys[4] = {1, 0, -1, 0};
+    static const uint16_t ids[4] = {PROTO_ACTION_W, PROTO_ACTION_A, PROTO_ACTION_S,
+                                    PROTO_ACTION_D};
+    int best = -1;
+    int32_t best_d = 0;
+    int32_t current;
+    int i;
+
+    current = torus_chebyshev(sx, sy, tx, ty);
+    if (current <= 1) {
+        return 1;
+    }
+    for (i = 0; i < 4; i++) {
+        int32_t dx = sx + dxs[i];
+        int32_t dy = sy + dys[i];
+        uint32_t terrain = 0;
+        int32_t dist;
+
+        if (!cell_terrain(view, dx, dy, &terrain) || !belief_walkable(terrain)) {
+            continue;
+        }
+        if (cell_holds_other(view, dx, dy, actor_id)) {
+            continue;
+        }
+        dist = torus_chebyshev(dx, dy, tx, ty);
+        if (dist > current) {
+            continue;
+        }
+        if (best < 0 || dist < best_d) {
+            best = i;
+            best_d = dist;
+        }
+    }
+    if (best < 0) {
+        return 2;
+    }
+    return send_cardinal(actor_id, ids[best], token);
+}
+
 static int fill_token(struct proto_action *action, const char *token) {
     size_t n;
     if (token == NULL) {
@@ -503,11 +644,21 @@ int agent_command_capability_actor(uint64_t actor_id, const char *text, const ch
     if (move) {
         int32_t tx = 0;
         int32_t ty = 0;
+        int have = 0;
         struct proto_action probed;
+
+        if (find_object(&view, target, &tx, &ty)) {
+            have = 1;
+        } else if (agent_belief_locate(agent_current_slot(), target, &tx, &ty) == 0) {
+            have = 1;
+        }
+        if (have && leaves_differ(sx, sy, tx, ty)) {
+            return other_leaf_step(&view, actor_id, sx, sy, tx, ty, token);
+        }
         /* Already adjacent returns 1 and sends nothing. Any other
          * local result, including a window with no step, is sent.
-         * The server searches the full map. An id outside this
-         * window skips the local search and is sent the same way.
+         * The server searches the body's leaf. An id that cannot
+         * be located is sent the same way.
          */
         if (find_object(&view, target, &tx, &ty)) {
             memset(&probed, 0, sizeof probed);

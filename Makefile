@@ -117,13 +117,13 @@ build/lisp_worker.o: agentworker/lisp_worker.c | build
 build/lisp_runtime.o: agentworker/lisp_runtime.c | build
 	$(CC) $(CFLAGS) $(INCLUDES) $(DEFS) -c -o $@ agentworker/lisp_runtime.c
 
-build/login.o: agentworker/login.c agentworker/layer.h | build
+build/login.o: agentworker/login.c agentworker/layer.h agentworker/belief.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/login.c
 
 build/map.o: agentworker/map.c agentworker/layer.h rulesets/ruleset6/ruleset6.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/map.c
 
-build/command.o: agentworker/command.c agentworker/layer.h rulesets/ruleset6/ruleset_contract.h | build
+build/command.o: agentworker/command.c agentworker/layer.h agentworker/belief.h rulesets/ruleset6/ruleset_contract.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ agentworker/command.c
 
 build/log.o: agentworker/log.c agentworker/layer.h | build
@@ -240,8 +240,8 @@ belief-test: build/belief_test
 build/route_test.o: fixture/route_test.c agentworker/layer.h include/agent.h | build
 	$(CC) $(CFLAGS) $(INCLUDES) -c -o $@ fixture/route_test.c
 
-build/route_test: build/route_test.o build/command.o build/map.o build/slot.o build/log_line.o build/libruleset6.a
-	$(CC) $(CFLAGS) -o $@ build/route_test.o build/command.o build/map.o build/slot.o build/log_line.o build/libruleset6.a
+build/route_test: build/route_test.o build/command.o build/map.o build/slot.o build/log_line.o build/belief.o build/belief_use.o build/libruleset6.a
+	$(CC) $(CFLAGS) -o $@ build/route_test.o build/command.o build/map.o build/slot.o build/log_line.o build/belief.o build/belief_use.o build/libruleset6.a
 
 route-test: build/route_test
 	./build/route_test
