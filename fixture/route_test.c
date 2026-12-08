@@ -1,7 +1,7 @@
-/* A sealed 9x9 still queues move-to. The server searches that leaf.
-   Already adjacent returns 1 and sends nothing. A missing actor cell
-   returns 2 and sends nothing. A goal on another leaf sends one
-   cardinal step from the live window. */
+/* A sealed 9x9 still queues move-to. The server searches the world.
+   Already adjacent on the torus returns 1 and sends nothing. A missing
+   actor cell returns 2 and sends nothing. A farther goal queues the
+   capability. The worker does not pick the cardinal. */
 #include "agent.h"
 #include "layer.h"
 #include "ruleset6.h"
@@ -192,31 +192,31 @@ int main(void)
 	expect(ask(hall) == 2, "missing actor cell");
 	expect_idle("missing cell bundle empty");
 
+	/* Torus chebyshev is 4. Plain distance is not what the worker uses. */
 	agent_command_reset_slot(0);
 	fill_origin(&view, -4, 0, 4);
 	put_object(&view, unit_object, 0, 4, actor);
 	put_object(&view, goal, 796, 4, 0);
-	expect(publish(&view, 4) == 0, "publish other leaf");
+	expect(publish(&view, 4) == 0, "publish far goal");
 	rc = agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok");
-	expect(rc == 0, "other leaf queues a step");
-	expect(agent_command_pop(&item) == 1, "pop other leaf");
-	expect(item.commands == 0, "cardinal is not a bundle");
-	expect(item.action.action_id == (uint16_t)PROTO_ACTION_A, "west across the seam");
-	expect(item.action.actor_id == actor, "cardinal keeps the actor");
-	expect(item.action.token_len == 3, "cardinal token");
+	expect(rc == 0, "far goal queues");
+	expect(agent_command_flush() == 0, "flush far");
+	expect(agent_command_pop(&item) == 1 && item.commands == 1, "pop far");
+	expect(agent_command_bundle(&bytes, &nbytes, &acts, &nact) == 1, "bundle far");
+	expect(nact == 1 && acts != NULL && acts[0].action_id == (uint16_t)PROTO_ACTION_CAPABILITY,
+	       "far goal is a capability");
 
+	/* Plain Chebyshev of these cells is 795. Torus dx is 1. */
 	agent_command_reset_slot(0);
 	fill_origin(&view, -4, 0, 5);
 	put_object(&view, unit_object, 0, 4, actor);
-	put_object(&view, goal, 796, 4, 0);
-	set_terrain(&view, -1, 4, PROTO_TERRAIN_WATER);
-	expect(publish(&view, 5) == 0, "publish blocked west");
-	rc = agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok");
-	expect(rc == 0, "blocked west still steps");
-	expect(agent_command_pop(&item) == 1, "pop blocked west");
-	expect(item.commands == 0 && item.action.action_id == (uint16_t)PROTO_ACTION_W,
-	       "north wins the tie");
+	put_object(&view, goal, 799, 4, 0);
+	expect(publish(&view, 5) == 0, "publish torus neighbor");
+	expect(agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok") == 1,
+	       "torus neighbor sends nothing");
+	expect_idle("torus neighbor bundle empty");
 
+	/* A blocked window is not "no route". The server still searches. */
 	agent_command_reset_slot(0);
 	fill_origin(&view, -4, 0, 6);
 	put_object(&view, unit_object, 0, 4, actor);
@@ -225,35 +225,14 @@ int main(void)
 	set_terrain(&view, -1, 4, PROTO_TERRAIN_WATER);
 	set_terrain(&view, 0, 3, PROTO_TERRAIN_WATER);
 	set_terrain(&view, 1, 4, PROTO_TERRAIN_WATER);
-	expect(publish(&view, 6) == 0, "publish no step");
-	expect(agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok") == 2,
-	       "no live step");
-	expect_idle("no step bundle empty");
-
-	agent_command_reset_slot(0);
-	fill_origin(&view, -4, 0, 7);
-	put_object(&view, unit_object, 0, 4, actor);
-	put_object(&view, goal, 796, 4, 0);
-	put_object(&view, 88, -1, 4, 50);
-	expect(publish(&view, 7) == 0, "publish occupied west");
+	expect(publish(&view, 6) == 0, "publish blocked window");
 	rc = agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok");
-	expect(rc == 0, "occupied west sidesteps");
-	expect(agent_command_pop(&item) == 1, "pop sidestep");
-	expect(item.commands == 0 && item.action.action_id == (uint16_t)PROTO_ACTION_W,
-	       "north sidestep");
-	expect(item.action.actor_id == actor, "sidestep keeps the actor");
-
-	agent_command_reset_slot(0);
-	fill_origin(&view, -4, 0, 8);
-	put_object(&view, unit_object, 0, 4, actor);
-	put_object(&view, goal, 796, 4, 0);
-	put_object(&view, 88, -1, 4, 50);
-	put_object(&view, 89, 0, 5, 51);
-	put_object(&view, 90, 0, 3, 52);
-	expect(publish(&view, 8) == 0, "publish packed edge");
-	expect(agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok") == 2,
-	       "packed edge sends nothing");
-	expect_idle("packed edge bundle empty");
+	expect(rc == 0, "blocked window still queues");
+	expect(agent_command_flush() == 0, "flush blocked");
+	expect(agent_command_pop(&item) == 1 && item.commands == 1, "pop blocked");
+	expect(agent_command_bundle(&bytes, &nbytes, &acts, &nact) == 1, "bundle blocked");
+	expect(nact == 1 && acts != NULL && acts[0].action_id == (uint16_t)PROTO_ACTION_CAPABILITY,
+	       "blocked window is a capability");
 
 	if (fails != 0) {
 		fprintf(stderr, "%d failed\n", fails);
