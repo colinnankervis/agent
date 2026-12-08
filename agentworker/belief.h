@@ -26,24 +26,34 @@ uint64_t belief_cache_world_gen(const struct belief_cache *map);
 uint64_t belief_cache_watermark(const struct belief_cache *map);
 
 /* Copy one ruleset-6 viewport by world coordinate. Coordinates wrap
- * into 0..799. The first stamp records world_gen, and 0 is a valid
- * generation. A later mismatch clears the cache and stamps this
- * window. Cells outside the window stay. Names may be NULL.
- * 0 the window was stored. -1 map is NULL, or cells are missing.
+ * into 0..799. A first stamp may record world_gen 0. Once a
+ * non-zero generation is known, a later 0 does not clear the square
+ * and does not write cells or objects. A different non-zero
+ * world_gen clears the cache and stamps this window. A cell whose
+ * terrain_id is 0 does not overwrite a stored non-zero terrain_id
+ * and does not drop objects on that cell. Cells outside the window
+ * stay. Names may be NULL.
+ * 0 the window was stored, or a later generation 0 was ignored.
+ * -1 map is NULL, or cells are missing.
  */
 int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origin_y,
 		       uint64_t world_gen, const struct proto_map6_cell *cells,
 		       uint32_t ncells, const struct proto_map_object *objs, uint32_t nobjs,
 		       const char *const *names);
 
-/* Apply one MAP_DELTA. Coordinates wrap into 0..799. The first
- * stamp records world_gen, and 0 is a valid generation. A later
- * mismatch clears the cache and applies these ops. A cell replace
- * drops objects on that cell that this payload has not replaced.
- * CARGO_REPLACE replaces that container's pack with the items in
- * this payload. object_id 0 marks an empty pack. CARGO_ADD and
+/* Apply one MAP_DELTA. Coordinates wrap into 0..799. A first stamp
+ * may record world_gen 0. Once a non-zero generation is known, a
+ * later 0 does not clear the square and does not write cells or
+ * objects. A different non-zero world_gen clears the cache and
+ * applies these ops. A cell whose terrain_id is 0 does not overwrite
+ * a stored non-zero terrain_id and does not drop objects on that
+ * cell. A real terrain replace drops objects on that cell that this
+ * payload has not replaced. Object ops in a real generation still
+ * apply. CARGO_REPLACE replaces that container's pack with the items
+ * in this payload. object_id 0 marks an empty pack. CARGO_ADD and
  * CARGO_REMOVE are accepted and leave packs unchanged.
- * 0 applied. -1 the payload is unusable.
+ * 0 applied, or a later generation 0 was ignored. -1 the payload
+ * is unusable.
  */
 int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t nbytes);
 

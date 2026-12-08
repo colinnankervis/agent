@@ -91,6 +91,60 @@ static void clear_cells(struct belief_cache *map, uint64_t world_gen)
 	map->known_gen = 1;
 }
 
+/* Caller holds map->mu. 1 means write nothing. A first stamp may
+ * record world_gen 0. A later 0 does not clear a known non-zero
+ * generation. A different non-zero generation clears first.
+ */
+static int skip_gen(struct belief_cache *map, uint64_t world_gen)
+{
+	if (!map->known_gen) {
+		map->world_gen = world_gen;
+		map->known_gen = 1;
+		return 0;
+	}
+	if (world_gen == 0 && map->world_gen != 0)
+		return 1;
+	if (world_gen != map->world_gen)
+		clear_cells(map, world_gen);
+	return 0;
+}
+
+/* 1 when terrain 0 must not replace a stored non-zero terrain. */
+static int skip_terrain(const struct belief_cache *map, int32_t x, int32_t y,
+			uint32_t terrain_id)
+{
+	if (terrain_id != 0 || !on_map(map, x, y))
+		return 0;
+	return map->cells[(size_t)y * map->width + (size_t)x].terrain_id != 0;
+}
+
+/* The incoming cell was terrain 0 and the stored terrain was kept.
+ * Call after the cell writes. A real terrain in the same window
+ * is not kept.
+ */
+static int terrain_kept(const struct belief_cache *map, const struct proto_map6_cell *cells,
+			uint32_t ncells, int32_t x, int32_t y)
+{
+	uint32_t i;
+	int empty = 0;
+
+	if (cells == NULL || !on_map(map, x, y))
+		return 0;
+	if (map->cells[(size_t)y * map->width + (size_t)x].terrain_id == 0)
+		return 0;
+	for (i = 0; i < ncells; i++) {
+		int32_t cx = wrap_axis(cells[i].x, (int32_t)BELIEF_WORLD_SIDE);
+		int32_t cy = wrap_axis(cells[i].y, (int32_t)BELIEF_WORLD_SIDE);
+
+		if (cx != x || cy != y)
+			continue;
+		if (cells[i].terrain_id != 0)
+			return 0;
+		empty = 1;
+	}
+	return empty;
+}
+
 struct belief_cache *belief_cache_new(void)
 {
 	struct belief_cache *map;
@@ -222,11 +276,9 @@ int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origi
 	if (map == NULL || (ncells != 0 && cells == NULL))
 		return -1;
 	pthread_mutex_lock(&map->mu);
-	if (!map->known_gen) {
-		map->world_gen = world_gen;
-		map->known_gen = 1;
-	} else if (world_gen != map->world_gen) {
-		clear_cells(map, world_gen);
+	if (skip_gen(map, world_gen)) {
+		pthread_mutex_unlock(&map->mu);
+		return 0;
 	}
 	for (i = 0; i < ncells; i++) {
 		struct proto_map6_cell cell = cells[i];
@@ -234,6 +286,8 @@ int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origi
 		cell.x = wrap_axis(cell.x, (int32_t)BELIEF_WORLD_SIDE);
 		cell.y = wrap_axis(cell.y, (int32_t)BELIEF_WORLD_SIDE);
 		if (!on_map(map, cell.x, cell.y))
+			continue;
+		if (skip_terrain(map, cell.x, cell.y, cell.terrain_id))
 			continue;
 		*cell_at(map, (uint32_t)cell.x, (uint32_t)cell.y) = cell;
 		if (cell.watermark > map->watermark)
@@ -245,6 +299,10 @@ int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origi
 		int seen = 0;
 
 		if (!in_window(map->objects[i].x, map->objects[i].y, origin_x, origin_y)) {
+			i++;
+			continue;
+		}
+		if (terrain_kept(map, cells, ncells, map->objects[i].x, map->objects[i].y)) {
 			i++;
 			continue;
 		}
@@ -464,12 +522,8 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 		rc = -1;
 		goto out;
 	}
-	if (!map->known_gen) {
-		map->world_gen = hdr.world_gen;
-		map->known_gen = 1;
-	} else if (hdr.world_gen != map->world_gen) {
-		clear_cells(map, hdr.world_gen);
-	}
+	if (skip_gen(map, hdr.world_gen))
+		goto out;
 	for (i = 0; i < hdr.op_count; i++) {
 		struct proto_delta_op op;
 		const uint8_t *body;
@@ -495,6 +549,8 @@ int belief_cache_delta(struct belief_cache *map, const void *payload, uint32_t n
 				rc = -1;
 				goto out;
 			}
+			if (skip_terrain(map, cell.x, cell.y, cell.terrain_id))
+				continue;
 			*cell_at(map, (uint32_t)cell.x, (uint32_t)cell.y) = cell;
 			if (cell.watermark > map->watermark)
 				map->watermark = cell.watermark;

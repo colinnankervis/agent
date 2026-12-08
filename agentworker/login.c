@@ -1271,7 +1271,6 @@ static int drive(void) {
                 return -1;
             }
             if (frame.type != (uint16_t)PROTO_VIEW_ACCOUNT &&
-                frame.type != (uint16_t)PROTO_VIEW_MAP_IMAGE &&
                 frame.type != (uint16_t)PROTO_VIEW_MAP_DELTA) {
                 agent_belief_saw_other(agent_current_slot());
             }
@@ -1281,11 +1280,6 @@ static int drive(void) {
                     return -1;
                 }
                 rx_state = ST_ACCOUNT;
-                continue;
-            }
-            if (frame.type == (uint16_t)PROTO_VIEW_MAP_IMAGE) {
-                skip_left = frame.nbytes;
-                rx_state = ST_SKIP;
                 continue;
             }
             if (frame.type == (uint16_t)PROTO_VIEW_MAP_DELTA) {
@@ -1519,13 +1513,13 @@ static int drive(void) {
             memcpy(&body, raw, sizeof body);
             extra = rx_frame.nbytes - (uint32_t)sizeof body;
             if (body.reserved1 != 0 || body.reserved2 != 0 || body.team_len != extra ||
-                (body.belief_map != 0 && body.belief_map != 1) ||
-                (body.belief_map == 0 && body.team_len == 0) ||
+                (body.team_map != 0 && body.team_map != 1) ||
+                (body.team_map == 0 && body.team_len == 0) ||
                 (body.team_len != 0 &&
                  !proto_team_name_ok(raw + sizeof body, body.team_len))) {
                 return belief_failed();
             }
-            if (body.belief_map == 0) {
+            if (body.team_map == 0) {
                 agent_belief_saw_other(agent_current_slot());
                 rx_state = ST_FRAME;
                 continue;

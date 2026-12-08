@@ -123,6 +123,192 @@ static void expect_at(uint64_t id, int32_t want_x, int32_t want_y, const char *m
 	expect(x == want_x && y == want_y, msg);
 }
 
+static char glyph_at(struct belief_cache *map, int32_t x, int32_t y)
+{
+	char ch = '?';
+	uint8_t dim = 0;
+
+	if (belief_cache_paint(map, x, y, 1, 1, 0, 0, 0, 0, 0, 0, 0, &ch, &dim) != 0)
+		return '?';
+	return ch;
+}
+
+/* A first stamp may record generation 0 and terrain 0. A later
+ * generation 0 does not clear a known generation. Terrain 0 does
+ * not wipe stored terrain or the objects on that cell.
+ */
+static void stamp_rules(void)
+{
+	struct belief_cache *map;
+	struct proto_map6_cell cell;
+	struct proto_map_object obj;
+	uint8_t buf[512];
+	uint32_t n;
+	int32_t x = 0;
+	int32_t y = 0;
+	uint64_t mark;
+
+	map = belief_cache_new();
+	expect(map != NULL, "cache allocates");
+	if (map == NULL)
+		return;
+
+	memset(&cell, 0, sizeof cell);
+	cell.x = 0;
+	cell.y = 0;
+	cell.terrain_id = 0;
+	cell.watermark = 2;
+	expect(belief_cache_merge(map, 0, 0, 0, &cell, 1, NULL, 0, NULL) == 0,
+	       "first stamp accepts generation 0");
+	expect(belief_cache_world_gen(map) == 0, "first stamp records generation 0");
+	expect(belief_cache_watermark(map) == 2, "first stamp records terrain 0");
+	expect(glyph_at(map, 0, 0) == ' ', "terrain 0 paints as empty");
+
+	memset(&cell, 0, sizeof cell);
+	memset(&obj, 0, sizeof obj);
+	cell.x = 1;
+	cell.y = 0;
+	cell.terrain_id = PROTO_TERRAIN_PLAINS;
+	cell.watermark = 3;
+	obj.object_id = 7;
+	obj.x = 1;
+	obj.y = 0;
+	obj.designation_id = 51;
+	expect(belief_cache_merge(map, 0, 0, 0, &cell, 1, &obj, 1, NULL) == 0,
+	       "same generation 0 keeps the square");
+	expect(glyph_at(map, 0, 0) == ' ', "earlier terrain 0 stays");
+	expect(belief_cache_locate(map, 7, &x, &y) == 0 && x == 1 && y == 0,
+	       "generation 0 object is stored");
+
+	memset(&cell, 0, sizeof cell);
+	cell.x = 2;
+	cell.y = 0;
+	cell.terrain_id = PROTO_TERRAIN_FOREST;
+	cell.watermark = 4;
+	expect(belief_cache_merge(map, 0, 0, 4, &cell, 1, NULL, 0, NULL) == 0,
+	       "non-zero generation clears");
+	expect(belief_cache_world_gen(map) == 4, "generation is 4");
+	expect(belief_cache_locate(map, 7, &x, &y) == 1, "clear drops the generation 0 object");
+	expect(glyph_at(map, 2, 0) == ';', "new window stores forest");
+	expect(glyph_at(map, 0, 0) == ' ', "cleared cell is empty");
+	mark = belief_cache_watermark(map);
+	expect(mark == 4, "clear then stamp watermark");
+
+	memset(&cell, 0, sizeof cell);
+	memset(&obj, 0, sizeof obj);
+	cell.x = 2;
+	cell.y = 0;
+	cell.terrain_id = PROTO_TERRAIN_WATER;
+	cell.watermark = 40;
+	obj.object_id = 8;
+	obj.x = 3;
+	obj.y = 0;
+	obj.designation_id = 51;
+	expect(belief_cache_merge(map, 0, 0, 0, &cell, 1, &obj, 1, NULL) == 0,
+	       "later generation 0 merge is ignored");
+	expect(belief_cache_world_gen(map) == 4, "generation 0 merge does not clear");
+	expect(belief_cache_watermark(map) == mark, "generation 0 merge writes no watermark");
+	expect(belief_cache_locate(map, 8, &x, &y) == 1, "generation 0 merge writes no object");
+	expect(glyph_at(map, 2, 0) == ';', "generation 0 merge leaves forest");
+
+	n = pack_delta(buf, (uint32_t)sizeof buf, 0, &cell, 1, &obj, 1);
+	expect(n != 0 && belief_cache_delta(map, buf, n) == 0, "later generation 0 delta is ignored");
+	expect(belief_cache_locate(map, 8, &x, &y) == 1, "generation 0 delta writes no object");
+	expect(glyph_at(map, 2, 0) == ';', "generation 0 delta leaves forest");
+	expect(belief_cache_world_gen(map) == 4, "generation 0 delta does not clear");
+
+	memset(&obj, 0, sizeof obj);
+	obj.object_id = 11;
+	obj.x = 2;
+	obj.y = 0;
+	obj.designation_id = 51;
+	n = pack_delta(buf, (uint32_t)sizeof buf, 4, NULL, 0, &obj, 1);
+	expect(n != 0 && belief_cache_delta(map, buf, n) == 0, "object op in the real generation");
+	expect(belief_cache_locate(map, 11, &x, &y) == 0 && x == 2 && y == 0, "deer sits on forest");
+
+	memset(&cell, 0, sizeof cell);
+	memset(&obj, 0, sizeof obj);
+	cell.x = 2;
+	cell.y = 0;
+	cell.terrain_id = 0;
+	cell.watermark = 99;
+	obj.object_id = 12;
+	obj.x = 4;
+	obj.y = 0;
+	obj.designation_id = 51;
+	n = pack_delta(buf, (uint32_t)sizeof buf, 4, &cell, 1, &obj, 1);
+	expect(n != 0 && belief_cache_delta(map, buf, n) == 0, "terrain 0 cell with an object op");
+	expect(belief_cache_locate(map, 11, &x, &y) == 0, "terrain 0 does not drop the deer");
+	expect(belief_cache_locate(map, 12, &x, &y) == 0 && x == 4 && y == 0,
+	       "object op still applies beside the skipped cell");
+	expect(belief_cache_watermark(map) == mark, "skipped terrain 0 does not move the watermark");
+	expect(belief_cache_forget(map, 11) == 0, "forget the deer to see terrain");
+	expect(glyph_at(map, 2, 0) == ';', "terrain 0 does not wipe forest");
+
+	memset(&cell, 0, sizeof cell);
+	memset(&obj, 0, sizeof obj);
+	cell.x = 4;
+	cell.y = 0;
+	cell.terrain_id = PROTO_TERRAIN_PLAINS;
+	cell.watermark = 5;
+	obj.object_id = 12;
+	obj.x = 4;
+	obj.y = 0;
+	obj.designation_id = 51;
+	expect(belief_cache_merge(map, 0, 0, 4, &cell, 1, &obj, 1, NULL) == 0,
+	       "plains under the deer");
+	expect(glyph_at(map, 4, 0) == 'd', "the deer covers plains");
+	memset(&cell, 0, sizeof cell);
+	cell.x = 4;
+	cell.y = 0;
+	cell.terrain_id = 0;
+	cell.watermark = 80;
+	expect(belief_cache_merge(map, 0, 0, 4, &cell, 1, NULL, 0, NULL) == 0,
+	       "merge terrain 0 skips the cell");
+	expect(belief_cache_locate(map, 12, &x, &y) == 0 && x == 4 && y == 0,
+	       "merge terrain 0 does not drop the deer");
+	expect(belief_cache_watermark(map) == 5, "merge terrain 0 keeps the plains watermark");
+	expect(belief_cache_forget(map, 12) == 0, "forget to see plains");
+	expect(glyph_at(map, 4, 0) == ',', "terrain 0 does not wipe plains");
+
+	memset(&cell, 0, sizeof cell);
+	memset(&obj, 0, sizeof obj);
+	cell.x = 5;
+	cell.y = 0;
+	cell.terrain_id = 0;
+	cell.watermark = 6;
+	obj.object_id = 13;
+	obj.x = 5;
+	obj.y = 0;
+	obj.designation_id = 51;
+	expect(belief_cache_merge(map, 0, 0, 4, &cell, 1, &obj, 1, NULL) == 0,
+	       "object on empty terrain");
+	cell.watermark = 8;
+	n = pack_delta(buf, (uint32_t)sizeof buf, 4, &cell, 1, NULL, 0);
+	expect(n != 0 && belief_cache_delta(map, buf, n) == 0, "terrain 0 replace on empty terrain");
+	expect(belief_cache_locate(map, 13, &x, &y) == 1, "empty terrain still drops its object");
+	expect(belief_cache_watermark(map) == 8, "terrain 0 is stored when the cell was empty");
+
+	memset(&cell, 0, sizeof cell);
+	memset(&obj, 0, sizeof obj);
+	cell.x = 6;
+	cell.y = 0;
+	cell.terrain_id = PROTO_TERRAIN_PLAINS;
+	cell.watermark = 7;
+	obj.object_id = 14;
+	obj.x = 6;
+	obj.y = 0;
+	obj.designation_id = 51;
+	n = pack_delta(buf, (uint32_t)sizeof buf, 9, &cell, 1, &obj, 1);
+	expect(n != 0 && belief_cache_delta(map, buf, n) == 0, "different generation clears");
+	expect(belief_cache_world_gen(map) == 9, "generation is 9");
+	expect(belief_cache_locate(map, 14, &x, &y) == 0, "new generation keeps its deer");
+	expect(glyph_at(map, 2, 0) == ' ', "old forest is cleared");
+	expect(glyph_at(map, 4, 0) == ' ', "old plains are cleared");
+
+	belief_cache_free(map);
+}
+
 int main(void)
 {
 	struct agent_observed view;
@@ -422,6 +608,47 @@ int main(void)
 	expect(rc == 0 && id == 802 && x == 799 && y == 800, "corner hall uses the window cell");
 	expect_at(801, 0, 799, "corner deer stays wrapped in the cache");
 	expect_at(802, 799, 0, "corner hall stays wrapped in the cache");
+
+	{
+		struct proto_map6_cell cell;
+		struct proto_map_object obj;
+		uint32_t n;
+
+		memset(&obj, 0, sizeof obj);
+		obj.object_id = 900;
+		obj.x = 20;
+		obj.y = 20;
+		obj.designation_id = 51;
+		n = pack_delta(payload, (uint32_t)sizeof payload, 0, NULL, 0, &obj, 1);
+		expect(n != 0, "generation 0 delta packed");
+		expect(agent_belief_delta(0, payload, n) == 0, "generation 0 delta is ignored");
+		expect(agent_belief_locate(0, 900, &x, &y) == 1, "generation 0 writes no object");
+		expect_at(801, 0, 799, "generation 0 leaves the corner deer");
+
+		fill_at(&view, 0, 0, 0);
+		add_obj(&view, 901, 4, 4, 51, 0);
+		expect(agent_belief_merge_observed(0, &view) == 0, "generation 0 viewport is ignored");
+		expect(agent_belief_locate(0, 901, &x, &y) == 1, "generation 0 viewport writes no object");
+		expect_at(801, 0, 799, "generation 0 viewport leaves the corner deer");
+
+		memset(&cell, 0, sizeof cell);
+		memset(&obj, 0, sizeof obj);
+		cell.x = 0;
+		cell.y = 799;
+		cell.terrain_id = 0;
+		cell.watermark = 50;
+		obj.object_id = 902;
+		obj.x = 6;
+		obj.y = 6;
+		obj.designation_id = 51;
+		n = pack_delta(payload, (uint32_t)sizeof payload, 100, &cell, 1, &obj, 1);
+		expect(n != 0, "terrain 0 delta packed");
+		expect(agent_belief_delta(0, payload, n) == 0, "terrain 0 cell keeps the deer");
+		expect_at(801, 0, 799, "terrain 0 does not drop the deer");
+		expect_at(902, 6, 6, "object op in the real generation applies");
+	}
+
+	stamp_rules();
 
 	agent_belief_saw_other(1);
 	expect(agent_belief_forget_slot(1, 11) == 0, "forget on a clear flag");
