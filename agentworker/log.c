@@ -271,6 +271,10 @@ int agent_log_error(const char *text) {
     return agent_log_error_ids(text, 0, 0, 0, 0);
 }
 
+void agent_worker_note(const char *line) {
+    worker_note("%s\n", line != NULL ? line : "");
+}
+
 void agent_log_life(uint64_t actor_id, uint64_t entity_id) {
     struct log_slot slot;
     if (actor_id == 0 || entity_id == 0) {

@@ -35,6 +35,7 @@ EXPORTS := \
 	-Wl,--export-dynamic-symbol=agent_log \
 	-Wl,--export-dynamic-symbol=agent_log_narrate \
 	-Wl,--export-dynamic-symbol=agent_log_error \
+	-Wl,--export-dynamic-symbol=agent_worker_note \
 	-Wl,--export-dynamic-symbol=agent_script_path \
 	-Wl,--export-dynamic-symbol=agent_map_copy_slot \
 	-Wl,--export-dynamic-symbol=agent_view_objects_slot \
