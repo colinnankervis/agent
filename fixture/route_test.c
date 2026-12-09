@@ -1,18 +1,54 @@
-/* A sealed 9x9 still queues move-to. The server searches the world.
-   Already adjacent on the torus returns 1 and sends nothing. A missing
-   actor cell returns 2 and sends nothing. A farther goal queues the
-   capability. The worker does not pick the cardinal. */
+/* Already adjacent on the torus returns 1 and sends nothing. A missing
+   actor cell returns 2 and sends nothing. A farther goal queues one
+   cardinal toward the live cell, or the belief cell when the window
+   does not hold the id. A blocked window sends nothing. */
 #include "agent.h"
+#include "belief.h"
 #include "layer.h"
 #include "ruleset6.h"
 
 #include "map/map.h"
 #include "queue/queue.h"
 
+#include <ftw.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static int fails;
+static char route_agent[32];
+static char route_caste[64];
+
+int agent_gate_names(int slot, char *agent, size_t agent_n, char *caste, size_t caste_n)
+{
+	if (slot != 0 || agent == NULL || caste == NULL || agent_n == 0 || caste_n == 0)
+		return -1;
+	if (route_agent[0] == '\0' || route_caste[0] == '\0')
+		return -1;
+	snprintf(agent, agent_n, "%s", route_agent);
+	snprintf(caste, caste_n, "%s", route_caste);
+	return 0;
+}
+
+static int rm_tree_cb(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+	(void)st;
+	(void)ftw;
+	if (type == FTW_DP)
+		rmdir(path);
+	else if (type != FTW_D)
+		unlink(path);
+	return 0;
+}
+
+static void rm_tree(const char *path)
+{
+	if (path == NULL || path[0] == '\0')
+		return;
+	nftw(path, rm_tree_cb, 8, FTW_DEPTH | FTW_PHYS);
+}
 
 static void expect(int cond, const char *msg)
 {
@@ -141,10 +177,7 @@ int main(void)
 	struct proto_action step;
 	struct agent_outbound item;
 	const struct agent_ruleset *rules;
-	const uint8_t *bytes = NULL;
-	uint32_t nbytes = 0;
-	const struct proto_action *acts = NULL;
-	uint32_t nact = 0;
+	char cache_dir[] = "/tmp/routemapXXXXXX";
 	int y;
 	int rc;
 
@@ -166,13 +199,8 @@ int main(void)
 	memset(&step, 0, sizeof step);
 	expect(rules->next_step(&copied, 0, 4, 8, 4, &step) == 2, "window has no step");
 	rc = ask(hall);
-	expect(rc == 0, "sealed window queues");
-	expect(agent_command_flush() == 0, "flush sealed");
-	expect(agent_command_pop(&item) == 1 && item.commands == 1, "pop sealed");
-	expect(agent_command_bundle(&bytes, &nbytes, &acts, &nact) == 1, "bundle sealed");
-	expect(nact == 1 && acts != NULL && acts[0].actor_id == actor &&
-	               acts[0].action_id == (uint16_t)PROTO_ACTION_CAPABILITY,
-	       "bundle actor");
+	expect(rc == 2, "sealed window sends nothing");
+	expect_idle("sealed bundle empty");
 
 	agent_command_reset_slot(0);
 	fill_window(&view, 2);
@@ -200,11 +228,13 @@ int main(void)
 	expect(publish(&view, 4) == 0, "publish far goal");
 	rc = agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok");
 	expect(rc == 0, "far goal queues");
-	expect(agent_command_flush() == 0, "flush far");
-	expect(agent_command_pop(&item) == 1 && item.commands == 1, "pop far");
-	expect(agent_command_bundle(&bytes, &nbytes, &acts, &nact) == 1, "bundle far");
-	expect(nact == 1 && acts != NULL && acts[0].action_id == (uint16_t)PROTO_ACTION_CAPABILITY,
-	       "far goal is a capability");
+	expect(agent_command_pop(&item) == 1 && item.commands == 0, "pop far");
+	expect(item.action.action_id == (uint16_t)PROTO_ACTION_A, "far goal steps west");
+	expect(item.action.actor_id == actor, "far goal actor");
+	expect(item.action.target_id == 0, "far goal names no entity");
+	expect(item.action.token_len == 3 && memcmp(item.action.resume_token, "tok", 3) == 0,
+	       "far goal token");
+	expect_idle("far goal has no second command");
 
 	/* Plain Chebyshev of these cells is 795. Torus dx is 1. */
 	agent_command_reset_slot(0);
@@ -216,7 +246,7 @@ int main(void)
 	       "torus neighbor sends nothing");
 	expect_idle("torus neighbor bundle empty");
 
-	/* A blocked window is not "no route". The server still searches. */
+	/* Every neighbor is water. Nothing is sent and the id stays. */
 	agent_command_reset_slot(0);
 	fill_origin(&view, -4, 0, 6);
 	put_object(&view, unit_object, 0, 4, actor);
@@ -227,12 +257,61 @@ int main(void)
 	set_terrain(&view, 1, 4, PROTO_TERRAIN_WATER);
 	expect(publish(&view, 6) == 0, "publish blocked window");
 	rc = agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok");
-	expect(rc == 0, "blocked window still queues");
-	expect(agent_command_flush() == 0, "flush blocked");
-	expect(agent_command_pop(&item) == 1 && item.commands == 1, "pop blocked");
-	expect(agent_command_bundle(&bytes, &nbytes, &acts, &nact) == 1, "bundle blocked");
-	expect(nact == 1 && acts != NULL && acts[0].action_id == (uint16_t)PROTO_ACTION_CAPABILITY,
-	       "blocked window is a capability");
+	expect(rc == 2, "blocked window sends nothing");
+	expect_idle("blocked bundle empty");
+
+	/* The published window does not hold the deer. The cache does. */
+	agent_command_reset_slot(0);
+	snprintf(route_agent, sizeof route_agent, "route");
+	snprintf(route_caste, sizeof route_caste, "walk-1");
+	if (mkdtemp(cache_dir) == NULL) {
+		expect(0, "cache root");
+	} else {
+		const uint64_t remembered = 88;
+		static const uint8_t store[] = {'r', 'o', 'o', 't'};
+		agent_belief_cache_root(cache_dir);
+		expect(agent_belief_open(0) == 1, "open cache");
+		expect(agent_belief_open_grid(0, 4, 200, 16, 0, 1, store, 4) == 0, "route grid");
+		fill_origin(&view, 792, 0, 7);
+		view.world_gen = 1;
+		put_object(&view, remembered, 796, 4, 0);
+		expect(agent_belief_merge_observed(0, &view) == 2, "remember the deer");
+		fill_origin(&view, -4, 0, 8);
+		put_object(&view, unit_object, 0, 4, actor);
+		expect(publish(&view, 8) == 0, "publish without the deer");
+		rc = agent_command_capability_actor(actor, "move-to", "move-to", remembered, "tok");
+		expect(rc == 0, "remembered deer queues");
+		expect(agent_command_pop(&item) == 1 && item.commands == 0, "pop remembered");
+		expect(item.action.action_id == (uint16_t)PROTO_ACTION_A, "remembered deer steps west");
+		expect(item.action.actor_id == actor, "remembered deer actor");
+		expect(item.action.target_id == 0, "remembered deer names no entity");
+		expect(item.action.token_len == 3 && memcmp(item.action.resume_token, "tok", 3) == 0,
+		       "remembered deer token");
+		agent_belief_reset(0);
+		agent_command_reset_slot(0);
+		snprintf(route_caste, sizeof route_caste, "walk-2");
+		{
+			static const uint8_t wide_name[] = {'w', 'i', 'd', 'e'};
+			const uint64_t far = 910;
+
+			expect(agent_belief_open(0) == 1, "open wide cache");
+			expect(agent_belief_open_grid(0, 8, 200, 64, 0, 1, wide_name, 4) == 0,
+			       "wide grid");
+			fill_origin(&view, 896, 0, 9);
+			view.world_gen = 1;
+			put_object(&view, far, 900, 4, 0);
+			expect(agent_belief_merge_observed(0, &view) == 2, "remember the far goal");
+			fill_origin(&view, -4, 0, 10);
+			put_object(&view, unit_object, 0, 4, actor);
+			expect(publish(&view, 10) == 0, "publish short arc");
+			rc = agent_command_capability_actor(actor, "move-to", "move-to", far, "tok");
+			expect(rc == 0, "short arc queues");
+			expect(agent_command_pop(&item) == 1 && item.commands == 0, "pop short arc");
+			expect(item.action.action_id == (uint16_t)PROTO_ACTION_A, "short arc steps west");
+		}
+		agent_belief_reset(0);
+		rm_tree(cache_dir);
+	}
 
 	if (fails != 0) {
 		fprintf(stderr, "%d failed\n", fails);

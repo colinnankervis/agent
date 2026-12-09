@@ -24,13 +24,19 @@ int agent_layer_connections(void);
 int agent_layer_slots(void);
 
 /* 0 HELLO completed and the script path is stored. 1 the file is missing.
-   2 login failed or HELLO timed out. 3 bad slot, duplicate, bad type, or
-   over the limit. The process stays up. The slot is not marked ready here.
-   key is the key file name. script is scripts/<script>.lisp.
-   wire_type is login type 2. caste is caste.id, or 0 when there is
-   no database row. */
+   2 login failed or HELLO timed out. 3 bad slot, duplicate, bad type, a
+   bad caste name, or over the limit. The process stays up. The slot is
+   not marked ready here. key is the key file name. script is
+   scripts/<script>.lisp. caste_name is the display name, such as
+   harvest-1. wire_type is login type 2. caste is caste.id, or 0 when
+   there is no database row. */
 int agent_layer_on_load(int slot, int caste, int wire_type,
-                        const char *key, const char *script);
+                        const char *key, const char *script,
+                        const char *caste_name);
+/* Copies the key identity and the display name stored for this slot.
+   0 both were copied. -1 the slot or a buffer is unusable. */
+int agent_gate_names(int slot, char *agent, size_t agent_n, char *caste,
+                     size_t caste_n);
 /* caste.id of the calling thread's slot when it is at least 1. 0 otherwise. */
 int agent_layer_caste(void);
 void agent_layer_mark_ready(int slot);
