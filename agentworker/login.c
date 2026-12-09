@@ -892,7 +892,7 @@ static void note_view_reject(uint16_t reason, const uint8_t *token, uint16_t tok
 }
 
 static int belief_failed(void) {
-    fprintf(stderr, "belief map load failed\n");
+    worker_note("belief map load failed\n");
     agent_log_error("belief-map failed");
     agent_belief_fail(agent_current_slot());
     return -1;
@@ -1553,7 +1553,7 @@ static int drive(void) {
             map_fill = 0;
             map_need = 0;
             if (rc < 0) {
-                fprintf(stderr, "belief map load failed\n");
+                worker_note("belief map load failed\n");
                 agent_log_error("belief-map failed");
                 return -1;
             }

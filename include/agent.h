@@ -85,6 +85,9 @@ int agent_log_narrate(int level, const char *text,
 /* 0 queued, 1 dropped. One row in agent_error_log. No mind is stored. */
 int agent_log_error(const char *text);
 
+/* One stderr line through worker_note. Not a database row. */
+void agent_worker_note(const char *line);
+
 /* 0 filled, 1 none. */
 int agent_script_path(char *dst, int dst_len);
 

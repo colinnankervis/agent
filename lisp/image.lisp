@@ -164,6 +164,9 @@ so two images compile independently and two callers in one image do not."
 (sb-alien:define-alien-routine ("agent_log_error" %agent-log-error) sb-alien:int
   (text sb-alien:c-string))
 
+(sb-alien:define-alien-routine ("agent_worker_note" %worker-note) sb-alien:void
+  (text sb-alien:c-string))
+
 (sb-alien:define-alien-routine ("agent_alien_slot_set" %alien-slot-set) sb-alien:void
   (slot sb-alien:int))
 
@@ -514,8 +517,7 @@ so two images compile independently and two callers in one image do not."
   (handler-case
       (progn (start-pool pool-size cpu-base) 0)
     (error (condition)
-      (format *error-output* "[lisp plane] pool start failed: ~A~%" condition)
-      (finish-output *error-output*)
+      (%worker-note (format nil "[lisp plane] pool start failed: ~A" condition))
       -1)))
 
 (sb-alien:define-alien-callable agent-lisp-post-task-impl sb-alien:int
@@ -568,8 +570,7 @@ so two images compile independently and two callers in one image do not."
                         (load-off-tick (copy-seq (sb-alien:cast buf sb-alien:c-string)))
                         0))))))
     (error (condition)
-      (format *error-output* "[lisp worker] script load failed: ~A~%" condition)
-      (finish-output *error-output*)
+      (%worker-note (format nil "[lisp worker] script load failed: ~A" condition))
       1)))
 
 (sb-alien:define-alien-callable agent-lisp-gc-sample-impl sb-alien:int
