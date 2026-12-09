@@ -95,6 +95,7 @@ struct conn_gate {
     char selector[32];
     int io_login_type;
     char io_identity[32];
+    char io_caste[64];
     int io_sock;
     int io_hello_flag;
     int io_close_before_hello;
@@ -891,6 +892,33 @@ static void note_view_reject(uint16_t reason, const uint8_t *token, uint16_t tok
     }
 }
 
+static int belief_failed(void);
+
+static int apply_leaf_grid(const uint8_t *buf, uint32_t n)
+{
+    struct proto_view_leaf_grid grid;
+    uint8_t name_len;
+    int rc;
+
+    if (buf == NULL || n < sizeof grid + 1u) {
+        return -1;
+    }
+    memcpy(&grid, buf, sizeof grid);
+    name_len = buf[sizeof grid];
+    if ((uint32_t)sizeof grid + 1u + name_len != n) {
+        return -1;
+    }
+    rc = agent_belief_open_grid(agent_current_slot(), grid.leaves_wide, grid.side, grid.leaf_count,
+                                grid.reserved, grid.world_gen, buf + sizeof grid + 1u, name_len);
+    if (rc == -3) {
+        return belief_failed();
+    }
+    if (rc < 0) {
+        return -1;
+    }
+    return 0;
+}
+
 static int belief_failed(void) {
     worker_note("belief map load failed\n");
     agent_log_error("belief-map failed");
@@ -1271,7 +1299,8 @@ static int drive(void) {
                 return -1;
             }
             if (frame.type != (uint16_t)PROTO_VIEW_ACCOUNT &&
-                frame.type != (uint16_t)PROTO_VIEW_MAP_DELTA) {
+                frame.type != (uint16_t)PROTO_VIEW_MAP_DELTA &&
+                frame.type != (uint16_t)PROTO_VIEW_LEAF_GRID) {
                 agent_belief_saw_other(agent_current_slot());
             }
             if (frame.type == (uint16_t)PROTO_VIEW_ACCOUNT) {
@@ -1379,8 +1408,19 @@ static int drive(void) {
                 rx_state = ST_DESIRE;
                 continue;
             } else if (frame.type == PROTO_VIEW_LEAF_GRID) {
-                skip_left = frame.nbytes;
-                rx_state = ST_SKIP;
+                if (frame.nbytes < sizeof(struct proto_view_leaf_grid) + 1u ||
+                    frame.nbytes > sizeof(struct proto_view_leaf_grid) + 1u + PROTO_TEAM_NAME_MAX) {
+                    return -1;
+                }
+                free(map_buf);
+                map_buf = malloc(frame.nbytes);
+                if (map_buf == NULL) {
+                    return belief_failed();
+                }
+                map_need = frame.nbytes;
+                map_fill = 0;
+                map_kind = frame.type;
+                rx_state = ST_MAP;
                 continue;
             } else if (frame.type == PROTO_VIEW_INSPECT_REQUEST) {
                 if (frame.nbytes > AGENT_ENVELOPE_MAX) {
@@ -1525,6 +1565,9 @@ static int drive(void) {
                 continue;
             }
             opened = agent_belief_open(agent_current_slot());
+            if (opened == -2) {
+                return -1;
+            }
             if (opened < 0) {
                 return belief_failed();
             }
@@ -1547,15 +1590,26 @@ static int drive(void) {
             if (map_fill < map_need) {
                 return 0;
             }
-            rc = agent_belief_delta(agent_current_slot(), map_buf, (uint32_t)map_need);
-            free(map_buf);
-            map_buf = NULL;
-            map_fill = 0;
-            map_need = 0;
-            if (rc < 0) {
-                worker_note("belief map load failed\n");
-                agent_log_error("belief-map failed");
-                return -1;
+            {
+                int grid = map_kind == (uint16_t)PROTO_VIEW_LEAF_GRID;
+
+                if (grid) {
+                    rc = apply_leaf_grid(map_buf, (uint32_t)map_need);
+                } else {
+                    rc = agent_belief_delta(agent_current_slot(), map_buf, (uint32_t)map_need);
+                }
+                free(map_buf);
+                map_buf = NULL;
+                map_fill = 0;
+                map_need = 0;
+                map_kind = 0;
+                if (rc < 0) {
+                    if (!grid) {
+                        worker_note("belief map load failed\n");
+                        agent_log_error("belief-map failed");
+                    }
+                    return -1;
+                }
             }
             rx_state = ST_FRAME;
             continue;
@@ -1945,6 +1999,7 @@ static void *socket_main(void *arg) {
         int intentional;
         park_gate(g);
         if (session_stop) {
+            agent_belief_reset(slot);
             return NULL;
         }
         __atomic_store_n(&g->clearing, 0, __ATOMIC_RELEASE);
@@ -2207,6 +2262,25 @@ static int name_len_ok(const char *s, size_t *n_out) {
     return 1;
 }
 
+/* Display name. Empty, longer than 63, a slash, "." , or ".." cannot
+ * be a cache directory.
+ */
+static int caste_name_ok(const char *s, size_t *n_out) {
+    size_t n;
+    if (!s) {
+        return 0;
+    }
+    n = strlen(s);
+    if (n == 0 || n > 63 || strchr(s, '/') != NULL) {
+        return 0;
+    }
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) {
+        return 0;
+    }
+    *n_out = n;
+    return 1;
+}
+
 static void release_occupied(struct conn_gate *g) {
     pthread_mutex_lock(&g->start_mu);
     g->occupied = 0;
@@ -2215,6 +2289,7 @@ static void release_occupied(struct conn_gate *g) {
     g->caste = 0;
     g->selector[0] = '\0';
     g->io_identity[0] = '\0';
+    g->io_caste[0] = '\0';
     pthread_mutex_unlock(&g->start_mu);
 }
 
@@ -2234,11 +2309,29 @@ int agent_layer_caste(void) {
     return id;
 }
 
+int agent_gate_names(int slot, char *agent, size_t agent_n, char *caste, size_t caste_n) {
+    struct conn_gate *g;
+    if (!gates_inited || slot < 0 || slot >= AGENT_SLOT_MAX || agent == NULL || agent_n == 0 ||
+        caste == NULL || caste_n == 0) {
+        return -1;
+    }
+    g = &gates[slot];
+    pthread_mutex_lock(&g->start_mu);
+    snprintf(agent, agent_n, "%s", g->io_identity);
+    snprintf(caste, caste_n, "%s", g->io_caste);
+    pthread_mutex_unlock(&g->start_mu);
+    if (agent[0] == '\0' || caste[0] == '\0') {
+        return -1;
+    }
+    return 0;
+}
+
 int agent_layer_on_load(int slot, int caste, int wire_type, const char *key,
-                        const char *script) {
+                        const char *script, const char *caste_name) {
     struct conn_gate *g;
     size_t key_n;
     size_t script_n;
+    size_t caste_n;
     if (!gates_inited) {
         return 3;
     }
@@ -2248,7 +2341,8 @@ int agent_layer_on_load(int slot, int caste, int wire_type, const char *key,
     if (wire_type != PROTO_LOGIN_AGENT || caste < 0) {
         return 3;
     }
-    if (!name_len_ok(key, &key_n) || !name_len_ok(script, &script_n)) {
+    if (!name_len_ok(key, &key_n) || !name_len_ok(script, &script_n) ||
+        !caste_name_ok(caste_name, &caste_n)) {
         return 3;
     }
     g = &gates[slot];
@@ -2269,6 +2363,8 @@ int agent_layer_on_load(int slot, int caste, int wire_type, const char *key,
     g->io_login_type = wire_type;
     memcpy(g->io_identity, key, key_n);
     g->io_identity[key_n] = '\0';
+    memcpy(g->io_caste, caste_name, caste_n);
+    g->io_caste[caste_n] = '\0';
     __atomic_store_n(&g->clearing, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g->start_mu);
     if (agent_script_prepare(script) != 0) {
@@ -2383,6 +2479,7 @@ void agent_layer_clear_finish(int slot) {
     g->caste = 0;
     g->selector[0] = '\0';
     g->io_identity[0] = '\0';
+    g->io_caste[0] = '\0';
     pthread_mutex_unlock(&g->start_mu);
 }
 

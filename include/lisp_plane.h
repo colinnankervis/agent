@@ -60,17 +60,23 @@ extern "C" {
 #define PLANE_OP_LOAD 3  /* a = slot, b = caste.id or 0, name = script, key = key file.
                             flags bits 0..7 are login type 2.
                             bits 8..31 are 0. */
-#define PLANE_OP_CLEAR 4 /* a = slot. b, name, key, and flags are 0. */
+#define PLANE_OP_CLEAR 4 /* a = slot. b, name, key, caste, and flags are 0. */
+/* Opcode 5 stays unused. Do not rebuild agent.core to add it. */
+#define PLANE_OP_CACHE 6 /* a = slot. b, name, key, caste, and flags are 0.
+                            The C pump flushes that slot's map cache.
+                            Lisp does not see this opcode. There is no reply. */
 
 #define PLANE_STATE_INIT 0u
 #define PLANE_STATE_READY 1u
 #define PLANE_STATE_STOP 2u
 #define PLANE_STATE_DEAD 3u
 
-/* 128-byte slot so the script and the key each sit on their own line.
-   Both names are NUL-terminated and at most 31 bytes. They are not
-   paths and they are not script bodies. LOAD fills name and key.
-   THINK and CLEAR leave both empty and leave flags 0. */
+/* 160-byte slot so the script, the key, and the caste display name
+   each sit on their own line. name and key are NUL-terminated and at
+   most 31 bytes. caste is NUL-terminated and at most 63 bytes. They
+   are not paths and they are not script bodies. LOAD fills name, key,
+   and caste. THINK, CLEAR, and CACHE leave all three empty and leave
+   flags 0. */
 struct plane_msg {
     uint64_t id;
     int32_t op;
@@ -81,7 +87,7 @@ struct plane_msg {
     uint32_t flags;
     char name[32];
     char key[32];
-    uint8_t pad[32];
+    char caste[64];
 };
 
 struct plane_sample {

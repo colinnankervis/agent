@@ -6,6 +6,7 @@
 
 #include "lisp_plane_internal.h"
 #include "agent_lisp.h"
+#include "belief.h"
 #include "desire.h"
 #include "layer.h"
 #include "log_line.h"
@@ -102,6 +103,7 @@ static void reply_status(struct serve_ctx *ctx, const struct plane_msg *msg, int
 static void handle_load(struct serve_ctx *ctx, const struct plane_msg *msg) {
     char script[32];
     char key[32];
+    char caste[64];
     int type = (int)(msg->flags & 0xffu);
     int rc;
     int lisp_rc;
@@ -109,12 +111,17 @@ static void handle_load(struct serve_ctx *ctx, const struct plane_msg *msg) {
     script[31] = '\0';
     memcpy(key, msg->key, sizeof key);
     key[31] = '\0';
+    if (memchr(msg->caste, '\0', sizeof msg->caste) == NULL) {
+        reply_status(ctx, msg, 3);
+        return;
+    }
+    memcpy(caste, msg->caste, sizeof caste);
     if ((msg->flags & ~0xffu) != 0 || type != PROTO_LOGIN_AGENT) {
         reply_status(ctx, msg, 3);
         return;
     }
     agent_load_set(msg->a, msg->b, script);
-    rc = agent_layer_on_load(msg->a, msg->b, type, key, script);
+    rc = agent_layer_on_load(msg->a, msg->b, type, key, script, caste);
     if (rc == 0) {
         lisp_rc = 1;
         if (agent_lisp_handle_start_impl) {
@@ -165,6 +172,11 @@ static uint32_t pump_inbound(struct serve_ctx *ctx) {
         }
         if (batch[i].op == PLANE_OP_CLEAR) {
             handle_clear(ctx, &batch[i]);
+            accepted = i + 1;
+            continue;
+        }
+        if (batch[i].op == PLANE_OP_CACHE) {
+            (void)agent_belief_flush(batch[i].a);
             accepted = i + 1;
             continue;
         }

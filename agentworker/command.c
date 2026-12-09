@@ -4,6 +4,7 @@
 #include "belief.h"
 #include "layer.h"
 
+#include "queue/queue.h"
 #include "view/view.h"
 
 #include <errno.h>
@@ -339,11 +340,19 @@ static int self_actor(uint64_t *actor) {
 static int fill_token(struct proto_action *action, const char *token);
 
 static int32_t torus_gap(int32_t a, int32_t b) {
-    int32_t world = (int32_t)BELIEF_WORLD_SIDE;
+    uint16_t side = (uint16_t)BELIEF_LEAF_SIDE;
+    uint16_t wide = (uint16_t)BELIEF_LEAVES_WIDE;
+    int32_t world;
     int32_t d;
 
-    a = belief_wrap(a, (uint16_t)BELIEF_LEAF_SIDE, (uint16_t)BELIEF_LEAVES_WIDE);
-    b = belief_wrap(b, (uint16_t)BELIEF_LEAF_SIDE, (uint16_t)BELIEF_LEAVES_WIDE);
+    agent_belief_axes(&side, &wide);
+    if (side == 0 || wide == 0) {
+        side = (uint16_t)BELIEF_LEAF_SIDE;
+        wide = (uint16_t)BELIEF_LEAVES_WIDE;
+    }
+    world = (int32_t)side * (int32_t)wide;
+    a = belief_wrap(a, side, wide);
+    b = belief_wrap(b, side, wide);
     d = a - b;
     if (d < 0) {
         d = -d;
@@ -358,6 +367,111 @@ static int32_t torus_chebyshev(int32_t ax, int32_t ay, int32_t bx, int32_t by) {
     int32_t dx = torus_gap(ax, bx);
     int32_t dy = torus_gap(ay, by);
     return dx > dy ? dx : dy;
+}
+
+static int in_live_window(const struct agent_observed *view, int32_t x, int32_t y) {
+    int32_t lx;
+    int32_t ly;
+    if (view->have_window == 0) {
+        return 0;
+    }
+    lx = x - view->origin_x;
+    ly = y - view->origin_y;
+    return lx >= 0 && ly >= 0 && lx < (int32_t)PROTO_VIEW6_SIDE && ly < (int32_t)PROTO_VIEW6_SIDE;
+}
+
+static int live_terrain(const struct agent_observed *view, int32_t x, int32_t y, uint32_t *terrain) {
+    uint32_t i;
+    uint32_t n = view->cell_count;
+    if (n > PROTO_VIEW_MAX_CELLS) {
+        n = PROTO_VIEW_MAX_CELLS;
+    }
+    for (i = 0; i < n; i++) {
+        if (view->cells[i].x != x || view->cells[i].y != y) {
+            continue;
+        }
+        *terrain = view->cells[i].material_id;
+        return 1;
+    }
+    return 0;
+}
+
+static int other_object(const struct agent_observed *view, int32_t x, int32_t y) {
+    uint32_t i;
+    uint32_t n = view->object_count;
+    if (n > PROTO_VIEW_MAX_OBJECTS) {
+        n = PROTO_VIEW_MAX_OBJECTS;
+    }
+    for (i = 0; i < n; i++) {
+        if (view->objects[i].x == x && view->objects[i].y == y) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 1 writes one cardinal. A goal inside the live 9x9 uses that window's
+ * search. A goal outside it, on this leaf or another, uses one neighbor
+ * that does not increase the torus distance. The server is not asked
+ * which cell the id occupies.
+ */
+static int belief_cardinal(const struct agent_observed *view, const struct agent_ruleset *rules,
+                           int32_t sx, int32_t sy, int32_t tx, int32_t ty, uint16_t *cardinal) {
+    static const int dxs[4] = {0, -1, 0, 1};
+    static const int dys[4] = {1, 0, -1, 0};
+    static const uint16_t acts[4] = {
+        PROTO_ACTION_W, PROTO_ACTION_A, PROTO_ACTION_S, PROTO_ACTION_D
+    };
+    int best = -1;
+    int32_t best_d = 0;
+    int32_t from_d;
+    int i;
+    if (cardinal == NULL || rules == NULL || rules->next_step == NULL) {
+        return 0;
+    }
+    if (in_live_window(view, sx, sy) && in_live_window(view, tx, ty)) {
+        struct proto_action step;
+        int rc;
+        memset(&step, 0, sizeof step);
+        rc = rules->next_step(view, sx, sy, tx, ty, &step);
+        if (rc != 0) {
+            return 0;
+        }
+        *cardinal = step.action_id;
+        return 1;
+    }
+    if (!in_live_window(view, sx, sy)) {
+        return 0;
+    }
+    from_d = torus_chebyshev(sx, sy, tx, ty);
+    for (i = 0; i < 4; i++) {
+        int32_t nx = sx + dxs[i];
+        int32_t ny = sy + dys[i];
+        uint32_t terrain = 0;
+        int32_t dist;
+        if (!in_live_window(view, nx, ny)) {
+            continue;
+        }
+        if (!live_terrain(view, nx, ny, &terrain) || !belief_walkable(terrain)) {
+            continue;
+        }
+        if (other_object(view, nx, ny)) {
+            continue;
+        }
+        dist = torus_chebyshev(nx, ny, tx, ty);
+        if (dist > from_d) {
+            continue;
+        }
+        if (best < 0 || dist < best_d) {
+            best = i;
+            best_d = dist;
+        }
+    }
+    if (best < 0) {
+        return 0;
+    }
+    *cardinal = acts[best];
+    return 1;
 }
 
 static int fill_token(struct proto_action *action, const char *token) {
@@ -529,18 +643,34 @@ int agent_command_capability_actor(uint64_t actor_id, const char *text, const ch
         int32_t tx = 0;
         int32_t ty = 0;
         int have = 0;
-
+        uint16_t cardinal = 0;
         if (find_object(&view, target, &tx, &ty)) {
             have = 1;
         } else if (agent_belief_locate(agent_current_slot(), target, &tx, &ty) == 0) {
             have = 1;
         }
-        /* Already adjacent on the torus sends nothing. The server
-         * chooses the cardinal for every other goal.
+        /* Already adjacent on the torus sends nothing. Any farther
+         * goal is one cardinal toward the cell this view or the
+         * belief cache holds. The command does not name the id.
          */
-        if (have && torus_chebyshev(sx, sy, tx, ty) <= 1) {
+        if (!have) {
+            return bad;
+        }
+        if (torus_chebyshev(sx, sy, tx, ty) <= 1) {
             return 1;
         }
+        if (!belief_cardinal(&view, rules, sx, sy, tx, ty, &cardinal)) {
+            return bad;
+        }
+        step.seq = 0;
+        step.actor_id = actor_id;
+        step.action_id = cardinal;
+        step.x = 0;
+        step.y = 0;
+        step.target_id = 0;
+        step.reserved1 = 0;
+        rc = agent_command_enqueue(&step);
+        return rc == 0 ? 0 : bad;
     } else if (harvest) {
         int32_t tx = 0;
         int32_t ty = 0;

@@ -329,9 +329,6 @@ alien definitions twice in this image loses an SBCL GC invariant.")
         (object-id (* (sb-alien:unsigned 64)))
         (x (* sb-alien:int))
         (y (* sb-alien:int)))
-      (sb-alien:define-alien-routine ("agent_belief_forget_slot" %belief-forget-slot) sb-alien:int
-        (slot sb-alien:int)
-        (object-id (sb-alien:unsigned 64)))
       (setf *narrate-alien* t))
   (error ()
     (setf *narrate-alien* nil)))
@@ -489,13 +486,8 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                               (stale (and (= kind 1)
                                           (or (< world ow) (< agent oa)))))
                          (unless stale
-                           ;; Code 2 is NO_TARGET. Drop that id from the
-                           ;; cache so the next search can move on.
-                           ;; A missing cache makes this a no-op.
-                           (when (and (= kind 1) (= code 2))
-                             (let ((gone (getf out :target)))
-                               (when gone
-                                 (%belief-forget-slot *think-slot* gone))))
+                           ;; A result frees the body to send again.
+                           ;; It does not add or remove a remembered object.
                            (setf (harvest-body-outstanding body) nil)))
                        (return-from matched nil))))
                  (harvest-row-bodies row))))))))))

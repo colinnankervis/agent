@@ -80,7 +80,7 @@ struct plane_control {
     uint8_t _pad[144];
 };
 
-_Static_assert(sizeof(struct plane_msg) == 128, "plane_msg slot");
+_Static_assert(sizeof(struct plane_msg) == 160, "plane_msg slot");
 _Static_assert(offsetof(struct plane_ring, max_occupancy) == 40, "ring high water");
 _Static_assert(offsetof(struct plane_ring, last_threshold) == 44, "ring threshold");
 _Static_assert(offsetof(struct plane_ring, tail) == 64, "ring tail line");

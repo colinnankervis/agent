@@ -1,12 +1,15 @@
 /* Per-connection phase and the two readout aliens.
- * The cache is not a file. Lisp calls the aliens and does not
- * see which set was searched.
+ * Each caste keeps one leaf directory. Lisp calls the aliens and
+ * does not see which set was searched.
  */
 #include "agent.h"
 #include "belief.h"
 #include "layer.h"
+#include "log_line.h"
 
+#include <limits.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -23,7 +26,31 @@ struct belief_slot {
 	struct belief_cache *map;
 	int phase;
 	int admitted;
+	int accepted;
 };
+
+/* The worker links login.c, which replaces this. Tests do not. */
+__attribute__((weak)) int agent_gate_names(int slot, char *agent, size_t agent_n, char *caste,
+					   size_t caste_n)
+{
+	(void)slot;
+	(void)agent;
+	(void)agent_n;
+	(void)caste;
+	(void)caste_n;
+	return -1;
+}
+
+/* log.c replaces this in the worker. A test binary queues nothing. */
+static int agent_log_unusable_stub(const char *text)
+{
+	(void)text;
+	return 0;
+}
+
+int agent_log_error(const char *text) __attribute__((weak, alias("agent_log_unusable_stub")));
+
+static char cache_root[PATH_MAX];
 
 static struct belief_slot slots[AGENT_SLOT_MAX];
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -53,10 +80,52 @@ static struct belief_slot *slot_of(int slot)
 	return &slots[slot];
 }
 
+void agent_belief_cache_root(const char *root)
+{
+	if (root == NULL || root[0] == '\0') {
+		cache_root[0] = '\0';
+		return;
+	}
+	snprintf(cache_root, sizeof cache_root, "%s", root);
+}
+
+static void release_square(struct belief_slot *s, int phase)
+{
+	struct belief_cache *map;
+	int accepted;
+
+	pthread_mutex_lock(&s->mu);
+	map = s->map;
+	accepted = s->accepted;
+	s->map = NULL;
+	s->accepted = 0;
+	s->phase = phase;
+	s->admitted = 0;
+	pthread_cond_broadcast(&s->cv);
+	pthread_mutex_unlock(&s->mu);
+	if (map != NULL && accepted)
+		(void)belief_cache_store(map);
+	belief_cache_free(map);
+}
+
+static void log_unusable(const char *path)
+{
+	char line[240];
+
+	worker_note("belief map load failed\n");
+	if (path != NULL && path[0] != '\0')
+		snprintf(line, sizeof line, "map-cache unusable %s", path);
+	else
+		snprintf(line, sizeof line, "map-cache unusable");
+	(void)agent_log_error(line);
+}
+
 int agent_belief_open(int slot)
 {
 	struct belief_slot *s = slot_of(slot);
 	struct belief_cache *map;
+	char agent[64];
+	char caste[64];
 
 	if (s == NULL)
 		return -1;
@@ -76,45 +145,103 @@ int agent_belief_open(int slot)
 		pthread_mutex_unlock(&s->mu);
 		return -1;
 	}
+	if (agent_gate_names(slot, agent, sizeof agent, caste, sizeof caste) != 0 ||
+	    belief_cache_prepare(map, cache_root[0] != '\0' ? cache_root : NULL, agent, caste) !=
+		    0)
+		goto unusable;
 	s->map = map;
+	s->accepted = 1;
 	s->phase = PHASE_LOADING;
 	pthread_cond_broadcast(&s->cv);
 	pthread_mutex_unlock(&s->mu);
 	return 1;
+unusable:
+	belief_cache_free(map);
+	s->map = NULL;
+	s->accepted = 0;
+	s->phase = PHASE_FAILED;
+	s->admitted = 0;
+	pthread_cond_broadcast(&s->cv);
+	pthread_mutex_unlock(&s->mu);
+	log_unusable(NULL);
+	return -2;
+}
+
+int agent_belief_open_grid(int slot, uint16_t leaves_wide, uint16_t side, uint16_t leaf_count,
+			   uint16_t reserved, uint64_t world_gen, const uint8_t *name,
+			   uint8_t name_len)
+{
+	struct belief_slot *s = slot_of(slot);
+	struct belief_cache *map;
+	char bad[PATH_MAX];
+	int phase;
+	int rc;
+
+	if (s == NULL)
+		return -1;
+	pthread_mutex_lock(&s->mu);
+	phase = s->phase;
+	map = s->map;
+	if (map != NULL)
+		belief_cache_retain(map);
+	pthread_mutex_unlock(&s->mu);
+	if (phase == PHASE_CLEAR) {
+		belief_cache_free(map);
+		if (belief_cache_open_grid(NULL, leaves_wide, side, leaf_count, reserved, world_gen,
+					   name, name_len, NULL, 0) != 0)
+			return -1;
+		return 0;
+	}
+	if (map == NULL || (phase != PHASE_LOADING && phase != PHASE_READY)) {
+		belief_cache_free(map);
+		return -1;
+	}
+	bad[0] = '\0';
+	rc = belief_cache_open_grid(map, leaves_wide, side, leaf_count, reserved, world_gen, name,
+				    name_len, bad, sizeof bad);
+	belief_cache_free(map);
+	if (rc == -2)
+		log_unusable(bad[0] != '\0' ? bad : NULL);
+	return rc;
 }
 
 void agent_belief_reset(int slot)
 {
 	struct belief_slot *s = slot_of(slot);
-	struct belief_cache *map;
 
 	if (s == NULL)
 		return;
-	pthread_mutex_lock(&s->mu);
-	map = s->map;
-	s->map = NULL;
-	s->phase = PHASE_UNKNOWN;
-	s->admitted = 0;
-	pthread_cond_broadcast(&s->cv);
-	pthread_mutex_unlock(&s->mu);
-	belief_cache_free(map);
+	release_square(s, PHASE_UNKNOWN);
 }
 
 void agent_belief_fail(int slot)
 {
 	struct belief_slot *s = slot_of(slot);
-	struct belief_cache *map;
 
 	if (s == NULL)
 		return;
+	release_square(s, PHASE_FAILED);
+}
+
+int agent_belief_flush(int slot)
+{
+	struct belief_slot *s = slot_of(slot);
+	struct belief_cache *map;
+	int rc;
+
+	if (s == NULL)
+		return 1;
 	pthread_mutex_lock(&s->mu);
 	map = s->map;
-	s->map = NULL;
-	s->phase = PHASE_FAILED;
-	s->admitted = 0;
-	pthread_cond_broadcast(&s->cv);
+	if (map == NULL || !s->accepted) {
+		pthread_mutex_unlock(&s->mu);
+		return 1;
+	}
+	belief_cache_retain(map);
 	pthread_mutex_unlock(&s->mu);
+	rc = belief_cache_store(map);
 	belief_cache_free(map);
+	return rc;
 }
 
 void agent_belief_saw_other(int slot)
@@ -248,10 +375,20 @@ int agent_belief_merge_observed(int slot, const struct agent_observed *view)
 		n = PROTO_VIEW_MAX_OBJECTS;
 	rc = belief_cache_merge(map, view->origin_x, view->origin_y, view->world_gen, cells,
 				(uint32_t)PROTO_VIEW6_CELLS, view->objects, n, NULL);
-	if (rc != 0)
+	if (rc < 0)
 		return -1;
 	pthread_mutex_lock(&s->mu);
-	if (s->map == map && s->phase == PHASE_LOADING) {
+	if (s->map != map) {
+		pthread_mutex_unlock(&s->mu);
+		return rc > 0 ? 1 : 0;
+	}
+	if (rc > 0) {
+		int ready = s->phase == PHASE_READY;
+
+		pthread_mutex_unlock(&s->mu);
+		return ready ? 0 : 1;
+	}
+	if (s->phase == PHASE_LOADING) {
 		s->phase = PHASE_READY;
 		pthread_cond_broadcast(&s->cv);
 		pthread_mutex_unlock(&s->mu);
@@ -514,4 +651,21 @@ int agent_belief_forget_slot(int slot, uint64_t object_id)
 		belief_cache_forget(s->map, object_id);
 	pthread_mutex_unlock(&s->mu);
 	return 0;
+}
+
+void agent_belief_axes(uint16_t *side, uint16_t *wide)
+{
+	struct belief_slot *s;
+	struct belief_cache *map = NULL;
+
+	s = slot_of(agent_current_slot());
+	if (s != NULL) {
+		pthread_mutex_lock(&s->mu);
+		map = s->map;
+		if (map != NULL)
+			belief_cache_retain(map);
+		pthread_mutex_unlock(&s->mu);
+	}
+	belief_cache_axes(map, side, wide);
+	belief_cache_free(map);
 }

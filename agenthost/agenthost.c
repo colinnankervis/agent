@@ -96,6 +96,7 @@ static char control_bind_text[INET_ADDRSTRLEN];
 static int control_port;
 static struct in_addr control_peer[CONTROL_PEERS_MAX];
 static int npeers;
+static int cache_flush_min;
 static int gm_listen_fd = -1;
 static int gm_park_fd = -1;
 static int gm_park_index = -1;
@@ -885,6 +886,8 @@ static int read_host_conf(const char *path) {
     int bind_set = 0;
     int port = 0;
     int npeer = 0;
+    int flush_min = 0;
+    int flush_set = 0;
     fp = fopen(path, "r");
     if (!fp) {
         note("cannot read %s: %s\n", path, strerror(errno));
@@ -1002,6 +1005,17 @@ static int read_host_conf(const char *path) {
             port = n;
             continue;
         }
+        if (strcmp(tok[0], "cache_flush") == 0 && nt == 2) {
+            int n = 0;
+            if (flush_set || parse_i(tok[1], &n) != 0 || n > 1440) {
+                note("bad cache_flush in %s:%d\n", path, lineno);
+                fclose(fp);
+                return -1;
+            }
+            flush_min = n;
+            flush_set = 1;
+            continue;
+        }
         if (strcmp(tok[0], "control-peer") == 0 && nt == 2) {
             struct in_addr addr;
             if (npeer >= CONTROL_PEERS_MAX || inet_pton(AF_INET, tok[1], &addr) != 1) {
@@ -1036,6 +1050,7 @@ static int read_host_conf(const char *path) {
     }
     memcpy(control_peer, peers, sizeof control_peer);
     npeers = npeer;
+    cache_flush_min = flush_min;
     fclose(fp);
     return 0;
 }
@@ -1992,6 +2007,7 @@ static int send_slot_op(int index, int si, int op) {
         msg.flags = (uint32_t)PROTO_LOGIN_AGENT;
         copy_str(msg.name, sizeof msg.name, sl->selector);
         copy_str(msg.key, sizeof msg.key, sl->key_name);
+        copy_str(msg.caste, sizeof msg.caste, sl->display);
     }
     rc = plane_try_send(plane, index, &msg, 1, &accepted);
     if (rc == 0 && accepted == 1) {
@@ -2097,6 +2113,8 @@ static void send_one_think(int index, int32_t slot, int32_t caste) {
 static int think_gap_ms(int rate);
 static int think_live[PLANE_WORKERS_MAX];
 static int64_t think_due[PLANE_WORKERS_MAX][PLANE_POOL_MAX];
+static int cache_live[PLANE_WORKERS_MAX];
+static int64_t cache_due[PLANE_WORKERS_MAX][PLANE_POOL_MAX];
 
 static void think_grid_clear(int index) {
     if (index >= 0 && index < PLANE_WORKERS_MAX) {
@@ -2206,7 +2224,133 @@ static int think_wait_ms(int64_t now) {
             }
         }
     }
+    for (i = 0; i < nspecs; i++) {
+        int nslots;
+        if (!cache_live[i]) {
+            continue;
+        }
+        nslots = specs[i].nslots;
+        if (nslots > PLANE_POOL_MAX) {
+            nslots = PLANE_POOL_MAX;
+        }
+        for (s = 0; s < nslots; s++) {
+            int64_t gap = cache_due[i][s] - now;
+            int g;
+            if (gap <= 0) {
+                g = 0;
+            } else if (gap > 200) {
+                g = 200;
+            } else {
+                g = (int)gap;
+            }
+            if (g < wait_ms) {
+                wait_ms = g;
+            }
+        }
+    }
     return wait_ms;
+}
+
+/* One flush grid per worker. Slot s is first due at now + s * step,
+   then every period. A pass sends only the earliest due slot and
+   does not move any other due slot. A ring that does not accept the
+   message leaves that slot due. */
+static int cache_period_ms(void) {
+    return cache_flush_min * 60 * 1000;
+}
+
+static void cache_grid_clear(int index) {
+    if (index >= 0 && index < PLANE_WORKERS_MAX) {
+        cache_live[index] = 0;
+    }
+}
+
+static void cache_grid_clear_all(void) {
+    int i;
+    for (i = 0; i < PLANE_WORKERS_MAX; i++) {
+        cache_live[i] = 0;
+    }
+}
+
+static void cache_advance(int index, int slot, int64_t now, int period) {
+    int64_t due = cache_due[index][slot];
+    int64_t late;
+    int64_t jumps;
+    if (now < due) {
+        return;
+    }
+    if (period < 1) {
+        period = 1;
+    }
+    late = now - due;
+    jumps = late / period + 1;
+    cache_due[index][slot] = due + jumps * period;
+}
+
+static void cache_arm(int index, int64_t now) {
+    int nslots = specs[index].nslots;
+    int period = cache_period_ms();
+    int step;
+    int s;
+    if (nslots < 1) {
+        nslots = 1;
+    }
+    if (nslots > PLANE_POOL_MAX) {
+        nslots = PLANE_POOL_MAX;
+    }
+    step = period / nslots;
+    for (s = 0; s < nslots; s++) {
+        cache_due[index][s] = now + (int64_t)s * step;
+    }
+    cache_live[index] = 1;
+}
+
+static int send_one_cache(int index, int32_t slot) {
+    struct plane_msg msg;
+    uint32_t accepted = 0;
+    int rc;
+    memset(&msg, 0, sizeof msg);
+    msg.id = next_id++;
+    msg.op = PLANE_OP_CACHE;
+    msg.a = slot;
+    rc = plane_try_send(plane, index, &msg, 1, &accepted);
+    if (rc == 0 && accepted == 1) {
+        return 0;
+    }
+    return -1;
+}
+
+static void cache_worker(int index, int64_t now) {
+    int nslots = specs[index].nslots;
+    int period;
+    int earliest = -1;
+    int s;
+    if (cache_flush_min <= 0) {
+        return;
+    }
+    if (nslots < 1 || nslots > PLANE_POOL_MAX) {
+        cache_live[index] = 0;
+        return;
+    }
+    period = cache_period_ms();
+    if (!cache_live[index]) {
+        cache_arm(index, now);
+    }
+    for (s = 0; s < nslots; s++) {
+        if (now < cache_due[index][s]) {
+            continue;
+        }
+        if (earliest < 0 || cache_due[index][s] < cache_due[index][earliest]) {
+            earliest = s;
+        }
+    }
+    if (earliest < 0) {
+        return;
+    }
+    if (send_one_cache(index, specs[index].slots[earliest].slot) != 0) {
+        return;
+    }
+    cache_advance(index, earliest, now, period);
 }
 
 static int write_full(int fd, const void *buf, size_t n) {
@@ -3158,6 +3302,7 @@ static int open_plane(void) {
 
 static void reload_conf(void) {
     think_grid_clear_all();
+    cache_grid_clear_all();
     stop_workers();
     grid_close();
     database[0] = '\0';
@@ -3276,9 +3421,11 @@ static void control_loop(void) {
                        specs[i].boot == 6;
             if (!live) {
                 think_grid_clear(i);
+                cache_grid_clear(i);
                 continue;
             }
             think_worker(i, now);
+            cache_worker(i, now);
         }
     }
 }

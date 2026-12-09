@@ -6,13 +6,14 @@
 int main(void) {
     struct plane_msg think;
 
-    if (sizeof(struct plane_msg) != 128) {
+    if (sizeof(struct plane_msg) != 160) {
         fprintf(stderr, "ring-test: plane_msg is %zu bytes\n", sizeof(struct plane_msg));
         return 1;
     }
     memset(&think, 0, sizeof think);
     think.op = PLANE_OP_THINK;
-    if (think.name[0] != '\0' || think.key[0] != '\0' || think.flags != 0) {
+    if (think.name[0] != '\0' || think.key[0] != '\0' || think.caste[0] != '\0' ||
+        think.flags != 0) {
         fprintf(stderr, "ring-test: THINK name is not empty\n");
         return 1;
     }
