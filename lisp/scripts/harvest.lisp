@@ -82,6 +82,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
 
 (defvar *last-applied* nil)
 (defvar *outstanding* nil)
+(defvar *echo-body* nil)
 (defvar *request-seq* 0)
 (defvar *narrate-alien* nil)
 
@@ -102,7 +103,8 @@ alien definitions twice in this image loses an SBCL GC invariant.")
   grid
   objs
   cargo
-  seen)
+  seen
+  echo-code)
 
 (defstruct harvest-row
   slot
@@ -396,7 +398,9 @@ alien definitions twice in this image loses an SBCL GC invariant.")
             account
             world
             agent
-            (+ tick 8)
+            ;; A busy second runs about a dozen sim ticks after this
+            ;; stamp. The request has to still be inside that burst.
+            (+ tick 24)
             (getf request :capability)
             (getf request :target)
             (or (getf request :resume-token) "")
@@ -439,11 +443,22 @@ alien definitions twice in this image loses an SBCL GC invariant.")
           *last-reason* reason)
     (when (and same (not (success-row verb rc)))
       (return-from note-decision nil))
-    (narrate-line (if target
-                      (format nil "~A ~D ~D" verb rc target)
-                      (format nil "~A ~D" verb rc))
-                  *outstanding*
-                  (if (string= reason "") nil reason))))
+    ;; The echo that freed this body is recorded on the next
+    ;; harvest or deposit send. The remainder lands in comment.
+    (let ((echo (and (success-row verb rc)
+                     target
+                     *echo-body*
+                     (harvest-body-echo-code *echo-body*))))
+      (when echo
+        (setf (harvest-body-echo-code *echo-body*) nil))
+      (narrate-line (cond ((and target echo)
+                           (format nil "~A ~D ~D echo ~D" verb rc target echo))
+                          (target
+                           (format nil "~A ~D ~D" verb rc target))
+                          (t
+                           (format nil "~A ~D" verb rc)))
+                    *outstanding*
+                    (if (string= reason "") nil reason)))))
 
 (defun note-done ()
   (setf *outstanding* nil))
@@ -488,6 +503,7 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                          (unless stale
                            ;; A result frees the body to send again.
                            ;; It does not add or remove a remembered object.
+                           (setf (harvest-body-echo-code body) code)
                            (setf (harvest-body-outstanding body) nil)))
                        (return-from matched nil))))
                  (harvest-row-bodies row))))))))))
@@ -588,12 +604,12 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                        (note-done)))
                 (return))))
         (request-return
-         (cond ((null (sketch-binding '?store))
-                (note-decision "reject" 2 nil "target-invalidated")
-                (note-reject "target-invalidated" 0)
-                (setf verb "idle" rc 2)
-                (return))
-               ((zerop carrying)
+         ;; Empty pack first. The harvest echo can arrive before the
+         ;; meat, and a hall with no remembered pack is not a store.
+         ;; Either case used to reject and stay on this cursor.
+         (cond ((zerop carrying)
+                (setf (sketch-cursor) 'locate-source))
+               ((null (sketch-binding '?store))
                 (setf (sketch-cursor) 'locate-source))
                ((> (chebyshev sx sy hall-x hall-y) 1)
                 (setf verb "move-to" id hall-id)
@@ -654,7 +670,8 @@ alien definitions twice in this image loses an SBCL GC invariant.")
          (*last-rc* (harvest-body-last-rc body))
          (*last-reason* (or (harvest-body-last-reason body) ""))
          (*body-object* (or (harvest-body-object body) 0))
-         (*body-actor* actor))
+         (*body-actor* actor)
+         (*echo-body* body))
     (setf (sketch-binding '?source) deer-id)
     (setf (sketch-binding '?store) hall-id)
     (let ((sent (drive-cursor log-idle sx sy carrying ccount
@@ -738,6 +755,11 @@ alien definitions twice in this image loses an SBCL GC invariant.")
                               (gen (sb-alien:unsigned 32) 0)
                               (count sb-alien:int 0)
                               (ccount sb-alien:int 0))
+          ;; An in-flight command leaves the saved generation unread.
+          ;; The echo is drained before this think. The next think
+          ;; still sees the arrival picture and can harvest.
+          (when (harvest-body-outstanding body)
+            (return-from think-body nil))
           (setf gen *seen*)
           (let ((rc (sb-sys:with-pinned-objects (*grid*)
                       (%map-copy-actor-slot *think-slot* actor
@@ -748,9 +770,6 @@ alien definitions twice in this image loses an SBCL GC invariant.")
               (return-from think-body nil))
             (setf *seen* (lisp-int gen)))
           (unless (apply-view *seen*)
-            (return-from think-body nil))
-          ;; One command stays in flight until its echo matches.
-          (when (harvest-body-outstanding body)
             (return-from think-body nil))
           (when (= 1 (sb-sys:with-pinned-objects (*objs*)
                       (%view-objects-actor-slot *think-slot* actor

@@ -340,6 +340,7 @@ int agent_roster_apply(int slot, uint32_t op, uint64_t actor_id, uint64_t object
         pthread_mutex_unlock(&roster_mu);
         if (dropped) {
             afford_on_death(slot, dropped_actor, was_earliest);
+            agent_steer_forget(slot, dropped_actor);
         }
         return 0;
     }

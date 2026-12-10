@@ -846,7 +846,8 @@ static uint16_t quiet_len[AGENT_SLOT_MAX];
 static uint8_t quiet_token[AGENT_SLOT_MAX][PROTO_RESUME_TOKEN_MAX];
 
 /* Same reason and the same token stay quiet. A different command logs. */
-static void note_view_reject(uint16_t reason, const uint8_t *token, uint16_t token_len) {
+static void note_view_reject(uint16_t reason, uint32_t action_id, const uint8_t *token,
+                             uint16_t token_len) {
     int slot = agent_current_slot();
     char line[16 + PROTO_RESUME_TOKEN_MAX];
     char tok[PROTO_RESUME_TOKEN_MAX + 1];
@@ -860,6 +861,13 @@ static void note_view_reject(uint16_t reason, const uint8_t *token, uint16_t tok
     }
     if (token == NULL) {
         n = 0;
+    }
+    {
+        uint64_t actor = 0;
+        if (n != 0 && sent_actor(token, n, &actor) &&
+            reason == (uint16_t)PROTO_VIEW_REJECT_NOT_ALLOWED && action_id <= 0xffffu) {
+            agent_steer_reject(slot, actor, (uint16_t)action_id);
+        }
     }
     if (quiet_reason[slot] == (int)reason && quiet_len[slot] == n &&
         (n == 0 || memcmp(quiet_token[slot], token, n) == 0)) {
@@ -1620,7 +1628,7 @@ static int drive(void) {
                 return 0;
             }
             push_echo(2, (int)rej.reason, rej.resume_token, rej.token_len, 0, 0);
-            note_view_reject(rej.reason, rej.resume_token, rej.token_len);
+            note_view_reject(rej.reason, rej.action_id, rej.resume_token, rej.token_len);
             if (rej.reason == PROTO_VIEW_REJECT_NOT_ALLOWED ||
                 rej.reason == PROTO_VIEW_REJECT_STALE ||
                 rej.reason == PROTO_VIEW_REJECT_EXPIRED ||

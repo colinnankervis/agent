@@ -159,6 +159,16 @@ int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t
 /* 0 found. 1 none. The stored cell is wrapped into the grid. */
 int belief_cache_locate(struct belief_cache *map, uint64_t object_id, int32_t *x, int32_t *y);
 
+/* 0 writes the first cardinal of a forward search from the body.
+ * 1 none. Stops after 4096 visited cells, or at a neighbor of the
+ * goal. A missing leaf and terrain 0 are open. Known water and
+ * mountain are closed. A non-carried object closes its cell. The
+ * body cell, goal_id, and self_id stay open. No step when the cache
+ * is missing, not ready, or the search cannot allocate.
+ */
+int belief_cache_first_step(struct belief_cache *map, int32_t from_x, int32_t from_y, int32_t to_x,
+			    int32_t to_y, uint64_t goal_id, uint64_t self_id, uint16_t *cardinal);
+
 /* 0 always. A missing cache or a missing id drops nothing.
  * The leaf that lost the id is marked. A leaf that becomes blank
  * takes the unlink bit.
@@ -221,6 +231,9 @@ int agent_belief_merge_observed(int slot, const struct agent_observed *view);
 int agent_belief_wait(int slot);
 /* 0 found in the cache. 1 none. */
 int agent_belief_locate(int slot, uint64_t object_id, int32_t *x, int32_t *y);
+/* 0 writes one cardinal. 1 none. Slot lock, then the cache lock. */
+int agent_belief_first_step(int slot, int32_t from_x, int32_t from_y, int32_t to_x, int32_t to_y,
+			    uint64_t goal_id, uint64_t self_id, uint16_t *cardinal);
 /* The accepted grid, or the compiled 200 by 4 before a grid. */
 void agent_belief_axes(uint16_t *side, uint16_t *wide);
 
