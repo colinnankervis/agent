@@ -443,6 +443,27 @@ int agent_belief_locate(int slot, uint64_t object_id, int32_t *x, int32_t *y)
 	return rc;
 }
 
+int agent_belief_first_step(int slot, int32_t from_x, int32_t from_y, int32_t to_x, int32_t to_y,
+			    uint64_t goal_id, uint64_t self_id, uint16_t *cardinal)
+{
+	struct belief_slot *s;
+	struct belief_cache *map;
+	int rc = 1;
+
+	if (cardinal == NULL)
+		return 1;
+	s = slot_of(slot);
+	if (s == NULL)
+		return 1;
+	pthread_mutex_lock(&s->mu);
+	map = s->map;
+	if (map != NULL)
+		rc = belief_cache_first_step(map, from_x, from_y, to_x, to_y, goal_id, self_id,
+					     cardinal);
+	pthread_mutex_unlock(&s->mu);
+	return rc;
+}
+
 static int window_centered(const struct agent_observed *view, int32_t from_x, int32_t from_y)
 {
 	if (view->have_window == 0)

@@ -2078,6 +2078,291 @@ static int32_t axis_gap(int32_t a, int32_t b, int32_t world)
 	return d;
 }
 
+/* Short signed arc. A half-width arc stays positive. */
+static int32_t signed_delta(int32_t from, int32_t to, int32_t world)
+{
+	int32_t d;
+
+	if (world <= 0)
+		return to - from;
+	from = wrap_axis(from, world);
+	to = wrap_axis(to, world);
+	d = to - from;
+	if (d > world / 2)
+		d -= world;
+	if (d < -(world / 2))
+		d += world;
+	return d;
+}
+
+/* Indices match north, west, south, east. Heading is the longer axis.
+ * Right of east is south, of west is north, of north is east, of south
+ * is west. A tied candidate yields to the right-hand cardinal, then the
+ * left, then the earlier scan.
+ */
+static int keep_right_replaces(int cand, int best, int32_t line_x, int32_t line_y)
+{
+	int32_t ax = line_x < 0 ? -line_x : line_x;
+	int32_t ay = line_y < 0 ? -line_y : line_y;
+	int right;
+	int left;
+
+	if (best < 0)
+		return 1;
+	if (ax == 0 && ay == 0)
+		return 0;
+	if (ax >= ay) {
+		if (line_x >= 0) {
+			right = 2;
+			left = 0;
+		} else {
+			right = 0;
+			left = 2;
+		}
+	} else if (line_y >= 0) {
+		right = 3;
+		left = 1;
+	} else {
+		right = 1;
+		left = 3;
+	}
+	if (cand == right)
+		return 1;
+	if (best == right)
+		return 0;
+	if (cand == left)
+		return 1;
+	return 0;
+}
+
+#define BELIEF_STEP_BUDGET 4096u
+#define BELIEF_STEP_SLOTS 8192u
+
+struct step_visit {
+	int32_t x;
+	int32_t y;
+	int32_t path;
+	uint8_t first;
+	uint8_t used;
+};
+
+struct step_node {
+	int32_t x;
+	int32_t y;
+	int32_t path;
+	uint8_t first;
+};
+
+_Static_assert((BELIEF_STEP_SLOTS & (BELIEF_STEP_SLOTS - 1u)) == 0u, "step slots");
+
+static uint32_t step_hash(int32_t x, int32_t y)
+{
+	uint32_t h = (uint32_t)x * 0x9e3779b1u;
+
+	h ^= (uint32_t)y * 0x85ebca6bu;
+	return h & (BELIEF_STEP_SLOTS - 1u);
+}
+
+/* Index of this cell, or of an empty slot. -1 when the table is full. */
+static int visit_slot(struct step_visit *tab, int32_t x, int32_t y, int *found)
+{
+	uint32_t i = step_hash(x, y);
+	uint32_t n;
+
+	*found = 0;
+	for (n = 0; n < BELIEF_STEP_SLOTS; n++) {
+		if (!tab[i].used)
+			return (int)i;
+		if (tab[i].x == x && tab[i].y == y) {
+			*found = 1;
+			return (int)i;
+		}
+		i = (i + 1u) & (BELIEF_STEP_SLOTS - 1u);
+	}
+	return -1;
+}
+
+/* 1 when this cell cannot be entered. The body cell stays open.
+ * A missing leaf and terrain 0 stay open. Water and mountain close.
+ * A non-carried object closes its cell, except goal_id and self_id.
+ */
+static int cell_blocks(struct belief_cache *map, int32_t x, int32_t y, int32_t from_x,
+		       int32_t from_y, uint64_t goal_id, uint64_t self_id)
+{
+	int32_t wx;
+	int32_t wy;
+	uint32_t index;
+	uint32_t lx;
+	uint32_t ly;
+	struct belief_leaf *leaf;
+	struct proto_map6_cell *slot;
+	uint32_t terrain;
+	uint32_t o;
+
+	if (split_cell(map, x, y, &wx, &wy, &index, &lx, &ly) != 0)
+		return 1;
+	if (wx == from_x && wy == from_y)
+		return 0;
+	leaf = map->slots[index];
+	if (leaf == NULL)
+		return 0;
+	slot = &leaf->cells[(size_t)ly * map->side + lx];
+	terrain = slot->terrain_id;
+	if (terrain == PROTO_TERRAIN_WATER || terrain == PROTO_TERRAIN_MOUNTAIN)
+		return 1;
+	if (terrain != 0 && !belief_walkable(terrain))
+		return 1;
+	for (o = 0; o < leaf->object_count && o < PROTO_MAP6_OBJECT_CAP; o++) {
+		const struct proto_map_object *obj = &leaf->objects[o];
+
+		if (obj->x != wx || obj->y != wy)
+			continue;
+		if ((obj->flags & PROTO_OBJECT_CARRIED) != 0)
+			continue;
+		if (goal_id != 0 && obj->object_id == goal_id)
+			continue;
+		if (self_id != 0 && obj->object_id == self_id)
+			continue;
+		return 1;
+	}
+	return 0;
+}
+
+int belief_cache_first_step(struct belief_cache *map, int32_t from_x, int32_t from_y, int32_t to_x,
+			    int32_t to_y, uint64_t goal_id, uint64_t self_id, uint16_t *cardinal)
+{
+	static const int dxs[4] = {0, -1, 0, 1};
+	static const int dys[4] = {1, 0, -1, 0};
+	static const uint16_t acts[4] = {PROTO_ACTION_W, PROTO_ACTION_A, PROTO_ACTION_S,
+					 PROTO_ACTION_D};
+	struct step_visit *tab;
+	struct step_node *q;
+	int32_t width;
+	int32_t height;
+	int32_t line_x;
+	int32_t line_y;
+	int32_t best_path = 0;
+	int32_t best_dist = 0;
+	int best_dir = -1;
+	int have = 0;
+	int expand = 1;
+	uint32_t nvisit = 0;
+	uint32_t qh = 0;
+	uint32_t qn = 0;
+	int found = 0;
+	int at;
+
+	if (map == NULL || cardinal == NULL)
+		return 1;
+	pthread_mutex_lock(&map->mu);
+	if (!map->ready || map->slots == NULL || map->width == 0 || map->height == 0 ||
+	    map->side == 0) {
+		pthread_mutex_unlock(&map->mu);
+		return 1;
+	}
+	tab = calloc(BELIEF_STEP_SLOTS, sizeof *tab);
+	q = malloc(sizeof *q * BELIEF_STEP_BUDGET);
+	if (tab == NULL || q == NULL) {
+		free(tab);
+		free(q);
+		pthread_mutex_unlock(&map->mu);
+		return 1;
+	}
+	width = (int32_t)map->width;
+	height = (int32_t)map->height;
+	from_x = wrap_axis(from_x, width);
+	from_y = wrap_axis(from_y, height);
+	to_x = wrap_axis(to_x, width);
+	to_y = wrap_axis(to_y, height);
+	line_x = signed_delta(from_x, to_x, width);
+	line_y = signed_delta(from_y, to_y, height);
+	at = visit_slot(tab, from_x, from_y, &found);
+	if (at < 0) {
+		free(tab);
+		free(q);
+		pthread_mutex_unlock(&map->mu);
+		return 1;
+	}
+	tab[at].used = 1;
+	tab[at].x = from_x;
+	tab[at].y = from_y;
+	tab[at].path = 0;
+	tab[at].first = 0;
+	nvisit = 1;
+	q[0].x = from_x;
+	q[0].y = from_y;
+	q[0].path = 0;
+	q[0].first = 0;
+	qn = 1;
+	while (qn > 0) {
+		struct step_node node = q[qh];
+		int dir;
+
+		qh = (qh + 1u) % BELIEF_STEP_BUDGET;
+		qn--;
+		if (have && node.path > best_path)
+			break;
+		if (node.path > 0) {
+			int32_t dx = axis_gap(node.x, to_x, width);
+			int32_t dy = axis_gap(node.y, to_y, height);
+			int32_t dist = dx > dy ? dx : dy;
+
+			if (dist == 1 &&
+			    (!have || node.path < best_path ||
+			     (node.path == best_path && dist < best_dist) ||
+			     (node.path == best_path && dist == best_dist &&
+			      keep_right_replaces((int)node.first, best_dir, line_x, line_y)))) {
+				have = 1;
+				best_path = node.path;
+				best_dist = dist;
+				best_dir = (int)node.first;
+			}
+		}
+		if (have || !expand)
+			continue;
+		for (dir = 0; dir < 4; dir++) {
+			int32_t nx = wrap_axis(node.x + dxs[dir], width);
+			int32_t ny = wrap_axis(node.y + dys[dir], height);
+			uint8_t first = node.path == 0 ? (uint8_t)dir : node.first;
+			uint32_t tail;
+
+			found = 0;
+			at = visit_slot(tab, nx, ny, &found);
+			if (at < 0 || found)
+				continue;
+			if (cell_blocks(map, nx, ny, from_x, from_y, goal_id, self_id))
+				continue;
+			if (nvisit >= BELIEF_STEP_BUDGET) {
+				expand = 0;
+				break;
+			}
+			tab[at].used = 1;
+			tab[at].x = nx;
+			tab[at].y = ny;
+			tab[at].path = node.path + 1;
+			tab[at].first = first;
+			nvisit++;
+			if (qn >= BELIEF_STEP_BUDGET) {
+				expand = 0;
+				break;
+			}
+			tail = (qh + qn) % BELIEF_STEP_BUDGET;
+			q[tail].x = nx;
+			q[tail].y = ny;
+			q[tail].path = node.path + 1;
+			q[tail].first = first;
+			qn++;
+		}
+	}
+	free(tab);
+	free(q);
+	pthread_mutex_unlock(&map->mu);
+	if (!have || best_dir < 0 || best_dir > 3)
+		return 1;
+	*cardinal = acts[best_dir];
+	return 0;
+}
+
 int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t from_x,
 			 int32_t from_y, uint32_t required, uint64_t *object_id, int32_t *x,
 			 int32_t *y)

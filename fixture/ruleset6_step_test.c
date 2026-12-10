@@ -113,6 +113,22 @@ int main(void)
     memset(&step, 0, sizeof step);
     expect(rules->next_step(&view, 1, 1, 20, 4, &step) == 2, "outside window");
 
+    fill(&view, 0);
+    view.object_count = 1;
+    view.objects[0].x = 5;
+    view.objects[0].y = 4;
+    memset(&step, 0, sizeof step);
+    expect(rules->next_step(&view, 4, 4, 8, 4, &step) == 0, "east rc");
+    expect(step.action_id == (uint16_t)PROTO_ACTION_S, "eastbound keeps right");
+
+    fill(&view, 0);
+    view.object_count = 1;
+    view.objects[0].x = 5;
+    view.objects[0].y = 4;
+    memset(&step, 0, sizeof step);
+    expect(rules->next_step(&view, 6, 4, 1, 4, &step) == 0, "west rc");
+    expect(step.action_id == (uint16_t)PROTO_ACTION_W, "westbound keeps right");
+
     if (fails != 0) {
         fprintf(stderr, "%d failed\n", fails);
         return 1;

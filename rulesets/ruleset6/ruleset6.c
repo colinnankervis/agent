@@ -361,11 +361,55 @@ static int blocked(uint8_t terrain) {
     return terrain == 0 || terrain == PROTO_TERRAIN_WATER || terrain == PROTO_TERRAIN_MOUNTAIN;
 }
 
+/* Indices match north, west, south, east. Heading is the longer axis.
+ * |line_x| >= |line_y| is east or west. Right of east is south, of west
+ * is north, of north is east, of south is west. A tied candidate yields
+ * to the right-hand cardinal, then the left, then the earlier scan. */
+static int keep_right_replaces(int cand, int best, int32_t line_x, int32_t line_y) {
+    int32_t ax = line_x < 0 ? -line_x : line_x;
+    int32_t ay = line_y < 0 ? -line_y : line_y;
+    int right;
+    int left;
+
+    if (best < 0) {
+        return 1;
+    }
+    if (ax == 0 && ay == 0) {
+        return 0;
+    }
+    if (ax >= ay) {
+        if (line_x >= 0) {
+            right = 2;
+            left = 0;
+        } else {
+            right = 0;
+            left = 2;
+        }
+    } else if (line_y >= 0) {
+        right = 3;
+        left = 1;
+    } else {
+        right = 1;
+        left = 3;
+    }
+    if (cand == right) {
+        return 1;
+    }
+    if (best == right) {
+        return 0;
+    }
+    if (cand == left) {
+        return 1;
+    }
+    return 0;
+}
+
 /* from and to are world coordinates. The step is one local cardinal.
    Distances run backward from the Chebyshev ring. The kept step is
    the one closest to the line from the actor to the target. Equal
-   cross-track keeps the smaller remaining axis, then north, west,
-   south, east. The actor cell itself stays traversable. */
+   cross-track keeps the smaller remaining axis. A remaining tie keeps
+   the right-hand side of the goal heading, then the left, then north,
+   west, south, east. The actor cell itself stays traversable. */
 static int ruleset6_next_step(const struct agent_observed *view,
                               int32_t from_x, int32_t from_y,
                               int32_t to_x, int32_t to_y,
@@ -482,7 +526,9 @@ static int ruleset6_next_step(const struct agent_observed *view,
         }
         span = dxs[x] != 0 ? (line_x < 0 ? -(int)line_x : (int)line_x)
                            : (line_y < 0 ? -(int)line_y : (int)line_y);
-        if (best < 0 || cross < best_cross || (cross == best_cross && span < best_span)) {
+        if (best < 0 || cross < best_cross || (cross == best_cross && span < best_span) ||
+            (cross == best_cross && span == best_span &&
+             keep_right_replaces((int)x, best, line_x, line_y))) {
             best = (int)x;
             best_cross = cross;
             best_span = span;

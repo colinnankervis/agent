@@ -170,6 +170,15 @@ static int ask(uint64_t target)
 	return agent_command_capability_actor(actor, "move-to", "move-to", target, "tok");
 }
 
+static void expect_step_sent(uint16_t action, const char *msg)
+{
+	struct agent_outbound item;
+
+	expect(agent_command_pop(&item) == 1 && item.commands == 0, msg);
+	expect(item.action.action_id == action, msg);
+	expect_idle(msg);
+}
+
 int main(void)
 {
 	struct agent_observed view;
@@ -311,6 +320,90 @@ int main(void)
 		}
 		agent_belief_reset(0);
 		rm_tree(cache_dir);
+	}
+
+	/* East is blocked by a body. Right of an east heading is south. */
+	agent_command_reset_slot(0);
+	fill_window(&view, 11);
+	put_object(&view, unit_object, 4, 4, actor);
+	put_object(&view, 50, 5, 4, 0);
+	put_object(&view, hall, 8, 4, 0);
+	expect(publish(&view, 11) == 0, "publish facing");
+	expect(ask(hall) == 0, "facing queues");
+	expect_step_sent((uint16_t)PROTO_ACTION_S, "facing keeps right");
+
+	/* East is open, banned for the next think, then free again. */
+	agent_command_reset_slot(0);
+	fill_window(&view, 12);
+	put_object(&view, unit_object, 4, 4, actor);
+	put_object(&view, hall, 7, 4, 0);
+	expect(publish(&view, 12) == 0, "publish open east");
+	expect(ask(hall) == 0, "open east queues");
+	expect_step_sent((uint16_t)PROTO_ACTION_D, "open east steps east");
+	agent_steer_reject(0, actor, (uint16_t)PROTO_ACTION_D);
+	expect(ask(hall) == 0, "banned east queues");
+	expect_step_sent((uint16_t)PROTO_ACTION_S, "banned east steps south");
+	expect(ask(hall) == 0, "ban lifts queues");
+	expect_step_sent((uint16_t)PROTO_ACTION_D, "next think steps east");
+
+	/* The window has no route. The eighth think steps into the one open cell. */
+	agent_command_reset_slot(0);
+	fill_window(&view, 14);
+	for (y = 0; y < 9; y++) {
+		int x;
+
+		for (x = 0; x < 9; x++)
+			set_terrain(&view, x, y, PROTO_TERRAIN_WATER);
+	}
+	set_terrain(&view, 4, 4, PROTO_TERRAIN_PLAINS);
+	set_terrain(&view, 3, 4, PROTO_TERRAIN_PLAINS);
+	set_terrain(&view, 6, 4, PROTO_TERRAIN_PLAINS);
+	put_object(&view, unit_object, 4, 4, actor);
+	put_object(&view, hall, 6, 4, 0);
+	expect(publish(&view, 14) == 0, "publish stall box");
+	for (y = 1; y <= 7; y++) {
+		char msg[32];
+
+		snprintf(msg, sizeof msg, "stall %d", y);
+		expect(ask(hall) == 2, msg);
+	}
+	expect(ask(hall) == 0, "stall escape");
+	expect_step_sent((uint16_t)PROTO_ACTION_A, "escape steps west");
+	expect(ask(hall) == 2, "stall restarts");
+
+	/* Stamped water sits ahead of the greedy east step. The cache steps south. */
+	{
+		char lake_dir[] = "/tmp/routelakeXXXXXX";
+
+		if (mkdtemp(lake_dir) == NULL) {
+			expect(0, "lake cache root");
+		} else {
+			static const uint8_t lake_name[] = {'l', 'a', 'k', 'e'};
+			const uint64_t lake_goal = 940;
+			int x;
+
+			agent_command_reset_slot(0);
+			snprintf(route_agent, sizeof route_agent, "route");
+			snprintf(route_caste, sizeof route_caste, "walk-3");
+			agent_belief_cache_root(lake_dir);
+			expect(agent_belief_open(0) == 1, "open lake cache");
+			expect(agent_belief_open_grid(0, 4, 200, 16, 0, 1, lake_name, 4) == 0, "lake grid");
+			fill_origin(&view, 12, 10, 15);
+			view.world_gen = 1;
+			for (y = 10; y <= 16; y++) {
+				for (x = 12; x <= 16; x++)
+					set_terrain(&view, x, y, PROTO_TERRAIN_WATER);
+			}
+			put_object(&view, lake_goal, 18, 14, 0);
+			expect(agent_belief_merge_observed(0, &view) == 2, "remember the lake");
+			fill_origin(&view, 6, 6, 20);
+			put_object(&view, unit_object, 10, 10, actor);
+			expect(publish(&view, 20) == 0, "publish lake shore");
+			expect(ask(lake_goal) == 0, "lake queues");
+			expect_step_sent((uint16_t)PROTO_ACTION_S, "lake steps south");
+			agent_belief_reset(0);
+			rm_tree(lake_dir);
+		}
 	}
 
 	if (fails != 0) {

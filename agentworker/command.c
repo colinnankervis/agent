@@ -48,6 +48,86 @@ static pthread_once_t cmds_once = PTHREAD_ONCE_INIT;
 static int cmd_fd[AGENT_SLOT_MAX];
 static int cmd_ready;
 
+#define STEER_STALL_CAP 8
+#define STEER_HOME_REACH 4
+
+struct steer_row {
+    uint64_t actor_id;
+    int32_t home_x;
+    int32_t home_y;
+    uint16_t ban_action;
+    uint16_t last_action;
+    uint8_t stall;
+    uint8_t have_home;
+    uint8_t ban_pending;
+};
+
+static struct steer_row steer[AGENT_SLOT_MAX][PROTO_ACTOR_CAP];
+static pthread_mutex_t steer_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static struct steer_row *steer_row(int slot, uint64_t actor_id) {
+    struct steer_row *tab = steer[slot];
+    int i;
+    int free_i = -1;
+
+    for (i = 0; i < (int)PROTO_ACTOR_CAP; i++) {
+        if (tab[i].actor_id == actor_id) {
+            return &tab[i];
+        }
+        if (free_i < 0 && tab[i].actor_id == 0) {
+            free_i = i;
+        }
+    }
+    if (free_i < 0) {
+        free_i = 0;
+    }
+    memset(&tab[free_i], 0, sizeof tab[free_i]);
+    tab[free_i].actor_id = actor_id;
+    return &tab[free_i];
+}
+
+static void steer_reset_slot(int slot) {
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        return;
+    }
+    pthread_mutex_lock(&steer_mu);
+    memset(steer[slot], 0, sizeof steer[slot]);
+    pthread_mutex_unlock(&steer_mu);
+}
+
+void agent_steer_forget(int slot, uint64_t actor_id) {
+    int i;
+
+    if (slot < 0 || slot >= AGENT_SLOT_MAX || actor_id == 0) {
+        return;
+    }
+    pthread_mutex_lock(&steer_mu);
+    for (i = 0; i < (int)PROTO_ACTOR_CAP; i++) {
+        if (steer[slot][i].actor_id == actor_id) {
+            memset(&steer[slot][i], 0, sizeof steer[slot][i]);
+        }
+    }
+    pthread_mutex_unlock(&steer_mu);
+}
+
+static int cardinal_action(uint16_t action_id) {
+    return action_id == (uint16_t)PROTO_ACTION_W || action_id == (uint16_t)PROTO_ACTION_A ||
+           action_id == (uint16_t)PROTO_ACTION_S || action_id == (uint16_t)PROTO_ACTION_D;
+}
+
+void agent_steer_reject(int slot, uint64_t actor_id, uint16_t action_id) {
+    struct steer_row *row;
+
+    if (slot < 0 || slot >= AGENT_SLOT_MAX || actor_id == 0 || !cardinal_action(action_id)) {
+        return;
+    }
+    pthread_mutex_lock(&steer_mu);
+    row = steer_row(slot, actor_id);
+    row->ban_action = action_id;
+    row->ban_pending = 1;
+    pthread_mutex_unlock(&steer_mu);
+}
+
 static void init_cmds(void) {
     int i;
     for (i = 0; i < AGENT_SLOT_MAX; i++) {
@@ -151,6 +231,7 @@ void agent_command_reset_slot(int slot) {
     memset(cmd->stage, 0, sizeof cmd->stage);
     memset(&cmd->last, 0, sizeof cmd->last);
     pthread_mutex_unlock(&cmd->mu);
+    steer_reset_slot(slot);
 }
 
 int agent_command_enqueue(const struct proto_action *action) {
@@ -329,6 +410,20 @@ static int find_actor_cell(const struct agent_observed *view, uint64_t actor_id,
     return 0;
 }
 
+static uint64_t object_for_actor(const struct agent_observed *view, uint64_t actor_id) {
+    uint32_t i;
+    uint32_t n = view->object_count;
+    if (n > PROTO_VIEW_MAX_OBJECTS) {
+        n = PROTO_VIEW_MAX_OBJECTS;
+    }
+    for (i = 0; i < n; i++) {
+        if (view->objects[i].actor_id == actor_id) {
+            return view->objects[i].object_id;
+        }
+    }
+    return 0;
+}
+
 static int self_actor(uint64_t *actor) {
     struct agent_observed view;
     if (agent_view_copy(&view) != 0) {
@@ -367,6 +462,74 @@ static int32_t torus_chebyshev(int32_t ax, int32_t ay, int32_t bx, int32_t by) {
     int32_t dx = torus_gap(ax, bx);
     int32_t dy = torus_gap(ay, by);
     return dx > dy ? dx : dy;
+}
+
+/* Short signed arc from `from` to `to`. A half-width arc stays positive. */
+static int32_t torus_delta(int32_t from, int32_t to) {
+    uint16_t side = (uint16_t)BELIEF_LEAF_SIDE;
+    uint16_t wide = (uint16_t)BELIEF_LEAVES_WIDE;
+    int32_t world;
+    int32_t d;
+
+    agent_belief_axes(&side, &wide);
+    if (side == 0 || wide == 0) {
+        side = (uint16_t)BELIEF_LEAF_SIDE;
+        wide = (uint16_t)BELIEF_LEAVES_WIDE;
+    }
+    world = (int32_t)side * (int32_t)wide;
+    from = belief_wrap(from, side, wide);
+    to = belief_wrap(to, side, wide);
+    d = to - from;
+    if (world > 0 && d > world / 2) {
+        d -= world;
+    }
+    if (world > 0 && d < -(world / 2)) {
+        d += world;
+    }
+    return d;
+}
+
+/* Indices match north, west, south, east. Heading is the longer axis.
+ * |line_x| >= |line_y| is east or west. Right of east is south, of west
+ * is north, of north is east, of south is west. A tied candidate yields
+ * to the right-hand cardinal, then the left, then the earlier scan. */
+static int keep_right_replaces(int cand, int best, int32_t line_x, int32_t line_y) {
+    int32_t ax = line_x < 0 ? -line_x : line_x;
+    int32_t ay = line_y < 0 ? -line_y : line_y;
+    int right;
+    int left;
+
+    if (best < 0) {
+        return 1;
+    }
+    if (ax == 0 && ay == 0) {
+        return 0;
+    }
+    if (ax >= ay) {
+        if (line_x >= 0) {
+            right = 2;
+            left = 0;
+        } else {
+            right = 0;
+            left = 2;
+        }
+    } else if (line_y >= 0) {
+        right = 3;
+        left = 1;
+    } else {
+        right = 1;
+        left = 3;
+    }
+    if (cand == right) {
+        return 1;
+    }
+    if (best == right) {
+        return 0;
+    }
+    if (cand == left) {
+        return 1;
+    }
+    return 0;
 }
 
 static int in_live_window(const struct agent_observed *view, int32_t x, int32_t y) {
@@ -410,13 +573,44 @@ static int other_object(const struct agent_observed *view, int32_t x, int32_t y)
     return 0;
 }
 
+static void step_coord(uint16_t action, int32_t *x, int32_t *y) {
+    if (action == (uint16_t)PROTO_ACTION_W) {
+        (*y)++;
+    } else if (action == (uint16_t)PROTO_ACTION_A) {
+        (*x)--;
+    } else if (action == (uint16_t)PROTO_ACTION_S) {
+        (*y)--;
+    } else if (action == (uint16_t)PROTO_ACTION_D) {
+        (*x)++;
+    }
+}
+
+/* One extra object makes next_step treat the cell as occupied.
+   0 when the object table is already full. */
+static int mask_cell(struct agent_observed *view, int32_t x, int32_t y) {
+    struct proto_map_object *obj;
+
+    if (view->object_count >= PROTO_VIEW_MAX_OBJECTS) {
+        return 0;
+    }
+    obj = &view->objects[view->object_count++];
+    memset(obj, 0, sizeof *obj);
+    obj->x = x;
+    obj->y = y;
+    obj->object_id = 1;
+    return 1;
+}
+
 /* 1 writes one cardinal. A goal inside the live 9x9 uses that window's
- * search. A goal outside it, on this leaf or another, uses one neighbor
- * that does not increase the torus distance. The server is not asked
- * which cell the id occupies.
+ * search. A goal outside it searches the belief cache when that cache is
+ * ready. The live window can refuse that step. Otherwise one neighbor
+ * that does not increase the torus distance. Equal distance keeps the
+ * right-hand side of the goal heading, then the left, then north, west,
+ * south, east. skip is a banned cardinal, or 0.
  */
-static int belief_cardinal(const struct agent_observed *view, const struct agent_ruleset *rules,
-                           int32_t sx, int32_t sy, int32_t tx, int32_t ty, uint16_t *cardinal) {
+static int belief_cardinal(struct agent_observed *view, const struct agent_ruleset *rules,
+                           int32_t sx, int32_t sy, int32_t tx, int32_t ty, uint64_t goal_id,
+                           uint64_t self_id, uint16_t skip, uint16_t *cardinal) {
     static const int dxs[4] = {0, -1, 0, 1};
     static const int dys[4] = {1, 0, -1, 0};
     static const uint16_t acts[4] = {
@@ -425,6 +619,8 @@ static int belief_cardinal(const struct agent_observed *view, const struct agent
     int best = -1;
     int32_t best_d = 0;
     int32_t from_d;
+    int32_t line_x;
+    int32_t line_y;
     int i;
     if (cardinal == NULL || rules == NULL || rules->next_step == NULL) {
         return 0;
@@ -437,18 +633,52 @@ static int belief_cardinal(const struct agent_observed *view, const struct agent
         if (rc != 0) {
             return 0;
         }
+        if (skip != 0 && step.action_id == skip) {
+            int32_t nx = sx;
+            int32_t ny = sy;
+            step_coord(skip, &nx, &ny);
+            if (!mask_cell(view, nx, ny)) {
+                return 0;
+            }
+            memset(&step, 0, sizeof step);
+            rc = rules->next_step(view, sx, sy, tx, ty, &step);
+            if (rc != 0 || step.action_id == skip) {
+                return 0;
+            }
+        }
         *cardinal = step.action_id;
         return 1;
     }
     if (!in_live_window(view, sx, sy)) {
         return 0;
     }
+    {
+        uint16_t cached = 0;
+        if (agent_belief_first_step(agent_current_slot(), sx, sy, tx, ty, goal_id, self_id,
+                                    &cached) == 0 &&
+            cached != skip) {
+            int32_t nx = sx;
+            int32_t ny = sy;
+            uint32_t terrain = 0;
+            step_coord(cached, &nx, &ny);
+            if (in_live_window(view, nx, ny) && live_terrain(view, nx, ny, &terrain) &&
+                belief_walkable(terrain) && !other_object(view, nx, ny)) {
+                *cardinal = cached;
+                return 1;
+            }
+        }
+    }
     from_d = torus_chebyshev(sx, sy, tx, ty);
+    line_x = torus_delta(sx, tx);
+    line_y = torus_delta(sy, ty);
     for (i = 0; i < 4; i++) {
         int32_t nx = sx + dxs[i];
         int32_t ny = sy + dys[i];
         uint32_t terrain = 0;
         int32_t dist;
+        if (skip != 0 && acts[i] == skip) {
+            continue;
+        }
         if (!in_live_window(view, nx, ny)) {
             continue;
         }
@@ -462,7 +692,8 @@ static int belief_cardinal(const struct agent_observed *view, const struct agent
         if (dist > from_d) {
             continue;
         }
-        if (best < 0 || dist < best_d) {
+        if (best < 0 || dist < best_d ||
+            (dist == best_d && keep_right_replaces(i, best, line_x, line_y))) {
             best = i;
             best_d = dist;
         }
@@ -471,6 +702,131 @@ static int belief_cardinal(const struct agent_observed *view, const struct agent
         return 0;
     }
     *cardinal = acts[best];
+    return 1;
+}
+
+/* One empty walkable neighbor. Skip the banned cardinal. Skip the last
+ * sent cardinal when another neighbor is open. The closest to the goal
+ * wins. A tie keeps the right-hand side, then the left, then north, west,
+ * south, east. The step may increase the distance.
+ */
+static int escape_cardinal(const struct agent_observed *view, int32_t sx, int32_t sy, int32_t tx,
+                           int32_t ty, uint16_t skip, uint16_t last, uint16_t *cardinal) {
+    static const int dxs[4] = {0, -1, 0, 1};
+    static const int dys[4] = {1, 0, -1, 0};
+    static const uint16_t acts[4] = {
+        PROTO_ACTION_W, PROTO_ACTION_A, PROTO_ACTION_S, PROTO_ACTION_D
+    };
+    int32_t line_x = torus_delta(sx, tx);
+    int32_t line_y = torus_delta(sy, ty);
+    int open[4];
+    int n = 0;
+    int best = -1;
+    int32_t best_d = 0;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        int32_t nx = sx + dxs[i];
+        int32_t ny = sy + dys[i];
+        uint32_t terrain = 0;
+        if (skip != 0 && acts[i] == skip) {
+            continue;
+        }
+        if (!in_live_window(view, nx, ny)) {
+            continue;
+        }
+        if (!live_terrain(view, nx, ny, &terrain) || !belief_walkable(terrain)) {
+            continue;
+        }
+        if (other_object(view, nx, ny)) {
+            continue;
+        }
+        open[n++] = i;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        int dir = open[i];
+        int32_t dist;
+        if (n > 1 && last != 0 && acts[dir] == last) {
+            continue;
+        }
+        dist = torus_chebyshev(sx + dxs[dir], sy + dys[dir], tx, ty);
+        if (best < 0 || dist < best_d ||
+            (dist == best_d && keep_right_replaces(dir, best, line_x, line_y))) {
+            best = dir;
+            best_d = dist;
+        }
+    }
+    if (best < 0) {
+        return 0;
+    }
+    *cardinal = acts[best];
+    return 1;
+}
+
+/* 1 writes the cardinal to send. 0 sends nothing. Every think counts
+   while the body stays inside STEER_HOME_REACH of its home cell. The
+   eighth think sends one escape step and clears the count.
+ */
+static int steer_move(struct agent_observed *view, const struct agent_ruleset *rules,
+                      uint64_t actor_id, uint64_t target, int32_t sx, int32_t sy, int32_t tx,
+                      int32_t ty, uint16_t *cardinal) {
+    int slot = agent_current_slot();
+    struct steer_row *row;
+    uint16_t skip = 0;
+    uint16_t last = 0;
+    uint16_t chosen = 0;
+    uint64_t self_id;
+    int have;
+
+    if (slot < 0 || slot >= AGENT_SLOT_MAX) {
+        slot = 0;
+    }
+    self_id = object_for_actor(view, actor_id);
+    pthread_mutex_lock(&steer_mu);
+    row = steer_row(slot, actor_id);
+    if (row->have_home == 0 ||
+        torus_chebyshev(sx, sy, row->home_x, row->home_y) >= STEER_HOME_REACH) {
+        row->home_x = sx;
+        row->home_y = sy;
+        row->have_home = 1;
+        row->stall = 0;
+    }
+    if (row->ban_pending && cardinal_action(row->ban_action)) {
+        skip = row->ban_action;
+    }
+    row->ban_action = 0;
+    row->ban_pending = 0;
+    last = row->last_action;
+    pthread_mutex_unlock(&steer_mu);
+
+    have = belief_cardinal(view, rules, sx, sy, tx, ty, target, self_id, skip, &chosen);
+    pthread_mutex_lock(&steer_mu);
+    row = steer_row(slot, actor_id);
+    if (row->stall < 255) {
+        row->stall++;
+    }
+    if (row->stall < STEER_STALL_CAP) {
+        if (!have) {
+            pthread_mutex_unlock(&steer_mu);
+            return 0;
+        }
+        row->last_action = chosen;
+        pthread_mutex_unlock(&steer_mu);
+        *cardinal = chosen;
+        return 1;
+    }
+    row->stall = 0;
+    pthread_mutex_unlock(&steer_mu);
+    if (!escape_cardinal(view, sx, sy, tx, ty, skip, last, cardinal)) {
+        return 0;
+    }
+    pthread_mutex_lock(&steer_mu);
+    row = steer_row(slot, actor_id);
+    row->last_action = *cardinal;
+    pthread_mutex_unlock(&steer_mu);
     return 1;
 }
 
@@ -659,7 +1015,7 @@ int agent_command_capability_actor(uint64_t actor_id, const char *text, const ch
         if (torus_chebyshev(sx, sy, tx, ty) <= 1) {
             return 1;
         }
-        if (!belief_cardinal(&view, rules, sx, sy, tx, ty, &cardinal)) {
+        if (!steer_move(&view, rules, actor_id, target, sx, sy, tx, ty, &cardinal)) {
             return bad;
         }
         step.seq = 0;

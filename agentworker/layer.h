@@ -56,6 +56,11 @@ void agent_io_slot_set(int slot);
 
 void agent_view_reset_slot(int slot);
 void agent_command_reset_slot(int slot);
+/* Drop one actor's stall count and cardinal ban. */
+void agent_steer_forget(int slot, uint64_t actor_id);
+/* Ban one cardinal until that actor's published generation changes.
+   W, A, S, and D are stored. Any other action is ignored. */
+void agent_steer_reject(int slot, uint64_t actor_id, uint16_t action_id);
 void agent_echo_reset_slot(int slot);
 
 void agent_load_set(int slot, int caste, const char *identity);

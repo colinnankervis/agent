@@ -4,7 +4,7 @@ Companion to `regression-floor.md`. The steps below are already in `harvest.lisp
 
 ## Goal
 
-The running script stamps the generation on the request. It does not drop a RESULT because that generation is older than `*outstanding*`. Outstanding is not a generation gate and is not a send gate. Map copy returning 1 skips the think. `apply-view` skips the think when the generation is older than `*last-applied*`. A generation greater than or equal to `*last-applied*` is kept. Equality has to be kept: treating equality as stale skips every think after the first. No new wire types.
+The running script stamps the generation on the request. It does not drop a RESULT because that generation is older than `*outstanding*`. Outstanding is not a generation gate and is not a send gate. A body with a command still in flight returns before map copy, so that generation is not stored. The echo is drained before the think, and the next think reads the picture. Map copy returning 1 skips the think. `apply-view` skips the think when the generation is older than `*last-applied*`. A generation greater than or equal to `*last-applied*` is kept. Equality has to be kept: treating equality as stale skips every think after the first. No new wire types.
 
 ## Versioning (minimal)
 
