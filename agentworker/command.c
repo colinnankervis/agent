@@ -585,123 +585,45 @@ static void step_coord(uint16_t action, int32_t *x, int32_t *y) {
     }
 }
 
-/* One extra object makes next_step treat the cell as occupied.
-   0 when the object table is already full. */
-static int mask_cell(struct agent_observed *view, int32_t x, int32_t y) {
-    struct proto_map_object *obj;
+/* The step has to land on live coast, plains, or forest, and not on a body. */
+static int landing_open(const struct agent_observed *view, int32_t sx, int32_t sy,
+                        uint16_t action) {
+    int32_t nx = sx;
+    int32_t ny = sy;
+    uint32_t terrain = 0;
 
-    if (view->object_count >= PROTO_VIEW_MAX_OBJECTS) {
+    step_coord(action, &nx, &ny);
+    if (!in_live_window(view, nx, ny) || !live_terrain(view, nx, ny, &terrain) ||
+        !belief_walkable(terrain) || other_object(view, nx, ny)) {
         return 0;
     }
-    obj = &view->objects[view->object_count++];
-    memset(obj, 0, sizeof *obj);
-    obj->x = x;
-    obj->y = y;
-    obj->object_id = 1;
     return 1;
 }
 
-/* 1 writes one cardinal. A goal inside the live 9x9 uses that window's
- * search. A goal outside it searches the belief cache when that cache is
- * ready. The live window can refuse that step. Otherwise one neighbor
- * that does not increase the torus distance. Equal distance keeps the
- * right-hand side of the goal heading, then the left, then north, west,
- * south, east. skip is a banned cardinal, or 0.
+/* 1 writes one cardinal from the cache search. The actor sits in the
+ * live 9x9. The step is kept only when it lands on live coast, plains,
+ * or forest with no body. skip is a banned first cardinal, or 0.
+ * Otherwise this think sends nothing.
  */
 static int belief_cardinal(struct agent_observed *view, const struct agent_ruleset *rules,
                            int32_t sx, int32_t sy, int32_t tx, int32_t ty, uint64_t goal_id,
                            uint64_t self_id, uint16_t skip, uint16_t *cardinal) {
-    static const int dxs[4] = {0, -1, 0, 1};
-    static const int dys[4] = {1, 0, -1, 0};
-    static const uint16_t acts[4] = {
-        PROTO_ACTION_W, PROTO_ACTION_A, PROTO_ACTION_S, PROTO_ACTION_D
-    };
-    int best = -1;
-    int32_t best_d = 0;
-    int32_t from_d;
-    int32_t line_x;
-    int32_t line_y;
-    int i;
-    if (cardinal == NULL || rules == NULL || rules->next_step == NULL) {
+    uint16_t cached = 0;
+
+    if (cardinal == NULL || rules == NULL) {
         return 0;
-    }
-    if (in_live_window(view, sx, sy) && in_live_window(view, tx, ty)) {
-        struct proto_action step;
-        int rc;
-        memset(&step, 0, sizeof step);
-        rc = rules->next_step(view, sx, sy, tx, ty, &step);
-        if (rc != 0) {
-            return 0;
-        }
-        if (skip != 0 && step.action_id == skip) {
-            int32_t nx = sx;
-            int32_t ny = sy;
-            step_coord(skip, &nx, &ny);
-            if (!mask_cell(view, nx, ny)) {
-                return 0;
-            }
-            memset(&step, 0, sizeof step);
-            rc = rules->next_step(view, sx, sy, tx, ty, &step);
-            if (rc != 0 || step.action_id == skip) {
-                return 0;
-            }
-        }
-        *cardinal = step.action_id;
-        return 1;
     }
     if (!in_live_window(view, sx, sy)) {
         return 0;
     }
-    {
-        uint16_t cached = 0;
-        if (agent_belief_first_step(agent_current_slot(), sx, sy, tx, ty, goal_id, self_id,
-                                    &cached) == 0 &&
-            cached != skip) {
-            int32_t nx = sx;
-            int32_t ny = sy;
-            uint32_t terrain = 0;
-            step_coord(cached, &nx, &ny);
-            if (in_live_window(view, nx, ny) && live_terrain(view, nx, ny, &terrain) &&
-                belief_walkable(terrain) && !other_object(view, nx, ny)) {
-                *cardinal = cached;
-                return 1;
-            }
-        }
-    }
-    from_d = torus_chebyshev(sx, sy, tx, ty);
-    line_x = torus_delta(sx, tx);
-    line_y = torus_delta(sy, ty);
-    for (i = 0; i < 4; i++) {
-        int32_t nx = sx + dxs[i];
-        int32_t ny = sy + dys[i];
-        uint32_t terrain = 0;
-        int32_t dist;
-        if (skip != 0 && acts[i] == skip) {
-            continue;
-        }
-        if (!in_live_window(view, nx, ny)) {
-            continue;
-        }
-        if (!live_terrain(view, nx, ny, &terrain) || !belief_walkable(terrain)) {
-            continue;
-        }
-        if (other_object(view, nx, ny)) {
-            continue;
-        }
-        dist = torus_chebyshev(nx, ny, tx, ty);
-        if (dist > from_d) {
-            continue;
-        }
-        if (best < 0 || dist < best_d ||
-            (dist == best_d && keep_right_replaces(i, best, line_x, line_y))) {
-            best = i;
-            best_d = dist;
-        }
-    }
-    if (best < 0) {
+    if (agent_belief_first_step(agent_current_slot(), sx, sy, tx, ty, goal_id, self_id, skip,
+                                &cached) != 0) {
         return 0;
     }
-    *cardinal = acts[best];
+    if (!landing_open(view, sx, sy, cached)) {
+        return 0;
+    }
+    *cardinal = cached;
     return 1;
 }
 

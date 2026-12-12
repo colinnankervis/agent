@@ -1,6 +1,6 @@
-/* Flag clear searches the published 9x9. A ready cache is searched
- * instead. The first own viewport opens the cache. A teammate delta
- * before that is stored and does not.
+/* A slot with no cache returns none. A loading cache is searched.
+ * The first own viewport opens think. A teammate delta before that
+ * is stored and does not.
  */
 #include "agent.h"
 #include "belief.h"
@@ -28,6 +28,12 @@ int agent_gate_names(int slot, char *agent, size_t agent_n, char *caste, size_t 
 	if (agent[0] == '\0' || caste[0] == '\0')
 		return -1;
 	return 0;
+}
+
+void agent_steer_forget(int slot, uint64_t actor_id)
+{
+	(void)slot;
+	(void)actor_id;
 }
 
 static void set_gate(int slot, const char *agent, const char *caste)
@@ -176,9 +182,10 @@ static char glyph_at(struct belief_cache *map, int32_t x, int32_t y)
 	return ch;
 }
 
-/* A first stamp may record generation 0 and terrain 0. A later
- * generation 0 does not clear a known generation. Terrain 0 does
- * not wipe stored terrain or the objects on that cell.
+/* A first stamp may record generation 0. A later generation 0
+ * does not clear a known generation. Terrain 0 is not stored and
+ * does not drop objects. An object stays until a stamp views
+ * that cell with non-zero terrain and omits it.
  */
 static int use_grid(struct belief_cache *map, const char *root, const char *agent,
 		    const char *caste, uint16_t wide, uint64_t gen)
@@ -355,8 +362,15 @@ static void stamp_rules(void)
 	cell.watermark = 8;
 	n = pack_delta(buf, (uint32_t)sizeof buf, 4, &cell, 1, NULL, 0);
 	expect(n != 0 && belief_cache_delta(map, buf, n) == 0, "terrain 0 replace on empty terrain");
-	expect(belief_cache_locate(map, 13, &x, &y) == 1, "empty terrain still drops its object");
-	expect(belief_cache_watermark(map) == 8, "terrain 0 is stored when the cell was empty");
+	expect(belief_cache_locate(map, 13, &x, &y) == 0 && x == 5 && y == 0,
+	       "fog keeps the object on empty terrain");
+	expect(belief_cache_watermark(map) == 5, "terrain 0 is not stored");
+	cell.terrain_id = PROTO_TERRAIN_PLAINS;
+	cell.watermark = 8;
+	n = pack_delta(buf, (uint32_t)sizeof buf, 4, &cell, 1, NULL, 0);
+	expect(n != 0 && belief_cache_delta(map, buf, n) == 0, "viewed plains replace");
+	expect(belief_cache_locate(map, 13, &x, &y) == 1, "a viewed cell drops the object");
+	expect(belief_cache_watermark(map) == 8, "viewed terrain stores its watermark");
 
 	memset(&cell, 0, sizeof cell);
 	memset(&obj, 0, sizeof obj);
@@ -694,10 +708,21 @@ static void test_map_cache(void)
 	expect(belief_cache_store(map) == 0, "save blankable leaf");
 	expect(leaf_path(path, sizeof path, dir, 2) == 0 && stat(path, &st) == 0, "object file");
 	expect(belief_cache_merge(map, 400, 0, 11, cells, PROTO_VIEW6_CELLS, NULL, 0, NULL) == 0,
-	       "drop the object");
-	expect(glyph_at(map, 404, 4) == ' ', "blank leaf dropped");
+	       "fog restamp");
+	expect(belief_cache_locate(map, 41, &x, &y) == 0 && x == 404 && y == 4, "fog keeps the deer");
+	expect(glyph_at(map, 404, 4) == 'd', "fog leaf stays");
+	expect(belief_cache_store(map) == 1, "fog restamp writes nothing");
+	expect(stat(path, &st) == 0, "same-generation file stays");
+	fill_cells(cells, 0, 0, PROTO_TERRAIN_PLAINS);
+	deer.x = 4;
+	deer.y = 4;
+	expect(belief_cache_merge(map, 0, 0, 11, cells, PROTO_VIEW6_CELLS, &deer, 1, NULL) == 0,
+	       "move the deer");
+	expect(glyph_at(map, 404, 4) == ' ', "old cell is empty");
+	expect(belief_cache_locate(map, 41, &x, &y) == 0 && x == 4 && y == 4, "deer moved");
 	expect(belief_cache_store(map) == 0, "unlink blank leaf");
-	expect(stat(path, &st) != 0 && errno == ENOENT, "same-generation file unlinked");
+	expect(leaf_path(path, sizeof path, dir, 2) == 0 && stat(path, &st) != 0 && errno == ENOENT,
+	       "same-generation file unlinked");
 	expect(leaf_path(path, sizeof path, dir, 6) == 0 && stat(path, &st) == 0 && st.st_ino == leaf6,
 	       "unlink leaves the old file");
 
@@ -813,15 +838,12 @@ int main(void)
 	expect(agent_roster_apply(0, PROTO_ROSTER_BIRTH, 5, 100) == 0, "admit self");
 
 	expect(agent_belief_forget_slot(0, 11) == 0, "forget with no cache");
-	expect(agent_acquire_target(51, &id, &x, &y) == 1, "no deer in the 9x9");
-	expect(agent_acquire_target(7, &id, &x, &y) == 0 && id == 10 && x == 2 && y == 1,
-	       "near target from the viewport");
-	expect(agent_find_nearest(51, 1, 1, 0, &id, &x, &y) == 1, "no deer from a cell");
-	rc = agent_find_nearest(7, 1, 1, 0, &id, &x, &y);
-	expect(rc == 0 && id == 10 && x == 2 && y == 1, "near find from the viewport");
-	expect(agent_find_nearest(8, 1, 1, 0, &id, &x, &y) == 1, "tie pair is not in the 9x9");
-	rc = agent_find_nearest(20, 1, 1, 0, &id, &x, &y);
-	expect(rc == 0 && id == 40 && x == 1 && y == 2, "mask 0 keeps the nearer hall");
+	expect(agent_acquire_target(51, &id, &x, &y) == 1, "no deer before the cache");
+	expect(agent_acquire_target(7, &id, &x, &y) == 1, "no target before the cache");
+	expect(agent_find_nearest(51, 1, 1, 0, &id, &x, &y) == 1, "no deer before the cache");
+	expect(agent_find_nearest(7, 1, 1, 0, &id, &x, &y) == 1, "no body before the cache");
+	expect(agent_find_nearest(8, 1, 1, 0, &id, &x, &y) == 1, "no tie before the cache");
+	expect(agent_find_nearest(20, 1, 1, 0, &id, &x, &y) == 1, "no hall before the cache");
 	rc = agent_find_open_slot(0, 20, 1, 1, &id, &x, &y);
 	expect(rc == 1, "no cache means no open hall");
 
@@ -905,8 +927,9 @@ int main(void)
 		expect(agent_belief_delta(0, payload, n) == 0, "delta before the first viewport");
 		expect(agent_belief_ready(0) == 0, "early delta stays loading");
 		expect_at(70, 10, 10, "early deer is stored");
-		expect(agent_find_nearest(51, 1, 1, 0, &id, &x, &y) == 1,
-		       "loading still searches the 9x9");
+		expect(agent_find_nearest(51, 1, 1, 0, &id, &x, &y) == 0 && id == 70 && x == 10 &&
+			       y == 10,
+		       "loading searches the cache");
 		expect(agent_find_open_slot(0, 20, 1, 1, &id, &x, &y) == 1,
 		       "loading does not offer an open hall");
 	}
@@ -1164,14 +1187,14 @@ int main(void)
 
 	agent_belief_saw_other(1);
 	expect(agent_belief_open_grid(1, 4, 200, 15, 0, 4, (const uint8_t *)"root", 4) == -1,
-	       "flag clear rejects a bad grid");
-	expect(open_phase_grid(1, 4) == 0, "flag clear consumes a grid");
-	expect(agent_belief_forget_slot(1, 11) == 0, "forget on a clear flag");
-	expect(agent_belief_admit(1) == 0, "flag clear does not admit");
-	expect(agent_belief_wait(1) == 0, "flag clear does not wait");
-	expect(agent_belief_open(1) == -1, "flag clear allocates nothing");
-	expect(agent_belief_take_map(1) == 0, "flag clear discards a map frame");
-	expect(agent_belief_ready(1) == 0, "flag clear stays empty");
+	       "clear phase rejects a bad grid");
+	expect(open_phase_grid(1, 4) == 0, "clear phase consumes a grid");
+	expect(agent_belief_forget_slot(1, 11) == 0, "forget on a clear phase");
+	expect(agent_belief_admit(1) == 0, "clear phase does not admit");
+	expect(agent_belief_wait(1) == 0, "clear phase does not wait");
+	expect(agent_belief_open(1) == -1, "clear phase allocates nothing");
+	expect(agent_belief_take_map(1) == 0, "clear phase discards a map frame");
+	expect(agent_belief_ready(1) == 0, "clear phase stays empty");
 
 	rm_tree(phase_dir);
 	if (fails) {

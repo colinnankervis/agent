@@ -1567,11 +1567,6 @@ static int drive(void) {
                  !proto_team_name_ok(raw + sizeof body, body.team_len))) {
                 return belief_failed();
             }
-            if (body.team_map == 0) {
-                agent_belief_saw_other(agent_current_slot());
-                rx_state = ST_FRAME;
-                continue;
-            }
             opened = agent_belief_open(agent_current_slot());
             if (opened == -2) {
                 return -1;
@@ -1635,9 +1630,6 @@ static int drive(void) {
                 rej.reason == PROTO_VIEW_REJECT_BAD_SCHEMA ||
                 rej.reason == PROTO_VIEW_REJECT_UNKNOWN ||
                 rej.reason == PROTO_VIEW_REJECT_BUSY) {
-                if (rej.reason == PROTO_VIEW_REJECT_NOT_ALLOWED) {
-                    worker_note("view: reject not allowed\n");
-                }
                 rx_state = ST_FRAME;
                 continue;
             }
