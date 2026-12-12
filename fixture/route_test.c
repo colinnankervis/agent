@@ -1,7 +1,8 @@
 /* Already adjacent on the torus returns 1 and sends nothing. A missing
-   actor cell returns 2 and sends nothing. A farther goal queues one
-   cardinal toward the live cell, or the belief cell when the window
-   does not hold the id. A blocked window sends nothing. */
+   actor cell returns 2 and sends nothing. Any farther goal queues one
+   cardinal from the cache search. It is sent only when it lands on
+   live coast, plains, or forest with no body. A blocked window sends
+   nothing. Fog in that window uses remembered terrain. */
 #include "agent.h"
 #include "belief.h"
 #include "layer.h"
@@ -20,6 +21,8 @@
 static int fails;
 static char route_agent[32];
 static char route_caste[64];
+static char route_root[] = "/tmp/routecacheXXXXXX";
+static int route_case;
 
 int agent_gate_names(int slot, char *agent, size_t agent_n, char *caste, size_t caste_n)
 {
@@ -170,6 +173,33 @@ static int ask(uint64_t target)
 	return agent_command_capability_actor(actor, "move-to", "move-to", target, "tok");
 }
 
+/* Production stamps the published 9x9 before the think. Each case
+ * opens a fresh cache so an earlier window cannot wall this one.
+ */
+static void fresh_cache(void)
+{
+	static const uint8_t store[] = {'r', 'o', 'o', 't'};
+	char caste[32];
+
+	route_case++;
+	snprintf(caste, sizeof caste, "c%d", route_case);
+	snprintf(route_agent, sizeof route_agent, "route");
+	snprintf(route_caste, sizeof route_caste, "%s", caste);
+	agent_belief_reset(0);
+	agent_belief_cache_root(route_root);
+	expect(agent_belief_open(0) == 1, "open route cache");
+	expect(agent_belief_open_grid(0, 4, 200, 16, 0, 1, store, 4) == 0, "route grid");
+}
+
+static void stamp(struct agent_observed *view)
+{
+	int rc;
+
+	view->world_gen = 1;
+	rc = agent_belief_merge_observed(0, view);
+	expect(rc == 0 || rc == 2, "stamp window");
+}
+
 static void expect_step_sent(uint16_t action, const char *msg)
 {
 	struct agent_outbound item;
@@ -196,6 +226,8 @@ int main(void)
 	agent_roster_reset(0);
 	agent_command_reset_slot(0);
 	expect(agent_roster_apply(0, PROTO_ROSTER_BIRTH, actor, unit_object) == 0, "admit");
+	if (mkdtemp(route_root) == NULL)
+		expect(0, "route cache root");
 
 	fill_window(&view, 1);
 	put_object(&view, unit_object, 0, 4, actor);
@@ -203,19 +235,23 @@ int main(void)
 	view.objects[1].designation_id = 20;
 	for (y = 0; y < 9; y++)
 		put_object(&view, 100u + (uint64_t)y, 4, y, 0);
+	fresh_cache();
 	expect(publish(&view, 1) == 0, "publish sealed");
+	stamp(&view);
 	expect(agent_view_copy_actor(actor, &copied) == 0, "copy sealed");
 	memset(&step, 0, sizeof step);
 	expect(rules->next_step(&copied, 0, 4, 8, 4, &step) == 2, "window has no step");
 	rc = ask(hall);
-	expect(rc == 2, "sealed window sends nothing");
-	expect_idle("sealed bundle empty");
+	expect(rc == 0, "sealed window queues");
+	expect_step_sent((uint16_t)PROTO_ACTION_S, "sealed steps south");
 
 	agent_command_reset_slot(0);
 	fill_window(&view, 2);
 	put_object(&view, unit_object, 4, 4, actor);
 	put_object(&view, hall, 5, 4, 0);
+	fresh_cache();
 	expect(publish(&view, 2) == 0, "publish adjacent");
+	stamp(&view);
 	expect(agent_view_copy_actor(actor, &copied) == 0, "copy adjacent");
 	memset(&step, 0, sizeof step);
 	expect(rules->next_step(&copied, 4, 4, 5, 4, &step) == 1, "already adjacent");
@@ -225,7 +261,9 @@ int main(void)
 	agent_command_reset_slot(0);
 	fill_window(&view, 3);
 	put_object(&view, hall, 5, 4, 0);
+	fresh_cache();
 	expect(publish(&view, 3) == 0, "publish no cell");
+	stamp(&view);
 	expect(ask(hall) == 2, "missing actor cell");
 	expect_idle("missing cell bundle empty");
 
@@ -234,7 +272,9 @@ int main(void)
 	fill_origin(&view, -4, 0, 4);
 	put_object(&view, unit_object, 0, 4, actor);
 	put_object(&view, goal, 796, 4, 0);
+	fresh_cache();
 	expect(publish(&view, 4) == 0, "publish far goal");
+	stamp(&view);
 	rc = agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok");
 	expect(rc == 0, "far goal queues");
 	expect(agent_command_pop(&item) == 1 && item.commands == 0, "pop far");
@@ -250,7 +290,9 @@ int main(void)
 	fill_origin(&view, -4, 0, 5);
 	put_object(&view, unit_object, 0, 4, actor);
 	put_object(&view, goal, 799, 4, 0);
+	fresh_cache();
 	expect(publish(&view, 5) == 0, "publish torus neighbor");
+	stamp(&view);
 	expect(agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok") == 1,
 	       "torus neighbor sends nothing");
 	expect_idle("torus neighbor bundle empty");
@@ -264,7 +306,9 @@ int main(void)
 	set_terrain(&view, -1, 4, PROTO_TERRAIN_WATER);
 	set_terrain(&view, 0, 3, PROTO_TERRAIN_WATER);
 	set_terrain(&view, 1, 4, PROTO_TERRAIN_WATER);
+	fresh_cache();
 	expect(publish(&view, 6) == 0, "publish blocked window");
+	stamp(&view);
 	rc = agent_command_capability_actor(actor, "move-to", "move-to", goal, "tok");
 	expect(rc == 2, "blocked window sends nothing");
 	expect_idle("blocked bundle empty");
@@ -278,16 +322,23 @@ int main(void)
 	} else {
 		const uint64_t remembered = 88;
 		static const uint8_t store[] = {'r', 'o', 'o', 't'};
+
+		agent_belief_reset(0);
 		agent_belief_cache_root(cache_dir);
 		expect(agent_belief_open(0) == 1, "open cache");
 		expect(agent_belief_open_grid(0, 4, 200, 16, 0, 1, store, 4) == 0, "route grid");
 		fill_origin(&view, 792, 0, 7);
 		view.world_gen = 1;
-		put_object(&view, remembered, 796, 4, 0);
+		/* 794 sits in the remembered window and outside the actor
+		 * window, including after the edge wrap. Stamping the
+		 * actor window keeps her.
+		 */
+		put_object(&view, remembered, 794, 4, 0);
 		expect(agent_belief_merge_observed(0, &view) == 2, "remember the deer");
 		fill_origin(&view, -4, 0, 8);
 		put_object(&view, unit_object, 0, 4, actor);
 		expect(publish(&view, 8) == 0, "publish without the deer");
+		stamp(&view);
 		rc = agent_command_capability_actor(actor, "move-to", "move-to", remembered, "tok");
 		expect(rc == 0, "remembered deer queues");
 		expect(agent_command_pop(&item) == 1 && item.commands == 0, "pop remembered");
@@ -313,6 +364,7 @@ int main(void)
 			fill_origin(&view, -4, 0, 10);
 			put_object(&view, unit_object, 0, 4, actor);
 			expect(publish(&view, 10) == 0, "publish short arc");
+			stamp(&view);
 			rc = agent_command_capability_actor(actor, "move-to", "move-to", far, "tok");
 			expect(rc == 0, "short arc queues");
 			expect(agent_command_pop(&item) == 1 && item.commands == 0, "pop short arc");
@@ -328,7 +380,9 @@ int main(void)
 	put_object(&view, unit_object, 4, 4, actor);
 	put_object(&view, 50, 5, 4, 0);
 	put_object(&view, hall, 8, 4, 0);
+	fresh_cache();
 	expect(publish(&view, 11) == 0, "publish facing");
+	stamp(&view);
 	expect(ask(hall) == 0, "facing queues");
 	expect_step_sent((uint16_t)PROTO_ACTION_S, "facing keeps right");
 
@@ -337,7 +391,9 @@ int main(void)
 	fill_window(&view, 12);
 	put_object(&view, unit_object, 4, 4, actor);
 	put_object(&view, hall, 7, 4, 0);
+	fresh_cache();
 	expect(publish(&view, 12) == 0, "publish open east");
+	stamp(&view);
 	expect(ask(hall) == 0, "open east queues");
 	expect_step_sent((uint16_t)PROTO_ACTION_D, "open east steps east");
 	agent_steer_reject(0, actor, (uint16_t)PROTO_ACTION_D);
@@ -360,7 +416,9 @@ int main(void)
 	set_terrain(&view, 6, 4, PROTO_TERRAIN_PLAINS);
 	put_object(&view, unit_object, 4, 4, actor);
 	put_object(&view, hall, 6, 4, 0);
+	fresh_cache();
 	expect(publish(&view, 14) == 0, "publish stall box");
+	stamp(&view);
 	for (y = 1; y <= 7; y++) {
 		char msg[32];
 
@@ -383,6 +441,7 @@ int main(void)
 			int x;
 
 			agent_command_reset_slot(0);
+			agent_belief_reset(0);
 			snprintf(route_agent, sizeof route_agent, "route");
 			snprintf(route_caste, sizeof route_caste, "walk-3");
 			agent_belief_cache_root(lake_dir);
@@ -399,6 +458,7 @@ int main(void)
 			fill_origin(&view, 6, 6, 20);
 			put_object(&view, unit_object, 10, 10, actor);
 			expect(publish(&view, 20) == 0, "publish lake shore");
+			stamp(&view);
 			expect(ask(lake_goal) == 0, "lake queues");
 			expect_step_sent((uint16_t)PROTO_ACTION_S, "lake steps south");
 			agent_belief_reset(0);
@@ -406,6 +466,67 @@ int main(void)
 		}
 	}
 
+	/* The goal sits behind fog. Unseen cells are open, so the step
+	 * lands on the last live plains toward her.
+	 */
+	agent_command_reset_slot(0);
+	fill_window(&view, 21);
+	put_object(&view, unit_object, 4, 4, actor);
+	put_object(&view, hall, 4, 8, 0);
+	for (y = 6; y <= 8; y++) {
+		int x;
+
+		for (x = 0; x < 9; x++)
+			set_terrain(&view, x, y, 0);
+	}
+	fresh_cache();
+	expect(publish(&view, 21) == 0, "publish unseen fog");
+	stamp(&view);
+	expect(ask(hall) == 0, "unseen fog queues");
+	expect_step_sent((uint16_t)PROTO_ACTION_W, "unseen fog steps north");
+
+	/* The same fog covers plains the cache already stored. Step onto
+	 * the live forest. Do not step onto a fog cell.
+	 */
+	{
+		char fog_dir[] = "/tmp/routefogXXXXXX";
+
+		if (mkdtemp(fog_dir) == NULL) {
+			expect(0, "fog cache root");
+		} else {
+			static const uint8_t fog_name[] = {'f', 'o', 'g', '1'};
+			const uint64_t fog_goal = 960;
+			int x;
+
+			agent_command_reset_slot(0);
+			agent_belief_reset(0);
+			snprintf(route_agent, sizeof route_agent, "route");
+			snprintf(route_caste, sizeof route_caste, "walk-4");
+			agent_belief_cache_root(fog_dir);
+			expect(agent_belief_open(0) == 1, "open fog cache");
+			expect(agent_belief_open_grid(0, 4, 200, 16, 0, 1, fog_name, 4) == 0,
+			       "fog grid");
+			fill_window(&view, 22);
+			view.world_gen = 1;
+			put_object(&view, fog_goal, 4, 8, 0);
+			expect(agent_belief_merge_observed(0, &view) == 2, "remember the fog goal");
+			fill_window(&view, 23);
+			put_object(&view, unit_object, 4, 4, actor);
+			set_terrain(&view, 4, 5, PROTO_TERRAIN_FOREST);
+			for (y = 6; y <= 8; y++) {
+				for (x = 0; x < 9; x++)
+					set_terrain(&view, x, y, 0);
+			}
+			expect(publish(&view, 23) == 0, "publish fog over plains");
+			stamp(&view);
+			expect(ask(fog_goal) == 0, "fogged goal queues");
+			expect_step_sent((uint16_t)PROTO_ACTION_W, "fogged goal steps north");
+			agent_belief_reset(0);
+			rm_tree(fog_dir);
+		}
+	}
+
+	rm_tree(route_root);
 	if (fails != 0) {
 		fprintf(stderr, "%d failed\n", fails);
 		return 1;

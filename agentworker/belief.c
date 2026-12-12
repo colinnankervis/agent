@@ -18,6 +18,9 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "map cache is little-e
 #define TOUCH_CAP 160
 
 /* Container packs stay in this process. They are not written to a file. */
+struct step_visit;
+struct step_node;
+
 struct belief_pack {
 	uint64_t object_id;
 	uint32_t count;
@@ -61,7 +64,19 @@ struct belief_cache {
 	int have_grid;
 	struct belief_pack packs[BELIEF_PACK_KEEP];
 	uint32_t pack_n;
+	struct step_visit *step_tab;
+	struct step_node *step_q;
 };
+
+static void free_step_bufs(struct belief_cache *map)
+{
+	free(map->step_tab);
+	free(map->step_q);
+	map->step_tab = NULL;
+	map->step_q = NULL;
+}
+
+static int alloc_step_bufs(struct belief_cache *map);
 
 struct touch_set {
 	uint32_t id[TOUCH_CAP];
@@ -227,6 +242,7 @@ static void abandon_grid(struct belief_cache *map)
 	free(map->drop);
 	map->slots = NULL;
 	map->drop = NULL;
+	free_step_bufs(map);
 	map->leaf_count = 0;
 	map->side = 0;
 	map->leaves_wide = 0;
@@ -723,7 +739,7 @@ int belief_cache_open_grid(struct belief_cache *map, uint16_t leaves_wide, uint1
 	}
 	map->slots = calloc(leaf_count, sizeof *map->slots);
 	map->drop = calloc(leaf_count, 1);
-	if (map->slots == NULL || map->drop == NULL) {
+	if (map->slots == NULL || map->drop == NULL || alloc_step_bufs(map) != 0) {
 		abandon_grid(map);
 		pthread_mutex_unlock(&map->mu);
 		return -3;
@@ -1220,7 +1236,7 @@ static int store_cell(struct belief_cache *map, struct proto_map6_cell *cell, in
 	cell->y = y;
 	leaf = map->slots[at];
 	slot = leaf != NULL ? &leaf->cells[(size_t)ly * map->side + lx] : NULL;
-	if (cell->terrain_id == 0 && (slot == NULL || slot->terrain_id != 0))
+	if (cell->terrain_id == 0)
 		return 0;
 	if (leaf == NULL) {
 		leaf = ensure_leaf(map, at);
@@ -1239,16 +1255,19 @@ static int store_cell(struct belief_cache *map, struct proto_map6_cell *cell, in
 	return 0;
 }
 
+/* 1 when this stamp does not view the cell. Terrain 0 is fog.
+ * A cell absent from the stamp was not viewed. Remembered objects
+ * stay until a stamp brings non-zero terrain and omits them.
+ */
 static int terrain_kept(const struct belief_cache *map, const struct proto_map6_cell *cells,
 			uint32_t ncells, int32_t x, int32_t y)
 {
 	int saw = 0;
 	uint32_t terrain = 0;
 	uint32_t i;
-	struct proto_map6_cell *slot;
 
-	if (cells == NULL)
-		return 0;
+	if (cells == NULL || ncells == 0)
+		return 1;
 	for (i = 0; i < ncells; i++) {
 		int32_t cx = wrap_axis(cells[i].x, (int32_t)map->width);
 		int32_t cy = wrap_axis(cells[i].y, (int32_t)map->height);
@@ -1258,10 +1277,7 @@ static int terrain_kept(const struct belief_cache *map, const struct proto_map6_
 		saw = 1;
 		terrain = cells[i].terrain_id;
 	}
-	if (!saw || terrain != 0)
-		return 0;
-	slot = cell_ptr((struct belief_cache *)map, x, y);
-	return slot != NULL && slot->terrain_id != 0;
+	return !saw || terrain == 0;
 }
 
 static int accept_gen(struct belief_cache *map, uint64_t world_gen)
@@ -2228,8 +2244,21 @@ static int cell_blocks(struct belief_cache *map, int32_t x, int32_t y, int32_t f
 	return 0;
 }
 
+static int alloc_step_bufs(struct belief_cache *map)
+{
+	free_step_bufs(map);
+	map->step_tab = calloc(BELIEF_STEP_SLOTS, sizeof *map->step_tab);
+	map->step_q = malloc(sizeof *map->step_q * BELIEF_STEP_BUDGET);
+	if (map->step_tab == NULL || map->step_q == NULL) {
+		free_step_bufs(map);
+		return -1;
+	}
+	return 0;
+}
+
 int belief_cache_first_step(struct belief_cache *map, int32_t from_x, int32_t from_y, int32_t to_x,
-			    int32_t to_y, uint64_t goal_id, uint64_t self_id, uint16_t *cardinal)
+			    int32_t to_y, uint64_t goal_id, uint64_t self_id, uint16_t skip,
+			    uint16_t *cardinal)
 {
 	static const int dxs[4] = {0, -1, 0, 1};
 	static const int dys[4] = {1, 0, -1, 0};
@@ -2243,8 +2272,13 @@ int belief_cache_first_step(struct belief_cache *map, int32_t from_x, int32_t fr
 	int32_t line_y;
 	int32_t best_path = 0;
 	int32_t best_dist = 0;
+	int32_t start_dist;
 	int best_dir = -1;
 	int have = 0;
+	int approach = 0;
+	int32_t approach_dist = 0;
+	int32_t approach_path = 0;
+	int approach_dir = -1;
 	int expand = 1;
 	uint32_t nvisit = 0;
 	uint32_t qh = 0;
@@ -2256,18 +2290,13 @@ int belief_cache_first_step(struct belief_cache *map, int32_t from_x, int32_t fr
 		return 1;
 	pthread_mutex_lock(&map->mu);
 	if (!map->ready || map->slots == NULL || map->width == 0 || map->height == 0 ||
-	    map->side == 0) {
+	    map->side == 0 || map->step_tab == NULL || map->step_q == NULL) {
 		pthread_mutex_unlock(&map->mu);
 		return 1;
 	}
-	tab = calloc(BELIEF_STEP_SLOTS, sizeof *tab);
-	q = malloc(sizeof *q * BELIEF_STEP_BUDGET);
-	if (tab == NULL || q == NULL) {
-		free(tab);
-		free(q);
-		pthread_mutex_unlock(&map->mu);
-		return 1;
-	}
+	memset(map->step_tab, 0, sizeof *map->step_tab * BELIEF_STEP_SLOTS);
+	tab = map->step_tab;
+	q = map->step_q;
 	width = (int32_t)map->width;
 	height = (int32_t)map->height;
 	from_x = wrap_axis(from_x, width);
@@ -2276,10 +2305,14 @@ int belief_cache_first_step(struct belief_cache *map, int32_t from_x, int32_t fr
 	to_y = wrap_axis(to_y, height);
 	line_x = signed_delta(from_x, to_x, width);
 	line_y = signed_delta(from_y, to_y, height);
+	{
+		int32_t sdx = axis_gap(from_x, to_x, width);
+		int32_t sdy = axis_gap(from_y, to_y, height);
+
+		start_dist = sdx > sdy ? sdx : sdy;
+	}
 	at = visit_slot(tab, from_x, from_y, &found);
 	if (at < 0) {
-		free(tab);
-		free(q);
 		pthread_mutex_unlock(&map->mu);
 		return 1;
 	}
@@ -2317,14 +2350,31 @@ int belief_cache_first_step(struct belief_cache *map, int32_t from_x, int32_t fr
 				best_dist = dist;
 				best_dir = (int)node.first;
 			}
+			if (!have &&
+			    (!approach || dist < approach_dist ||
+			     (dist == approach_dist && node.path < approach_path) ||
+			     (dist == approach_dist && node.path == approach_path &&
+			      keep_right_replaces((int)node.first, approach_dir, line_x,
+						  line_y)))) {
+				approach = 1;
+				approach_dist = dist;
+				approach_path = node.path;
+				approach_dir = (int)node.first;
+			}
 		}
 		if (have || !expand)
 			continue;
 		for (dir = 0; dir < 4; dir++) {
-			int32_t nx = wrap_axis(node.x + dxs[dir], width);
-			int32_t ny = wrap_axis(node.y + dys[dir], height);
-			uint8_t first = node.path == 0 ? (uint8_t)dir : node.first;
+			int32_t nx;
+			int32_t ny;
+			uint8_t first;
 			uint32_t tail;
+
+			if (node.path == 0 && skip != 0 && acts[dir] == skip)
+				continue;
+			nx = wrap_axis(node.x + dxs[dir], width);
+			ny = wrap_axis(node.y + dys[dir], height);
+			first = node.path == 0 ? (uint8_t)dir : node.first;
 
 			found = 0;
 			at = visit_slot(tab, nx, ny, &found);
@@ -2354,8 +2404,11 @@ int belief_cache_first_step(struct belief_cache *map, int32_t from_x, int32_t fr
 			qn++;
 		}
 	}
-	free(tab);
-	free(q);
+	if (!have && approach && approach_dist <= start_dist && approach_dir >= 0 &&
+	    approach_dir <= 3) {
+		have = 1;
+		best_dir = approach_dir;
+	}
 	pthread_mutex_unlock(&map->mu);
 	if (!have || best_dir < 0 || best_dir > 3)
 		return 1;
@@ -2417,6 +2470,25 @@ int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t
 	*object_id = best_id;
 	*x = best_x;
 	*y = best_y;
+	return 0;
+}
+
+int belief_cache_terrain(struct belief_cache *map, int32_t x, int32_t y, uint32_t *terrain)
+{
+	struct proto_map6_cell *slot;
+
+	if (map == NULL || terrain == NULL)
+		return 1;
+	pthread_mutex_lock(&map->mu);
+	slot = NULL;
+	if (map->ready)
+		slot = cell_ptr(map, x, y);
+	if (slot == NULL || slot->terrain_id == 0) {
+		pthread_mutex_unlock(&map->mu);
+		return 1;
+	}
+	*terrain = slot->terrain_id;
+	pthread_mutex_unlock(&map->mu);
 	return 0;
 }
 

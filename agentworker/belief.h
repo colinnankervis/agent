@@ -67,8 +67,9 @@ void belief_cache_axes(const struct belief_cache *map, uint16_t *side, uint16_t 
  * non-zero, world_gen 0 returns without clearing or writing. A
  * different non-zero generation frees every leaf, wipes packs, keeps
  * the shape, and stamps this window. A leaf is allocated only when
- * the piece has non-zero terrain or an object. Terrain 0 does not
- * replace a stored non-zero terrain or drop objects on that cell.
+ * the piece has non-zero terrain or an object. Terrain 0 is not
+ * stored and does not drop objects. An object stays until a stamp
+ * views its cell with non-zero terrain and omits it.
  * A leaf that is left with only terrain 0 and no objects is dropped.
  * Names may be NULL. Object name bytes stay empty when names is NULL.
  * 0 the window was applied, including a terrain-0 window that
@@ -84,8 +85,9 @@ int belief_cache_merge(struct belief_cache *map, int32_t origin_x, int32_t origi
 /* Apply one MAP_DELTA. Before a grid this returns 0 and writes nothing.
  * A generation-0 ignore returns 0 and writes nothing. A different
  * non-zero generation frees every leaf, wipes packs, and applies these
- * ops. Terrain rules match belief_cache_merge. A real terrain replace
- * drops objects on that cell that this payload has not replaced.
+ * ops. Terrain rules match belief_cache_merge. A non-zero terrain
+ * replace drops objects on that cell that this payload has not
+ * replaced. Terrain 0 does not.
  * CARGO_REPLACE replaces that container's pack. object_id 0 marks an
  * empty pack. CARGO_ADD and CARGO_REMOVE are accepted and leave packs
  * unchanged. A cargo op does not create a leaf.
@@ -159,15 +161,25 @@ int belief_cache_nearest(struct belief_cache *map, uint32_t designation, int32_t
 /* 0 found. 1 none. The stored cell is wrapped into the grid. */
 int belief_cache_locate(struct belief_cache *map, uint64_t object_id, int32_t *x, int32_t *y);
 
+/* 0 writes a stored non-zero terrain. 1 the cache is missing, the
+ * cell was never stored, or the stored terrain is 0.
+ */
+int belief_cache_terrain(struct belief_cache *map, int32_t x, int32_t y, uint32_t *terrain);
+
 /* 0 writes the first cardinal of a forward search from the body.
  * 1 none. Stops after 4096 visited cells, or at a neighbor of the
- * goal. A missing leaf and terrain 0 are open. Known water and
+ * goal. A search that stops short returns the first cardinal of the
+ * closest cell it reached, when that cell is no farther than the
+ * start. A missing leaf and terrain 0 are open. Known water and
  * mountain are closed. A non-carried object closes its cell. The
- * body cell, goal_id, and self_id stay open. No step when the cache
- * is missing, not ready, or the search cannot allocate.
+ * body cell, goal_id, and self_id stay open. skip is a banned first
+ * cardinal, or 0. Paths that start with that cardinal are not
+ * chosen. No step when the cache is missing, not ready, or the
+ * step buffers were not allocated with the grid.
  */
 int belief_cache_first_step(struct belief_cache *map, int32_t from_x, int32_t from_y, int32_t to_x,
-			    int32_t to_y, uint64_t goal_id, uint64_t self_id, uint16_t *cardinal);
+			    int32_t to_y, uint64_t goal_id, uint64_t self_id, uint16_t skip,
+			    uint16_t *cardinal);
 
 /* 0 always. A missing cache or a missing id drops nothing.
  * The leaf that lost the id is marked. A leaf that becomes blank
@@ -190,8 +202,8 @@ int belief_cache_forget(struct belief_cache *map, uint64_t object_id);
  * names are unusable: stderr already says belief map load failed,
  * and one agent_error_log row is queued. The caller does not log
  * belief-map failed.
- * open_grid returns 0 when the grid is stored, or when a flag-clear
- * frame was usable and no directory was opened. -1 a bad frame.
+ * open_grid returns 0 when the grid is stored. A null cache checks
+ * the fields and opens no directory. -1 a bad frame.
  * A second grid is -1 and the first grid stays. -2 a leaf file is
  * unusable: stderr and one map-cache row are already queued.
  * -3 the slots could not be allocated.
@@ -214,7 +226,7 @@ void agent_belief_saw_other(int slot);
  */
 int agent_belief_admit(int slot);
 int agent_belief_active(int slot);
-/* 1 parse a delta. 0 discard a flag-clear frame. -1 the phase
+/* 1 parse a delta. 0 discard a clear-phase frame. -1 the phase
  * has not opened a cache and has not been marked clear.
  */
 int agent_belief_take_map(int slot);
@@ -231,9 +243,13 @@ int agent_belief_merge_observed(int slot, const struct agent_observed *view);
 int agent_belief_wait(int slot);
 /* 0 found in the cache. 1 none. */
 int agent_belief_locate(int slot, uint64_t object_id, int32_t *x, int32_t *y);
-/* 0 writes one cardinal. 1 none. Slot lock, then the cache lock. */
+/* 0 writes a stored non-zero terrain. 1 none. Slot lock, then the cache lock. */
+int agent_belief_terrain(int slot, int32_t x, int32_t y, uint32_t *terrain);
+/* 0 writes one cardinal. 1 none. Slot lock, then the cache lock.
+ * skip is a banned first cardinal, or 0.
+ */
 int agent_belief_first_step(int slot, int32_t from_x, int32_t from_y, int32_t to_x, int32_t to_y,
-			    uint64_t goal_id, uint64_t self_id, uint16_t *cardinal);
+			    uint64_t goal_id, uint64_t self_id, uint16_t skip, uint16_t *cardinal);
 /* The accepted grid, or the compiled 200 by 4 before a grid. */
 void agent_belief_axes(uint16_t *side, uint16_t *wide);
 

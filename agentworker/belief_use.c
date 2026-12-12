@@ -424,6 +424,25 @@ int agent_belief_wait(int slot)
 	return -1;
 }
 
+int agent_belief_terrain(int slot, int32_t x, int32_t y, uint32_t *terrain)
+{
+	struct belief_slot *s;
+	struct belief_cache *map;
+	int rc = 1;
+
+	if (terrain == NULL)
+		return 1;
+	s = slot_of(slot);
+	if (s == NULL)
+		return 1;
+	pthread_mutex_lock(&s->mu);
+	map = s->map;
+	if (map != NULL)
+		rc = belief_cache_terrain(map, x, y, terrain);
+	pthread_mutex_unlock(&s->mu);
+	return rc;
+}
+
 int agent_belief_locate(int slot, uint64_t object_id, int32_t *x, int32_t *y)
 {
 	struct belief_slot *s;
@@ -444,7 +463,7 @@ int agent_belief_locate(int slot, uint64_t object_id, int32_t *x, int32_t *y)
 }
 
 int agent_belief_first_step(int slot, int32_t from_x, int32_t from_y, int32_t to_x, int32_t to_y,
-			    uint64_t goal_id, uint64_t self_id, uint16_t *cardinal)
+			    uint64_t goal_id, uint64_t self_id, uint16_t skip, uint16_t *cardinal)
 {
 	struct belief_slot *s;
 	struct belief_cache *map;
@@ -458,7 +477,7 @@ int agent_belief_first_step(int slot, int32_t from_x, int32_t from_y, int32_t to
 	pthread_mutex_lock(&s->mu);
 	map = s->map;
 	if (map != NULL)
-		rc = belief_cache_first_step(map, from_x, from_y, to_x, to_y, goal_id, self_id,
+		rc = belief_cache_first_step(map, from_x, from_y, to_x, to_y, goal_id, self_id, skip,
 					     cardinal);
 	pthread_mutex_unlock(&s->mu);
 	return rc;
@@ -517,79 +536,29 @@ static void reframe_window(int32_t from_x, int32_t from_y, uint64_t id, int32_t 
 	object_xy(&view, id, x, y);
 }
 
-static int search_view(uint32_t designation, int32_t from_x, int32_t from_y, uint32_t required,
-		       uint64_t *object_id, int32_t *x, int32_t *y)
-{
-	struct agent_observed view;
-	uint32_t i;
-	int have = 0;
-	uint64_t best_id = 0;
-	int32_t best_x = 0;
-	int32_t best_y = 0;
-	int64_t best_d = 0;
-
-	if (agent_view_copy(&view) != 0)
-		return 1;
-	for (i = 0; i < view.object_count && i < PROTO_VIEW_MAX_OBJECTS; i++) {
-		const struct proto_map_object *obj = &view.objects[i];
-		int64_t dx;
-		int64_t dy;
-		int64_t dist;
-
-		if (designation != 0 && obj->designation_id != designation)
-			continue;
-		if (required != 0 && (obj->flags & required) != required)
-			continue;
-		dx = (int64_t)obj->x - (int64_t)from_x;
-		dy = (int64_t)obj->y - (int64_t)from_y;
-		if (dx < 0)
-			dx = -dx;
-		if (dy < 0)
-			dy = -dy;
-		dist = dx > dy ? dx : dy;
-		if (!have || dist < best_d || (dist == best_d && obj->object_id < best_id)) {
-			have = 1;
-			best_d = dist;
-			best_id = obj->object_id;
-			best_x = obj->x;
-			best_y = obj->y;
-		}
-	}
-	if (!have)
-		return 1;
-	*object_id = best_id;
-	*x = best_x;
-	*y = best_y;
-	return 0;
-}
-
 int agent_find_nearest(uint32_t designation, int32_t from_x, int32_t from_y, uint32_t required,
 		       uint64_t *object_id, int32_t *x, int32_t *y)
 {
 	struct belief_slot *s;
 	struct belief_cache *map = NULL;
 	int slot;
+	int rc = 1;
 
 	if (object_id == NULL || x == NULL || y == NULL)
 		return 1;
 	slot = agent_current_slot();
 	s = slot_of(slot);
-	if (s != NULL) {
-		pthread_mutex_lock(&s->mu);
-		if (s->phase == PHASE_READY && s->map != NULL)
-			map = s->map;
-		if (map != NULL) {
-			int rc = belief_cache_nearest(map, designation, from_x, from_y, required,
-						      object_id, x, y);
-
-			pthread_mutex_unlock(&s->mu);
-			if (rc == 0)
-				reframe_window(from_x, from_y, *object_id, x, y);
-			return rc == 0 ? 0 : 1;
-		}
-		pthread_mutex_unlock(&s->mu);
-	}
-	return search_view(designation, from_x, from_y, required, object_id, x, y);
+	if (s == NULL)
+		return 1;
+	pthread_mutex_lock(&s->mu);
+	map = s->map;
+	if (map != NULL)
+		rc = belief_cache_nearest(map, designation, from_x, from_y, required, object_id, x,
+					  y);
+	pthread_mutex_unlock(&s->mu);
+	if (rc == 0)
+		reframe_window(from_x, from_y, *object_id, x, y);
+	return rc == 0 ? 0 : 1;
 }
 
 int agent_acquire_target(uint32_t designation, uint64_t *object_id, int32_t *x, int32_t *y)
